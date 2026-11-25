@@ -1,0 +1,133 @@
+"""M05 内容生成流水线与状态机。"""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+
+from app.content_factory.context import build_generation_context
+from app.content_factory.generator import generate_content
+from app.content_factory.quality import fact_check, quality_score
+from app.db.session import SessionLocal
+from app.models import ContentAsset, ContentTopic, ContentVersion
+
+ALLOWED_TRANSITIONS = {
+    "submit": {"draft": "reviewing", "rejected": "reviewing"},
+    "approve": {"reviewing": "approved"},
+    "reject": {"reviewing": "rejected"},
+    "publish": {"approved": "published"},
+}
+
+
+def _snapshot(db, asset: ContentAsset, note: str, created_by: str = "system") -> None:
+    db.add(ContentVersion(
+        asset_id=asset.id,
+        version=asset.current_version,
+        title=asset.title,
+        body=asset.body,
+        outline=asset.outline,
+        status=asset.status,
+        fact_check_report=asset.fact_check_report,
+        quality_scores=asset.quality_scores,
+        change_note=note,
+        created_by=created_by,
+    ))
+
+
+def evaluate_asset(asset: ContentAsset, sources: list[dict], existing_bodies: list[str]) -> tuple[dict, dict]:
+    topic_data = {
+        "title": asset.title,
+        "keywords": asset.keywords,
+        "outline": asset.outline,
+        "target_question": asset.target_question,
+    }
+    fact_report = fact_check(asset.body, sources, existing_bodies)
+    scores = quality_score(
+        body=asset.body,
+        title=asset.title,
+        topic=topic_data,
+        sources=sources,
+        fact_report=fact_report,
+    )
+    return fact_report, scores
+
+
+async def generate_asset_for_topic(asset_id: str) -> dict:
+    asset_uuid = uuid.UUID(asset_id)
+    with SessionLocal() as db:
+        asset = db.get(ContentAsset, asset_uuid)
+        if asset is None:
+            raise FileNotFoundError(f"内容资产不存在: {asset_id}")
+        topic = db.get(ContentTopic, asset.topic_id)
+        if topic is None:
+            raise RuntimeError("内容选题不存在，无法生成")
+
+        asset.generation_meta = {"status": "generating", "started_at": datetime.now(timezone.utc).isoformat()}
+        db.commit()
+
+        context = build_generation_context(
+            brand_id=asset.brand_id,
+            product_id=asset.product_id,
+            question=topic.target_question,
+            keywords=topic.keywords,
+        )
+        topic_payload = {
+            "title": topic.title,
+            "content_type": topic.content_type,
+            "target_audience": topic.target_audience,
+            "target_question": topic.target_question,
+            "search_intent": topic.search_intent,
+            "keywords": topic.keywords,
+            "expected_effect": topic.expected_effect,
+            "outline": topic.outline,
+        }
+        generated = generate_content(topic=topic_payload, context_text=context["context_text"])
+        if generated["error"] or not generated["content"].strip():
+            asset.generation_meta = {"status": "failed", "error": generated["error"] or "空响应"}
+            db.commit()
+            raise RuntimeError(f"LLM 生成失败: {generated['error']}")
+
+        existing = db.execute(
+            select(ContentAsset.body).where(
+                ContentAsset.brand_id == asset.brand_id,
+                ContentAsset.id != asset.id,
+            )
+        ).scalars().all()
+        asset.body = generated["content"]
+        fact_report, scores = evaluate_asset(asset, context["sources"], list(existing))
+        asset.fact_check_report = fact_report
+        asset.quality_scores = scores
+        asset.status = "draft"
+        asset.generation_meta = {
+            "status": "completed",
+            "model": generated["model"],
+            "usage": generated["usage"],
+            "sources": context["sources"],
+            "retrieval_model": context["retrieval_model"],
+        }
+        _snapshot(db, asset, "AI 基于品牌知识库生成初稿")
+        db.commit()
+        return {"asset_id": asset_id, "score": scores["overall"], "unverifiable": len(fact_report["unverifiable_items"])}
+
+
+def transition_asset(asset_id: uuid.UUID, action: str, note: str | None = None,
+                     created_by: str = "manual") -> ContentAsset:
+    with SessionLocal() as db:
+        asset = db.get(ContentAsset, asset_id)
+        if asset is None:
+            raise FileNotFoundError(f"内容资产不存在: {asset_id}")
+        allowed = ALLOWED_TRANSITIONS[action]
+        if asset.status not in allowed:
+            raise ValueError(f"不允许从 {asset.status} 执行 {action}")
+        asset.status = allowed[asset.status]
+        if action == "reject":
+            asset.reviewer_note = note
+        if action == "publish":
+            asset.published_at = datetime.now(timezone.utc)
+        # 审核动作产生新版本，保留审核轨迹
+        asset.current_version += 1
+        _snapshot(db, asset, note or action, created_by=created_by)
+        db.commit()
+        db.refresh(asset)
+        return asset

@@ -1,0 +1,91 @@
+{
+  "steps": [
+    {
+      "step": "首批选题规划",
+      "total": 40,
+      "sample": "GPTBot、OAI-SearchBot 和 ChatGPT-User 有什么区别"
+    },
+    {
+      "step": "真实 LLM 生成并自动核验",
+      "model": "doubao-seed-2-1-lite",
+      "sources": 4,
+      "quality": 73.1,
+      "unverifiable": 5,
+      "body_chars": 2099
+    },
+    {
+      "step": "审核与版本",
+      "status": "published",
+      "versions": 4,
+      "scores": {
+        "user_value": {
+          "rule": "行动建议词、目标问题回应、信息边界声明共同构成用户价值",
+          "score": 89,
+          "evidence": {
+            "action_terms": 4
+          }
+        },
+        "completeness": {
+          "rule": "基础 40 分；大纲覆盖率最高 45 分；达到 800 字加 15 分",
+          "score": 100,
+          "evidence": {
+            "chars": 2099,
+            "outline_total": 4,
+            "outline_covered": 4
+          }
+        },
+        "original_value": {
+          "rule": "与既有内容的文本相似度越高，原创分越低",
+          "score": 100.0,
+          "evidence": {
+            "max_duplicate_similarity": 0.0
+          }
+        },
+        "structure_clarity": {
+          "rule": "标题、长句比例、来源段落共同决定结构分",
+          "score": 85,
+          "evidence": {
+            "reasons": [
+              "长句比例偏高"
+            ],
+            "headings": 6,
+            "long_sentences": 9
+          }
+        },
+        "source_credibility": {
+          "rule": "可信来源占比 60%，句级引用密度 40%",
+          "score": 67.9,
+          "evidence": {
+            "sources": 4,
+            "citations": 2,
+            "verified_ratio": 0.75
+          }
+        },
+        "search_intent_match": {
+          "rule": "目标问题词覆盖率占 40 分，关键词覆盖率占 30 分，基础 30 分",
+          "score": 70.0,
+          "evidence": {
+            "keyword_hits": [
+              "OAI-SearchBot",
+              "GPTBot",
+              "ChatGPT-User"
+            ],
+            "question_term_overlap": 0.0
+          }
+        },
+        "information_accuracy": {
+          "rule": "每个未验证数字/案例/报道/评价扣 20 分，引用异常扣 10 分",
+          "score": 0,
+          "evidence": {
+            "warnings": 0,
+            "unverifiable": 5
+          }
+        }
+      }
+    },
+    {
+      "step": "未审核禁止发布",
+      "status_code": 422
+    }
+  ]
+}

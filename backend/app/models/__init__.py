@@ -8,6 +8,7 @@ from app.models.ai_test import (
 )
 from app.models.audit import WebsiteAudit, WebsitePage
 from app.models.brand import Brand
+from app.models.content import ContentAsset, ContentTopic, ContentVersion
 from app.models.fact import BrandFact
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument
 from app.models.product import Product
@@ -25,4 +26,7 @@ __all__ = [
     "AITestRun",
     "AITestResult",
     "Citation",
+    "ContentTopic",
+    "ContentAsset",
+    "ContentVersion",
 ]

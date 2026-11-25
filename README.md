@@ -1,6 +1,6 @@
 # Brand AI Growth Engine
 
-品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 4（M01/M03 + M04 + M02/M08 AI 可见性测试）**。
+品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 5（M01/M03 + M04 + M02/M08 + M05 GEO 内容工厂）**。
 
 系统通过持续采集公开信息、构建品牌知识资产、诊断 AI 平台表现，帮助品牌改善在 AI 回答中的可发现性。
 系统只改善公开信息的可发现性，**不控制第三方模型的训练、索引或推荐结果，也不承诺收录时间**。
@@ -18,6 +18,7 @@
 | 文档解析 | pypdf、python-docx、BeautifulSoup |
 | 网页抓取与渲染 | httpx、Playwright（Chromium） |
 | AI 平台测试 | OpenAI 兼容 Chat 适配器（火山方舟等）+ 人工录入通道 |
+| GEO 内容 | 品牌知识检索、LLM 生成、事实核验、七维质量评分、人工审核与版本 |
 | 向量 | 默认本地 Hashing 向量（离线可用），可切换 OpenAI 兼容 Embedding |
 | 部署 | Docker Compose（数据库与缓存容器化，应用进程当前主机运行） |
 
@@ -104,6 +105,7 @@ cd ..
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase2.py
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase3.py
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase4.py
+.\.venv\Scripts\python.exe scripts\dev\e2e_phase5.py
 ```
 
 端到端链路：创建品牌 → 产品 → 事实 → 上传文档 → Worker 解析切块向量化 → 真实向量检索并返回来源。
@@ -155,6 +157,27 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/ai-tests/trends?brand_id=<品牌
 未配置凭证的平台在 `/platforms` 明确显示"未配置"，创建测试会被 422 拒绝，绝不展示伪造结果。
 L0–L5 是项目内部分析标准，不代表任何 AI 平台官方评级。
 
+### GEO 内容工厂（M05）
+
+```powershell
+# 1) 创建首批 40 篇内容规划（幂等）
+.\.venv\Scripts\python.exe scripts\dev\seed_phase5.py <品牌ID>
+
+# 2) 基于选题生成内容（202，Worker 会检索知识库并调用 LLM）
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/v1/content/assets/generate `
+  -ContentType "application/json" -Body '{"topic_id":"<选题ID>"}'
+
+# 3) 事实核验、审核流转、版本
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/api/v1/content/assets/<资产ID>/fact-check"
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/api/v1/content/assets/<资产ID>/submit"
+Invoke-RestMethod -Method Post "http://127.0.0.1:8000/api/v1/content/assets/<资产ID>/approve" `
+  -ContentType "application/json" -Body '{"note":"已人工核对来源"}'
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/content/assets/<资产ID>/versions"
+```
+
+内容只能基于品牌事实、产品资料和知识文档生成；客户案例、数据、媒体报道、用户评价无来源时进入未核实项。
+未经审核不能发布；存在未核实项时审核通过必须填写人工说明。第三方平台实际发布连接器属于后续 M07。
+
 切换外部 Embedding 后，对已有文档调用 `/api/v1/knowledge/documents/{id}/reprocess` 即可重建向量。
 
 ## 6. 关键安全约定
@@ -175,3 +198,4 @@ L0–L5 是项目内部分析标准，不代表任何 AI 平台官方评级。
 - `docs/阶段2验收报告.md` 本阶段验收结论
 - `docs/阶段3验收报告.md` 官网技术诊断验收结论
 - `docs/阶段4验收报告.md` AI 可见性与推荐测试验收结论
+- `docs/阶段5验收报告.md` GEO 内容工厂验收结论

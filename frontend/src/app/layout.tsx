@@ -18,6 +18,7 @@ const NAV = [
   { href: "/questions", label: "问题库" },
   { href: "/ai-tests", label: "AI 测试" },
   { href: "/ai-metrics", label: "可见性指标" },
+  { href: "/content", label: "GEO内容" },
 ];
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
