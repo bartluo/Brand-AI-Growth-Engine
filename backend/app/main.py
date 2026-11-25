@@ -1,0 +1,36 @@
+"""FastAPI 应用入口。"""
+from __future__ import annotations
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.core.config import settings
+from app.core.exceptions import register_exception_handlers
+from app.core.logging import setup_logging
+from app.routers import brands, facts, health, knowledge, products
+
+
+def create_app() -> FastAPI:
+    setup_logging()
+    app = FastAPI(
+        title="Brand AI Growth Engine API",
+        version="0.2.0",
+        description="M01 品牌数字身份 + M03 品牌知识引擎（阶段 2）",
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    register_exception_handlers(app)
+    app.include_router(health.router)
+    app.include_router(brands.router)
+    app.include_router(products.router)
+    app.include_router(facts.router)
+    app.include_router(knowledge.router)
+    return app
+
+
+app = create_app()

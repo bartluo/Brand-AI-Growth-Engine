@@ -1,0 +1,39 @@
+# Brand AI Growth Engine — 基础设施编排（阶段 2：PostgreSQL+pgvector / Redis）
+# 应用进程当前在主机虚拟环境运行；应用容器化列为 P1 遗留项，见 README。
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: bage-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-bage}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-bage_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-bage}
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - bage_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-bage} -d ${POSTGRES_DB:-bage}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: bage-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6380:6379"
+    volumes:
+      - bage_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  bage_pg_data:
+  bage_redis_data:

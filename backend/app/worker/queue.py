@@ -1,0 +1,38 @@
+"""ARQ 队列配置与任务函数。"""
+from __future__ import annotations
+
+import logging
+
+from arq import create_pool
+from arq.connections import RedisSettings
+
+from app.core.config import settings
+from app.knowledge.pipeline import process_document as run_document_pipeline
+
+logger = logging.getLogger("worker.queue")
+
+
+def get_redis_settings() -> RedisSettings:
+    return RedisSettings.from_dsn(settings.redis_url)
+
+
+async def enqueue_document_processing(document_id: str) -> None:
+    """把文档处理任务投递到 Redis 队列。"""
+    redis = await create_pool(get_redis_settings())
+    try:
+        await redis.enqueue_job("process_document", document_id)
+    finally:
+        await redis.aclose()
+
+
+async def process_document(ctx: dict, document_id: str) -> dict:
+    logger.info("收到文档处理任务: %s", document_id)
+    return run_document_pipeline(document_id)
+
+
+class WorkerSettings:
+    redis_settings = get_redis_settings()
+    functions = [process_document]
+    max_tries = 3
+    job_timeout = 600
+    retry_jobs = True

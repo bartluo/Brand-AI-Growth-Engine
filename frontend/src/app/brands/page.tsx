@@ -1,0 +1,112 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { apiFetch } from "@/lib/api";
+
+type Brand = {
+  id: string;
+  name: string;
+  name_en: string | null;
+  slug: string;
+  website_url: string | null;
+  description: string | null;
+  positioning: string | null;
+  industry: string | null;
+  target_market: string | null;
+  target_users: string | null;
+  core_values: string | null;
+  keywords: string[];
+  contact: Record<string, unknown>;
+  social_links: Record<string, unknown>;
+  status: string;
+  created_at: string;
+};
+
+const EMPTY = {
+  name: "",
+  slug: "",
+  name_en: "",
+  website_url: "",
+  description: "",
+  positioning: "",
+  industry: "",
+  target_market: "",
+  target_users: "",
+  core_values: "",
+  keywords: "",
+};
+
+export default function BrandsPage() {
+  const [brands, setBrands] = useState<Brand[]>([]);
+  const [form, setForm] = useState(EMPTY);
+  const [message, setMessage] = useState("");
+
+  async function load() {
+    const data = await apiFetch<{ items: Brand[] }>("/api/v1/brands?page_size=100");
+    setBrands(data.items);
+  }
+  useEffect(() => {
+    load().catch((e) => setMessage(e.message));
+  }, []);
+
+  async function submit() {
+    setMessage("提交中…");
+    try {
+      await apiFetch("/api/v1/brands", {
+        method: "POST",
+        body: JSON.stringify({
+          ...form,
+          keywords: form.keywords.split(",").map((s) => s.trim()).filter(Boolean),
+        }),
+      });
+      setForm(EMPTY);
+      setMessage("创建成功");
+      await load();
+    } catch (e) {
+      setMessage((e as Error).message);
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <h1 className="text-2xl font-bold">品牌档案</h1>
+      <div className="card space-y-3">
+        <h2 className="font-semibold">新建品牌</h2>
+        <div className="grid grid-cols-2 gap-3">
+          {(Object.keys(EMPTY) as (keyof typeof EMPTY)[]).map((key) => (
+            <div key={key}>
+              <label className="label">{key}</label>
+              <input
+                className="input"
+                value={form[key]}
+                onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+              />
+            </div>
+          ))}
+        </div>
+        <button className="btn" onClick={submit}>创建品牌</button>
+        {message && <p className="text-sm text-slate-500">{message}</p>}
+      </div>
+
+      <div className="card">
+        <h2 className="font-semibold mb-3">品牌列表（{brands.length}）</h2>
+        <div className="space-y-3">
+          {brands.map((b) => (
+            <div key={b.id} className="border rounded-lg p-4 text-sm">
+              <div className="flex justify-between">
+                <span className="font-semibold">{b.name}</span>
+                <span className="badge bg-slate-100 text-slate-600">{b.status}</span>
+              </div>
+              <div className="text-slate-500 mt-1">
+                {b.industry || "未填行业"} · {b.target_market || "未填目标市场"} ·{" "}
+                {b.website_url || "未填官网"}
+              </div>
+              <div className="text-slate-500">ID：{b.id}</div>
+              <div className="text-slate-500">定位：{b.positioning || "未填写"}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}

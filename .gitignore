@@ -1,0 +1,16 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+node_modules/
+.next/
+storage/uploads/*
+!storage/uploads/.gitkeep
+storage/*.log
+storage/*.err.log
+storage/e2e_phase2_result.json
+.pytest_cache/
+*.sqlite
+dist/
+build/

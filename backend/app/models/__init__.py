@@ -1,0 +1,7 @@
+"""ORM 模型汇总，Alembic 与应用统一从这里导入。"""
+from app.models.brand import Brand
+from app.models.fact import BrandFact
+from app.models.knowledge import KnowledgeChunk, KnowledgeDocument
+from app.models.product import Product
+
+__all__ = ["Brand", "Product", "BrandFact", "KnowledgeDocument", "KnowledgeChunk"]

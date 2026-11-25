@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body {
+  @apply bg-slate-50 text-slate-800;
+}
+
+.card {
+  @apply bg-white rounded-xl shadow-sm border border-slate-200 p-5;
+}
+
+.input {
+  @apply w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-brand/40;
+}
+
+.btn {
+  @apply bg-brand text-white rounded-lg px-4 py-2 text-sm font-medium hover:bg-brand-dark disabled:opacity-50;
+}
+
+.btn-ghost {
+  @apply border border-slate-300 rounded-lg px-3 py-1.5 text-sm hover:bg-slate-100;
+}
+
+.label {
+  @apply block text-xs font-medium text-slate-500 mb-1;
+}
+
+.badge {
+  @apply inline-block rounded-full px-2 py-0.5 text-xs font-medium;
+}

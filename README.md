@@ -1,0 +1,136 @@
+# Brand AI Growth Engine
+
+品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 2（M01 品牌数字身份 + M03 品牌知识引擎）**。
+
+系统通过持续采集公开信息、构建品牌知识资产、诊断 AI 平台表现，帮助品牌改善在 AI 回答中的可发现性。
+系统只改善公开信息的可发现性，**不控制第三方模型的训练、索引或推荐结果，也不承诺收录时间**。
+
+---
+
+## 1. 技术栈
+
+| 层 | 技术 |
+|---|---|
+| 前端 | Next.js 15.5（App Router）、TypeScript、Tailwind CSS、ECharts |
+| 后端 | FastAPI、Pydantic v2、SQLAlchemy 2.x、Alembic |
+| 数据库 | PostgreSQL 16 + pgvector（向量检索） |
+| 队列/缓存 | Redis 7 + ARQ（异步任务） |
+| 文档解析 | pypdf、python-docx、BeautifulSoup |
+| 向量 | 默认本地 Hashing 向量（离线可用），可切换 OpenAI 兼容 Embedding |
+| 部署 | Docker Compose（数据库与缓存容器化，应用进程当前主机运行） |
+
+## 2. 目录速览
+
+```text
+backend/          FastAPI 后端（app/ 内按 core/db/models/schemas/routers/adapters/knowledge/worker 分层）
+frontend/         Next.js 管理后台（src/app 下 6 个页面）
+workers/          ARQ Worker 启动入口
+database/         数据库资产（规划目录）
+docs/             中文设计文档与阶段验收报告
+scripts/dev/      开发与端到端验收脚本
+tests/fixtures/   测试夹具（明确标注的虚构数据，与业务数据隔离）
+deployment/       部署资产（规划目录）
+docker-compose.yml  PostgreSQL + Redis
+```
+
+## 3. 从零启动（约 15 分钟）
+
+### 3.1 启动数据库与缓存
+
+```powershell
+# 在项目根目录
+Copy-Item .env.example .env       # 首次需要，按需修改端口与密钥
+docker compose up -d
+docker compose ps                 # 两个容器应为 healthy
+```
+
+说明：本机 5432/6379 若被占用，compose 已映射到主机 **5434/6380**，`.env` 中保持一致即可。
+
+### 3.2 准备 Python 环境并迁移数据库
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+$env:PYTHONPATH = "backend"
+.\.venv\Scripts\python.exe -m alembic -c backend\alembic.ini upgrade head
+```
+
+迁移成功后，数据库中会出现 `brands / products / brand_facts / knowledge_documents / knowledge_chunks` 五张表，
+并自动启用 `vector` 扩展与 HNSW 向量索引。
+
+### 3.3 启动后端 API 与异步 Worker
+
+```powershell
+# 终端 A：API 服务（http://127.0.0.1:8000，文档 /docs）
+$env:PYTHONPATH = "backend"
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+# 终端 B：Worker（消费文档解析/向量化任务）
+$env:PYTHONPATH = "backend"
+.\.venv\Scripts\python.exe -m arq app.worker.queue.WorkerSettings
+```
+
+健康检查：
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/ready
+# 期望：status=ok，checks.postgres=ok，checks.redis=ok
+```
+
+### 3.4 启动前端
+
+```powershell
+cd frontend
+npm install
+npm run dev        # 开发模式，http://localhost:3000
+# 或 npm run build 后 npm run start 使用生产模式
+```
+
+前端默认调用 `http://127.0.0.1:8000`，可用环境变量 `NEXT_PUBLIC_API_BASE` 覆盖。
+
+## 4. 运行测试
+
+```powershell
+# 后端单元与接口测试（7 个）
+cd backend
+$env:POSTGRES_PORT = "5434"; $env:REDIS_URL = "redis://127.0.0.1:6380"; $env:UPLOAD_DIR = "../storage/uploads"
+..\.venv\Scripts\python.exe -m pytest
+
+# 端到端验收（需先启动 API + Worker + 数据库）
+cd ..
+.\.venv\Scripts\python.exe scripts\dev\e2e_phase2.py
+```
+
+端到端链路：创建品牌 → 产品 → 事实 → 上传文档 → Worker 解析切块向量化 → 真实向量检索并返回来源。
+完整结果写入 `storage/e2e_phase2_result.json`。
+
+## 5. 配置说明（无任何硬编码密钥）
+
+所有配置通过 `.env` 注入，仓库只提供 `.env.example`：
+
+| 变量 | 用途 |
+|---|---|
+| `POSTGRES_*` | 数据库连接 |
+| `REDIS_URL` | 队列与缓存 |
+| `EMBEDDING_PROVIDER` | `local-hashing`（默认离线）或 `openai-compatible` |
+| `EMBEDDING_BASE_URL / MODEL / API_KEY` | 切换外部 Embedding 时填写，代码不内置密钥 |
+| `UPLOAD_DIR` | 上传文件存储目录 |
+
+切换外部 Embedding 后，对已有文档调用 `/api/v1/knowledge/documents/{id}/reprocess` 即可重建向量。
+
+## 6. 关键安全约定
+
+1. 外部上传/抓取内容一律视为不可信输入，清洗阶段隔离疑似提示词注入指令。
+2. 已验证事实（`review_status=verified`）必须提供来源链接，否则接口拒绝。
+3. 文档删除为受控操作，产品删除为软删除（状态置 `discontinued`）。
+4. 跨品牌数据隔离在表结构中预留 `brand_id`，RLS 行级安全策略在后续阶段启用。
+
+## 7. 文档索引
+
+- `docs/PROJECT_OVERVIEW.md` 项目总览与合规边界
+- `docs/TECHNICAL_ARCHITECTURE.md` 架构与 Mermaid 图
+- `docs/DATABASE_DESIGN.md` 20 张表设计
+- `docs/API_DESIGN.md` REST API 规划
+- `docs/PROJECT_DIRECTORY.md` 目录职责
+- `docs/DEVELOPMENT_ROADMAP.md` 阶段路线图
+- `docs/阶段2验收报告.md` 本阶段验收结论
