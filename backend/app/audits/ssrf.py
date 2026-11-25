@@ -54,6 +54,9 @@ def _resolve_public_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv
         raise ValidationError(f"域名无法解析: {host}") from exc
     ips = [ipaddress.ip_address(info[4][0]) for info in infos]
     def _forbidden(ip) -> bool:
+        # 链路本地（含 169.254.169.254 云元数据地址）任何模式下都禁止
+        if ip.is_link_local:
+            return True
         if settings.audit_allow_private:
             return ip.is_multicast or ip.is_unspecified
         return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
@@ -76,7 +79,7 @@ def assert_url_allowed(url: str, scope: CrawlScope) -> str:
     try:
         ip = ipaddress.ip_address(host)
         forbidden = (
-            (ip.is_multicast or ip.is_unspecified)
+            (ip.is_multicast or ip.is_unspecified or ip.is_link_local)
             if settings.audit_allow_private
             else (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved)
         )

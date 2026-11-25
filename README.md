@@ -1,6 +1,6 @@
 # Brand AI Growth Engine
 
-品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 5（M01/M03 + M04 + M02/M08 + M05 GEO 内容工厂）**。
+品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 6（M01/M03 + M04 + M02/M08 + M05 + M06/M09）**。
 
 系统通过持续采集公开信息、构建品牌知识资产、诊断 AI 平台表现，帮助品牌改善在 AI 回答中的可发现性。
 系统只改善公开信息的可发现性，**不控制第三方模型的训练、索引或推荐结果，也不承诺收录时间**。
@@ -19,6 +19,7 @@
 | 网页抓取与渲染 | httpx、Playwright（Chromium） |
 | AI 平台测试 | OpenAI 兼容 Chat 适配器（火山方舟等）+ 人工录入通道 |
 | GEO 内容 | 品牌知识检索、LLM 生成、事实核验、七维质量评分、人工审核与版本 |
+| 信源与竞品 | 公开页面提及检查、信源历史、竞品档案、功能/AI 共现对比 |
 | 向量 | 默认本地 Hashing 向量（离线可用），可切换 OpenAI 兼容 Embedding |
 | 部署 | Docker Compose（数据库与缓存容器化，应用进程当前主机运行） |
 
@@ -106,6 +107,7 @@ cd ..
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase3.py
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase4.py
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase5.py
+.\.venv\Scripts\python.exe scripts\dev\e2e_phase6.py
 ```
 
 端到端链路：创建品牌 → 产品 → 事实 → 上传文档 → Worker 解析切块向量化 → 真实向量检索并返回来源。
@@ -199,3 +201,4 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/content/assets/<资产ID>/versio
 - `docs/阶段3验收报告.md` 官网技术诊断验收结论
 - `docs/阶段4验收报告.md` AI 可见性与推荐测试验收结论
 - `docs/阶段5验收报告.md` GEO 内容工厂验收结论
+- `docs/阶段6验收报告.md` 权威信源与竞品情报验收结论
