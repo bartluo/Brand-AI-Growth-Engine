@@ -24,6 +24,9 @@ class Settings(BaseSettings):
 
     upload_dir: str = "./storage/uploads"
 
+    # 仅本地验收允许抓取 127.0.0.1 测试站点；生产环境必须保持 false
+    audit_allow_private: bool = False
+
     embedding_provider: str = "local-hashing"
     embedding_dim: int = 384
     embedding_base_url: str = ""

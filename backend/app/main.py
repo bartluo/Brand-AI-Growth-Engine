@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
-from app.routers import brands, facts, health, knowledge, products
+from app.routers import brands, facts, health, knowledge, products, website_audits
 
 
 def create_app() -> FastAPI:
@@ -30,6 +30,7 @@ def create_app() -> FastAPI:
     app.include_router(products.router)
     app.include_router(facts.router)
     app.include_router(knowledge.router)
+    app.include_router(website_audits.router)
     return app
 
 

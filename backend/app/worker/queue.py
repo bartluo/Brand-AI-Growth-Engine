@@ -8,6 +8,7 @@ from arq.connections import RedisSettings
 
 from app.core.config import settings
 from app.knowledge.pipeline import process_document as run_document_pipeline
+from app.audits.pipeline import run_audit
 
 logger = logging.getLogger("worker.queue")
 
@@ -25,14 +26,28 @@ async def enqueue_document_processing(document_id: str) -> None:
         await redis.aclose()
 
 
+async def enqueue_website_audit(audit_id: str) -> None:
+    """把官网审计任务投递到 Redis 队列。"""
+    redis = await create_pool(get_redis_settings())
+    try:
+        await redis.enqueue_job("run_website_audit", audit_id)
+    finally:
+        await redis.aclose()
+
+
 async def process_document(ctx: dict, document_id: str) -> dict:
     logger.info("收到文档处理任务: %s", document_id)
     return run_document_pipeline(document_id)
 
 
+async def run_website_audit(ctx: dict, audit_id: str) -> dict:
+    logger.info("收到官网审计任务: %s", audit_id)
+    return await run_audit(audit_id)
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
-    functions = [process_document]
+    functions = [process_document, run_website_audit]
     max_tries = 3
     job_timeout = 600
     retry_jobs = True

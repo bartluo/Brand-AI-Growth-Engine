@@ -1,6 +1,6 @@
 # Brand AI Growth Engine
 
-品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 2（M01 品牌数字身份 + M03 品牌知识引擎）**。
+品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 3（M01/M03 + M04 官网技术诊断）**。
 
 系统通过持续采集公开信息、构建品牌知识资产、诊断 AI 平台表现，帮助品牌改善在 AI 回答中的可发现性。
 系统只改善公开信息的可发现性，**不控制第三方模型的训练、索引或推荐结果，也不承诺收录时间**。
@@ -16,6 +16,7 @@
 | 数据库 | PostgreSQL 16 + pgvector（向量检索） |
 | 队列/缓存 | Redis 7 + ARQ（异步任务） |
 | 文档解析 | pypdf、python-docx、BeautifulSoup |
+| 网页抓取与渲染 | httpx、Playwright（Chromium） |
 | 向量 | 默认本地 Hashing 向量（离线可用），可切换 OpenAI 兼容 Embedding |
 | 部署 | Docker Compose（数据库与缓存容器化，应用进程当前主机运行） |
 
@@ -51,6 +52,7 @@ docker compose ps                 # 两个容器应为 healthy
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+.\.venv\Scripts\python.exe -m playwright install chromium
 $env:PYTHONPATH = "backend"
 .\.venv\Scripts\python.exe -m alembic -c backend\alembic.ini upgrade head
 ```
@@ -99,10 +101,11 @@ $env:POSTGRES_PORT = "5434"; $env:REDIS_URL = "redis://127.0.0.1:6380"; $env:UPL
 # 端到端验收（需先启动 API + Worker + 数据库）
 cd ..
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase2.py
+.\.venv\Scripts\python.exe scripts\dev\e2e_phase3.py
 ```
 
 端到端链路：创建品牌 → 产品 → 事实 → 上传文档 → Worker 解析切块向量化 → 真实向量检索并返回来源。
-完整结果写入 `storage/e2e_phase2_result.json`。
+完整结果分别写入 `storage/e2e_phase2_result.json` 与 `storage/e2e_phase3_result.json`。
 
 ## 5. 配置说明（无任何硬编码密钥）
 
@@ -115,6 +118,19 @@ cd ..
 | `EMBEDDING_PROVIDER` | `local-hashing`（默认离线）或 `openai-compatible` |
 | `EMBEDDING_BASE_URL / MODEL / API_KEY` | 切换外部 Embedding 时填写，代码不内置密钥 |
 | `UPLOAD_DIR` | 上传文件存储目录 |
+| `AUDIT_ALLOW_PRIVATE` | 仅本地验收抓 127.0.0.1 测试站时设 true；生产必须 false |
+
+### 官网诊断（M04）
+
+```powershell
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/v1/website-audits `
+  -ContentType "application/json" `
+  -Body '{"brand_id":"<品牌ID>","target_url":"https://example.com/","max_depth":1,"max_pages":10}'
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/website-audits/history?brand_id=<品牌ID>"
+```
+
+抓取域名锁定入口 URL 根域；拦截私网/环回/保留地址；深度 0–3、页数 1–50 硬限制；
+llms.txt 仅作实验性信号，不作为 AI 收录必要条件。
 
 切换外部 Embedding 后，对已有文档调用 `/api/v1/knowledge/documents/{id}/reprocess` 即可重建向量。
 
@@ -134,3 +150,4 @@ cd ..
 - `docs/PROJECT_DIRECTORY.md` 目录职责
 - `docs/DEVELOPMENT_ROADMAP.md` 阶段路线图
 - `docs/阶段2验收报告.md` 本阶段验收结论
+- `docs/阶段3验收报告.md` 官网技术诊断验收结论

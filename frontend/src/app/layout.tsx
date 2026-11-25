@@ -14,6 +14,7 @@ const NAV = [
   { href: "/facts", label: "品牌事实" },
   { href: "/knowledge", label: "知识文档" },
   { href: "/search", label: "检索测试" },
+  { href: "/audits", label: "官网诊断" },
 ];
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

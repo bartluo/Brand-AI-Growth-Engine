@@ -1,0 +1,65 @@
+{
+  "steps": [
+    {
+      "step": "就绪检查",
+      "result": {
+        "status": "ok",
+        "checks": {
+          "postgres": "ok",
+          "redis": "ok"
+        }
+      }
+    },
+    {
+      "step": "第1次真实审计",
+      "audit_id": "145d1f36-907a-4ce6-b157-2cc8ae4bbcf4",
+      "score": 94.8,
+      "breakdown": {
+        "technical": 90.0,
+        "ai_bot_policy": 100.0,
+        "structured_data": 90.0,
+        "content_structure": 94.0,
+        "search_accessibility": 100.0
+      }
+    },
+    {
+      "step": "第2次真实审计",
+      "audit_id": "9783c06b-2db1-4f57-802e-450c6d2f5e88",
+      "score": 94.8,
+      "breakdown": {
+        "technical": 90.0,
+        "ai_bot_policy": 100.0,
+        "structured_data": 90.0,
+        "content_structure": 94.0,
+        "search_accessibility": 100.0
+      }
+    },
+    {
+      "step": "页面与历史",
+      "pages": [
+        {
+          "url": "http://127.0.0.1:8765/index.html",
+          "status": 200,
+          "title": "SoloAgent 测试站点首页"
+        },
+        {
+          "url": "http://127.0.0.1:8765/about.html",
+          "status": 200,
+          "title": "关于我们 - SoloAgent 测试站点"
+        }
+      ],
+      "history_scores": [
+        94.8,
+        94.8
+      ],
+      "issues_count": 3,
+      "render_check": {
+        "rendered": true,
+        "status_code": 200,
+        "rendered_title": "SoloAgent 测试站点首页",
+        "rendered_word_count": 9,
+        "mobile_viewport_present": true
+      }
+    }
+  ]
+}
