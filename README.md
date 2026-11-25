@@ -1,6 +1,6 @@
 # Brand AI Growth Engine
 
-品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 3（M01/M03 + M04 官网技术诊断）**。
+品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 4（M01/M03 + M04 + M02/M08 AI 可见性测试）**。
 
 系统通过持续采集公开信息、构建品牌知识资产、诊断 AI 平台表现，帮助品牌改善在 AI 回答中的可发现性。
 系统只改善公开信息的可发现性，**不控制第三方模型的训练、索引或推荐结果，也不承诺收录时间**。
@@ -17,6 +17,7 @@
 | 队列/缓存 | Redis 7 + ARQ（异步任务） |
 | 文档解析 | pypdf、python-docx、BeautifulSoup |
 | 网页抓取与渲染 | httpx、Playwright（Chromium） |
+| AI 平台测试 | OpenAI 兼容 Chat 适配器（火山方舟等）+ 人工录入通道 |
 | 向量 | 默认本地 Hashing 向量（离线可用），可切换 OpenAI 兼容 Embedding |
 | 部署 | Docker Compose（数据库与缓存容器化，应用进程当前主机运行） |
 
@@ -102,10 +103,11 @@ $env:POSTGRES_PORT = "5434"; $env:REDIS_URL = "redis://127.0.0.1:6380"; $env:UPL
 cd ..
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase2.py
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase3.py
+.\.venv\Scripts\python.exe scripts\dev\e2e_phase4.py
 ```
 
 端到端链路：创建品牌 → 产品 → 事实 → 上传文档 → Worker 解析切块向量化 → 真实向量检索并返回来源。
-完整结果分别写入 `storage/e2e_phase2_result.json` 与 `storage/e2e_phase3_result.json`。
+完整结果分别写入 `storage/e2e_phase{2,3,4}_result.json`。
 
 ## 5. 配置说明（无任何硬编码密钥）
 
@@ -132,6 +134,27 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/website-audits/history?brand_id=
 抓取域名锁定入口 URL 根域；拦截私网/环回/保留地址；深度 0–3、页数 1–50 硬限制；
 llms.txt 仅作实验性信号，不作为 AI 收录必要条件。
 
+### AI 可见性测试（M02/M08）
+
+```powershell
+# 1) 灌入平台字典 + 200 条中英文问题模板（8 大分类）
+.\.venv\Scripts\python.exe scripts\dev\seed_phase4.py <品牌ID>
+
+# 2) 触发一次真实 API 测试（异步，返回 202）
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/v1/ai-tests/runs `
+  -ContentType "application/json" `
+  -Body '{"brand_id":"<品牌ID>","platform_code":"ark-doubao","question_limit":5}'
+
+# 3) 查看结果、指标、趋势
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/ai-tests/runs/<运行ID>/results"
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/ai-tests/runs/<运行ID>/metrics"
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/ai-tests/trends?brand_id=<品牌ID>"
+```
+
+合规边界：优先官方 API；无官方 API 的平台只提供人工录入，不绕过登录/验证码/访问控制；
+未配置凭证的平台在 `/platforms` 明确显示"未配置"，创建测试会被 422 拒绝，绝不展示伪造结果。
+L0–L5 是项目内部分析标准，不代表任何 AI 平台官方评级。
+
 切换外部 Embedding 后，对已有文档调用 `/api/v1/knowledge/documents/{id}/reprocess` 即可重建向量。
 
 ## 6. 关键安全约定
@@ -151,3 +174,4 @@ llms.txt 仅作实验性信号，不作为 AI 收录必要条件。
 - `docs/DEVELOPMENT_ROADMAP.md` 阶段路线图
 - `docs/阶段2验收报告.md` 本阶段验收结论
 - `docs/阶段3验收报告.md` 官网技术诊断验收结论
+- `docs/阶段4验收报告.md` AI 可见性与推荐测试验收结论

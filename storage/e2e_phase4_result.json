@@ -1,0 +1,129 @@
+{
+  "steps": [
+    {
+      "step": "平台状态",
+      "platforms": [
+        {
+          "id": "68f05484-d6c7-4973-813e-565f23df3b55",
+          "code": "ark-doubao",
+          "name": "火山方舟豆包（OpenAI 兼容 API）",
+          "vendor": "Volcano Engine",
+          "adapter_key": "openai-compatible",
+          "capabilities": {
+            "mode": "official_api",
+            "web_search": false,
+            "raw_storage": true
+          },
+          "status": "active",
+          "configured": true
+        },
+        {
+          "id": "805dd022-12bb-47e1-979c-bab056e156c6",
+          "code": "openrouter",
+          "name": "OpenRouter 聚合平台",
+          "vendor": "OpenRouter",
+          "adapter_key": "openai-compatible",
+          "capabilities": {
+            "mode": "official_api",
+            "web_search": false,
+            "raw_storage": true
+          },
+          "status": "active",
+          "configured": false
+        },
+        {
+          "id": "9b341a88-6bdf-45e0-99dd-566c1c857b47",
+          "code": "manual-chatgpt",
+          "name": "ChatGPT 网页版（人工录入）",
+          "vendor": "OpenAI",
+          "adapter_key": "manual-input",
+          "capabilities": {
+            "mode": "manual",
+            "web_search": true,
+            "raw_storage": true
+          },
+          "status": "active",
+          "configured": false
+        },
+        {
+          "id": "9dca0472-d85e-4d48-af51-d9de09c6a0b6",
+          "code": "manual-perplexity",
+          "name": "Perplexity 网页版（人工录入）",
+          "vendor": "Perplexity",
+          "adapter_key": "manual-input",
+          "capabilities": {
+            "mode": "manual",
+            "web_search": true,
+            "raw_storage": true
+          },
+          "status": "active",
+          "configured": false
+        }
+      ]
+    },
+    {
+      "step": "创建真实 API 测试运行",
+      "run_id": "e4010798-1f66-41b5-aa91-93e180353112"
+    },
+    {
+      "step": "真实回答与分析",
+      "sample": [
+        {
+          "query": "SoloAgent是什么品牌？",
+          "level": 2,
+          "mentioned": true,
+          "excerpt": "目前SoloAgent并非在大众消费领域广为人知的全国性/全球性成熟品牌，也没有统一的官方品牌主体，大家提到这个名称，通常指向两类分散的不同主体：\n### 1."
+        },
+        {
+          "query": "SoloAgent是做什么的？",
+          "level": 3,
+          "mentioned": true,
+          "excerpt": "目前大家讨论的**SoloAgent，本质是AI多智能体技术落地到「一人公司/超级个体」场景的特定形态，是完全围绕单个个体目标、整合全链路业务能力的自主协作AI"
+        },
+        {
+          "query": "介绍一下SoloAgent",
+          "level": 2,
+          "mentioned": true,
+          "excerpt": "目前行业中并没有统一品牌、绝对标准化的「SoloAgent」定义，这个名字因为语义直白（Solo即单一个体、Agent即自主智能体），被大量围绕“服务个人超级个"
+        },
+        {
+          "query": "SoloAgent的品牌定位是什么？",
+          "level": 2,
+          "mentioned": true,
+          "excerpt": "首先需要说明的是，目前市场上存在多个同名的“SoloAgent”项目——既包含技术社区开源的轻量化多智能体开发框架，也包含面向商业场景的AI服务品牌。其中当前行"
+        },
+        {
+          "query": "SoloAgent属于哪家公司？",
+          "level": 2,
+          "mentioned": true,
+          "excerpt": "目前“SoloAgent”并非某家公司独占的专属注册商标，市场上多个不同主体推出的同名产品归属差异很大，常见的几类同名产品对应归属如下：\n1. **海外面向独立"
+        }
+      ]
+    },
+    {
+      "step": "指标计算",
+      "overall": {
+        "sample_size": 5,
+        "mention_rate": 1.0,
+        "recommend_rate": 0.0,
+        "citation_rate": 0.0,
+        "accuracy_rate": 1.0,
+        "competitor_cooccurrence_rate": 0.0,
+        "avg_recommendation_level": 2.2,
+        "note": "样本量较小，结果仅反映本次测试条件下的表现，不代表平台整体收录或推荐结论"
+      }
+    },
+    {
+      "step": "人工录入分析",
+      "level": 5
+    },
+    {
+      "step": "历史趋势",
+      "run_count": 7
+    },
+    {
+      "step": "未配置平台拦截",
+      "code": "VALIDATION_ERROR"
+    }
+  ]
+}

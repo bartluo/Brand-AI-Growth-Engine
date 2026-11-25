@@ -9,6 +9,7 @@ from arq.connections import RedisSettings
 from app.core.config import settings
 from app.knowledge.pipeline import process_document as run_document_pipeline
 from app.audits.pipeline import run_audit
+from app.ai_visibility.pipeline import run_ai_test
 
 logger = logging.getLogger("worker.queue")
 
@@ -35,6 +36,15 @@ async def enqueue_website_audit(audit_id: str) -> None:
         await redis.aclose()
 
 
+async def enqueue_ai_test(run_id: str) -> None:
+    """把 AI 测试任务投递到 Redis 队列。"""
+    redis = await create_pool(get_redis_settings())
+    try:
+        await redis.enqueue_job("run_ai_test_task", run_id)
+    finally:
+        await redis.aclose()
+
+
 async def process_document(ctx: dict, document_id: str) -> dict:
     logger.info("收到文档处理任务: %s", document_id)
     return run_document_pipeline(document_id)
@@ -45,9 +55,14 @@ async def run_website_audit(ctx: dict, audit_id: str) -> dict:
     return await run_audit(audit_id)
 
 
+async def run_ai_test_task(ctx: dict, run_id: str) -> dict:
+    logger.info("收到 AI 测试任务: %s", run_id)
+    return await run_ai_test(run_id)
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
-    functions = [process_document, run_website_audit]
+    functions = [process_document, run_website_audit, run_ai_test_task]
     max_tries = 3
     job_timeout = 600
     retry_jobs = True
