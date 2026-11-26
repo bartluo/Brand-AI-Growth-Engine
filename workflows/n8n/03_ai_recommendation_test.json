@@ -1,0 +1,67 @@
+{
+  "name": "BAGE-03 AI 推荐测试",
+  "id": "03_ai_recommendation_test",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "1",
+      "name": "定时触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 3 * * 3"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "调用 MONITOR 模式",
+      "name": "调用 MONITOR 模式",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        460,
+        480
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={$env.BAGE_BASE_URL || 'http://host.docker.internal:8000'}/api/v1/growth/runs",
+        "sendBody": true,
+        "responseFormat": "json",
+        "options": {
+          "timeout": 120000
+        },
+        "jsonBody": "{\"brand_id\": \"={{$env.BRAND_ID}}\", \"mode\": \"MONITOR\", \"goal\": \"AI 可见性复测\", \"platform_code\": \"ark-doubao\", \"question_limit\": 5}"
+      }
+    }
+  ],
+  "connections": {
+    "定时触发": {
+      "main": [
+        [
+          {
+            "node": "调用 MONITOR 模式",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "meta": {
+    "templateId": "03_ai_recommendation_test",
+    "description": "调用 Brand AI Growth Engine 真实 API"
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "name": "BAGE-08 增长复盘",
+  "id": "08_growth_review",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "1",
+      "name": "定时触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 6 * * 1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "获取增长报告",
+      "name": "获取增长报告",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        460,
+        460
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={$env.BAGE_BASE_URL || 'http://host.docker.internal:8000'}/api/v1/growth/report?brand_id={{$env.BRAND_ID}}",
+        "sendBody": false,
+        "responseFormat": "json",
+        "options": {
+          "timeout": 120000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "定时触发": {
+      "main": [
+        [
+          {
+            "node": "获取增长报告",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "meta": {
+    "templateId": "08_growth_review",
+    "description": "调用 Brand AI Growth Engine 真实 API"
+  }
+}

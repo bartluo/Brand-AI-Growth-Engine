@@ -14,6 +14,7 @@ from app.routers import (
     competitors,
     content,
     facts,
+    growth,
     health,
     knowledge,
     products,
@@ -48,6 +49,7 @@ def create_app() -> FastAPI:
     app.include_router(content.router)
     app.include_router(authority.router)
     app.include_router(competitors.router)
+    app.include_router(growth.router)
     return app
 
 

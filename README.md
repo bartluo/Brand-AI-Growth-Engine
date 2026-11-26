@@ -1,6 +1,6 @@
 # Brand AI Growth Engine
 
-品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 6（M01/M03 + M04 + M02/M08 + M05 + M06/M09）**。
+品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 7（M01–M10 主控 Agent + 自动化编排）**。
 
 系统通过持续采集公开信息、构建品牌知识资产、诊断 AI 平台表现，帮助品牌改善在 AI 回答中的可发现性。
 系统只改善公开信息的可发现性，**不控制第三方模型的训练、索引或推荐结果，也不承诺收录时间**。
@@ -20,6 +20,7 @@
 | AI 平台测试 | OpenAI 兼容 Chat 适配器（火山方舟等）+ 人工录入通道 |
 | GEO 内容 | 品牌知识检索、LLM 生成、事实核验、七维质量评分、人工审核与版本 |
 | 信源与竞品 | 公开页面提及检查、信源历史、竞品档案、功能/AI 共现对比 |
+| 增长主控 | 四模式 Agent、12 统一工具、优先级公式、人工审批、任务调度、n8n 工作流 |
 | 向量 | 默认本地 Hashing 向量（离线可用），可切换 OpenAI 兼容 Embedding |
 | 部署 | Docker Compose（数据库与缓存容器化，应用进程当前主机运行） |
 
@@ -108,6 +109,7 @@ cd ..
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase4.py
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase5.py
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase6.py
+.\.venv\Scripts\python.exe scripts\dev\e2e_phase7.py
 ```
 
 端到端链路：创建品牌 → 产品 → 事实 → 上传文档 → Worker 解析切块向量化 → 真实向量检索并返回来源。
@@ -202,3 +204,20 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/content/assets/<资产ID>/versio
 - `docs/阶段4验收报告.md` AI 可见性与推荐测试验收结论
 - `docs/阶段5验收报告.md` GEO 内容工厂验收结论
 - `docs/阶段6验收报告.md` 权威信源与竞品情报验收结论
+- `docs/阶段7验收报告.md` 主控 Agent 与自动化验收结论
+
+### 主控 Agent 与自动化（M10）
+
+```powershell
+# 启动一次 Agent 运行（INIT/AUDIT/GROWTH/MONITOR）
+Invoke-RestMethod -Method Post http://127.0.0.1:8000/api/v1/growth/runs `
+  -ContentType "application/json" -Body '{"brand_id":"<品牌ID>","mode":"GROWTH","goal":"生成增长任务"}'
+# 统一工具、增长任务、审批、报告
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/growth/tools
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/growth/tasks?brand_id=<品牌ID>"
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/growth/report?brand_id=<品牌ID>"
+```
+
+优先级 `Priority = Impact × Confidence × Urgency / Effort`（四维 1–5 分，保存评分依据）。
+外部影响动作必须经 `approval_requests` 审批，未审批执行会被置为 blocked。
+n8n 工作流位于 `workflows/n8n/`（8 个，仅调用真实 API），Skill 说明位于 `skills/brand-ai-growth/`。

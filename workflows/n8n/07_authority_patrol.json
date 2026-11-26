@@ -1,0 +1,66 @@
+{
+  "name": "BAGE-07 信源巡检",
+  "id": "07_authority_patrol",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "1",
+      "name": "定时触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 2 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "检查信源",
+      "name": "检查信源",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        460,
+        460
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={$env.BAGE_BASE_URL || 'http://host.docker.internal:8000'}/api/v1/authority-sources/REPLACE_SOURCE/check",
+        "sendBody": false,
+        "responseFormat": "json",
+        "options": {
+          "timeout": 120000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "定时触发": {
+      "main": [
+        [
+          {
+            "node": "检查信源",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "meta": {
+    "templateId": "07_authority_patrol",
+    "description": "调用 Brand AI Growth Engine 真实 API"
+  }
+}

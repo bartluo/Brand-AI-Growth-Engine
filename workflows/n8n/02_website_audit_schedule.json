@@ -1,0 +1,67 @@
+{
+  "name": "BAGE-02 官网定期检测",
+  "id": "02_website_audit_schedule",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "1",
+      "name": "定时触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 2 * * 1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "调用 AUDIT 模式",
+      "name": "调用 AUDIT 模式",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        460,
+        480
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={$env.BAGE_BASE_URL || 'http://host.docker.internal:8000'}/api/v1/growth/runs",
+        "sendBody": true,
+        "responseFormat": "json",
+        "options": {
+          "timeout": 120000
+        },
+        "jsonBody": "{\"brand_id\": \"={{$env.BRAND_ID}}\", \"mode\": \"AUDIT\", \"goal\": \"官网技术诊断\", \"target_url\": \"https://example.com/\"}"
+      }
+    }
+  ],
+  "connections": {
+    "定时触发": {
+      "main": [
+        [
+          {
+            "node": "调用 AUDIT 模式",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "meta": {
+    "templateId": "02_website_audit_schedule",
+    "description": "调用 Brand AI Growth Engine 真实 API"
+  }
+}

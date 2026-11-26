@@ -1,0 +1,57 @@
+{
+  "name": "BAGE-05 内容发布审批",
+  "id": "05_content_publish_approval",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "1",
+      "name": "手动触发",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "提交审核",
+      "name": "提交审核",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        460,
+        460
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={$env.BAGE_BASE_URL || 'http://host.docker.internal:8000'}/api/v1/content/assets/REPLACE_ASSET/submit",
+        "sendBody": false,
+        "responseFormat": "json",
+        "options": {
+          "timeout": 120000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "手动触发": {
+      "main": [
+        [
+          {
+            "node": "提交审核",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "meta": {
+    "templateId": "05_content_publish_approval",
+    "description": "调用 Brand AI Growth Engine 真实 API"
+  }
+}

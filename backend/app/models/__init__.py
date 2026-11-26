@@ -11,6 +11,7 @@ from app.models.brand import Brand
 from app.models.content import ContentAsset, ContentTopic, ContentVersion
 from app.models.authority import AuthoritySource, SourceCheck
 from app.models.competitor import Competitor, CompetitorSnapshot
+from app.models.growth import AgentRun, ApprovalRequest, GrowthTask, TaskLog
 from app.models.fact import BrandFact
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument
 from app.models.product import Product
@@ -35,4 +36,8 @@ __all__ = [
     "SourceCheck",
     "Competitor",
     "CompetitorSnapshot",
+    "AgentRun",
+    "GrowthTask",
+    "ApprovalRequest",
+    "TaskLog",
 ]

@@ -1,0 +1,85 @@
+"""增长任务执行器：根据建议动作调用对应模块工具，记录日志。
+
+外部影响动作（官网修改/发布/批量）必须带审批通过标记，否则拒绝。
+"""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+
+from app.db.session import SessionLocal
+from app.growth.tools import call_tool
+from app.models import ApprovalRequest, GrowthTask, TaskLog
+
+EXTERNAL_ACTIONS = {"manual_website_fix", "external_publish", "batch_run", "authority_scan"}
+
+
+def _log(db, *, task_id, run_id, event, message, level="info", detail=None) -> None:
+    db.add(TaskLog(
+        task_id=task_id, run_id=run_id, level=level, event=event,
+        message=message, detail=detail or {},
+    ))
+
+
+def execute_task(task_id: str, *, approved: bool = False) -> dict:
+    task_uuid = uuid.UUID(task_id)
+    with SessionLocal() as db:
+        task = db.get(GrowthTask, task_uuid)
+        if not task:
+            raise FileNotFoundError(f"任务不存在: {task_id}")
+        if task.status in {"running", "done"}:
+            return {"task_id": task_id, "status": task.status, "skipped": True}
+
+        if task.requires_approval or task.suggested_action in EXTERNAL_ACTIONS:
+            approval = db.execute(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.task_id == task.id,
+                    ApprovalRequest.status == "approved",
+                ).order_by(ApprovalRequest.reviewed_at.desc()).limit(1)
+            ).scalar_one_or_none()
+            if not approved or not approval or approval.status != "approved":
+                task.status = "blocked"
+                _log(db, task_id=task.id, run_id=task.run_id, event="approval_required",
+                     message="任务需要人工审批后才能执行", level="warning")
+                db.commit()
+                return {"task_id": task_id, "status": "blocked", "reason": "需要人工审批"}
+
+        task.status = "running"
+        _log(db, task_id=task.id, run_id=task.run_id, event="start",
+             message=f"执行动作 {task.suggested_action}", detail=task.action_payload)
+        db.commit()
+
+        tool_name = ACTION_TO_TOOL.get(task.suggested_action)
+        if not tool_name:
+            # 人工动作：标记为等待人工，不伪造成功
+            task.status = "waiting_human"
+            _log(db, task_id=task.id, run_id=task.run_id, event="manual_required",
+                 message=f"动作 {task.suggested_action} 需人工完成，系统已挂起", level="warning")
+            db.commit()
+            return {"task_id": task_id, "status": "waiting_human"}
+
+        payload = {"brand_id": str(task.brand_id), **task.action_payload}
+        result = call_tool(tool_name, payload)
+        if result["ok"]:
+            task.status = "done"
+            task.result_summary = str(result["data"])[:500]
+            _log(db, task_id=task.id, run_id=task.run_id, event="success",
+                 message="工具执行成功", detail={"tool": tool_name})
+        else:
+            task.status = "failed"
+            task.result_summary = result["error"]
+            _log(db, task_id=task.id, run_id=task.run_id, event="failed",
+                 message=result["error"], level="error", detail={"tool": tool_name})
+        task.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        return {"task_id": task_id, "status": task.status, "result": result}
+
+ACTION_TO_TOOL = {
+    "generate_geo_content": "growth_plan",
+    "review_content": "content_validate",
+    "authority_scan": "authority_scan",
+    "run_ai_test": "ai_test_run",
+    "website_audit": "website_audit",
+}

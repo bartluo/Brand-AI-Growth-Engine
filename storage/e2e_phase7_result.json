@@ -1,0 +1,73 @@
+{
+  "steps": [
+    {
+      "step": "统一工具接口",
+      "count": 12
+    },
+    {
+      "step": "INIT 主控运行",
+      "status": "succeeded",
+      "logs": 4,
+      "steps": [
+        {
+          "ok": true,
+          "name": "品牌初始化检查",
+          "tool": "brand_init",
+          "error": null
+        },
+        {
+          "ok": true,
+          "name": "资产缺口盘点",
+          "tool": "brand_scan",
+          "error": null
+        }
+      ]
+    },
+    {
+      "step": "GROWTH 增长任务",
+      "tasks": 3,
+      "top_priority": 18.0,
+      "top_action": "review_content"
+    },
+    {
+      "step": "审批后执行任务",
+      "status": "done",
+      "logs": 2
+    },
+    {
+      "step": "MONITOR 真实复测",
+      "status": "succeeded",
+      "steps": [
+        {
+          "ok": true,
+          "name": "AI 可见性测试",
+          "tool": "ai_test_run",
+          "error": null
+        },
+        {
+          "ok": true,
+          "name": "增长报告",
+          "tool": "growth_report",
+          "error": null
+        }
+      ]
+    },
+    {
+      "step": "增长报告",
+      "ai_metrics": {
+        "note": "样本量较小，结果仅反映本次测试条件下的表现，不代表平台整体收录或推荐结论",
+        "sample_size": 3,
+        "mention_rate": 1.0,
+        "accuracy_rate": 0.6667,
+        "citation_rate": 0.0,
+        "recommend_rate": 0.0,
+        "avg_recommendation_level": 2.0,
+        "competitor_cooccurrence_rate": 0.0
+      },
+      "task_status": {
+        "done": 2,
+        "open": 1
+      }
+    }
+  ]
+}

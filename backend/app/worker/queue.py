@@ -11,6 +11,7 @@ from app.knowledge.pipeline import process_document as run_document_pipeline
 from app.audits.pipeline import run_audit
 from app.ai_visibility.pipeline import run_ai_test
 from app.content_factory.pipeline import generate_asset_for_topic
+from app.growth.orchestrator import run_agent
 
 logger = logging.getLogger("worker.queue")
 
@@ -54,6 +55,14 @@ async def enqueue_content_generation(asset_id: str) -> None:
         await redis.aclose()
 
 
+async def enqueue_agent_run(run_id: str) -> None:
+    redis = await create_pool(get_redis_settings())
+    try:
+        await redis.enqueue_job("run_growth_agent", run_id)
+    finally:
+        await redis.aclose()
+
+
 async def process_document(ctx: dict, document_id: str) -> dict:
     logger.info("收到文档处理任务: %s", document_id)
     return run_document_pipeline(document_id)
@@ -74,9 +83,24 @@ async def generate_content_asset(ctx: dict, asset_id: str) -> dict:
     return await generate_asset_for_topic(asset_id)
 
 
+async def run_growth_agent(ctx: dict, run_id: str) -> dict:
+    logger.info("收到主控 Agent 运行: %s", run_id)
+    # 编排器为同步实现，内部工具会用 asyncio.run 调异步管道，
+    # 因此放到独立线程，避免与 arq 事件循环嵌套冲突。
+    import asyncio
+
+    return await asyncio.to_thread(run_agent, run_id)
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
-    functions = [process_document, run_website_audit, run_ai_test_task, generate_content_asset]
+    functions = [
+        process_document,
+        run_website_audit,
+        run_ai_test_task,
+        generate_content_asset,
+        run_growth_agent,
+    ]
     max_tries = 3
     job_timeout = 600
     retry_jobs = True
