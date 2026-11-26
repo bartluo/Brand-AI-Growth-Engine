@@ -44,7 +44,8 @@ def build_scope(entry_url: str, max_depth: int, max_pages: int) -> CrawlScope:
         raise ValidationError("单次抓取页数仅允许 1–50")
     host = parsed.hostname.lower()
     root = registered_domain(host)
-    return CrawlScope(root_domain=root, allowed_hosts={host, f"www.{host}"}, max_depth=max_depth, max_pages=max_pages)
+    return CrawlScope(root_domain=root, allowed_hosts={host, f"www.{host}"},
+                      max_depth=max_depth, max_pages=max_pages)
 
 
 def _resolve_public_ips(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:

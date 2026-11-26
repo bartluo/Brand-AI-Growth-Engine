@@ -22,6 +22,24 @@
 | 信源与竞品 | 公开页面提及检查、信源历史、竞品档案、功能/AI 共现对比 |
 | 增长主控 | 四模式 Agent、12 统一工具、优先级公式、人工审批、任务调度、n8n 工作流 |
 | 管理后台 | 综合仪表盘、ECharts 可视化、加载/错误/空态、五类报告与三格式导出 |
+| 安全与部署 | API Key 鉴权、SSRF 加固、生产 Compose、Nginx TLS、备份脚本、运维文档 |
+
+## API 鉴权（阶段 9 新增）
+
+生产在 `.env` 设置 `REQUIRE_API_KEY=true` 与 `API_KEYS`（逗号分隔多把），
+所有 `/api/v1/**` 请求必须带 `X-API-Key`，无凭证返回 401；`/health`、`/ready`、`/docs` 公开。
+前端通过 `frontend/.env.local` 的 `NEXT_PUBLIC_API_KEY` 注入（该文件已被 git 忽略）。
+
+## 生产部署
+
+见 `DEPLOYMENT.md`、`OPERATIONS.md`、`TROUBLESHOOTING.md`、`API_DOCUMENTATION.md`。
+核心命令：
+
+```powershell
+docker compose -f docker-compose.prod.yml up -d
+bash deployment/migrate.sh
+bash deployment/backup.sh
+```
 | 向量 | 默认本地 Hashing 向量（离线可用），可切换 OpenAI 兼容 Embedding |
 | 部署 | Docker Compose（数据库与缓存容器化，应用进程当前主机运行） |
 

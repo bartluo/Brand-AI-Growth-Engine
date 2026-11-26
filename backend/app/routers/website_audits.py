@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.audits.ssrf import build_scope
+from app.audits.ssrf import assert_url_allowed, build_scope
 from app.core.exceptions import NotFoundError
 from app.db.session import get_db
 from app.models import Brand, WebsiteAudit, WebsitePage
@@ -23,6 +23,7 @@ async def create_audit(payload: AuditCreate, db: Session = Depends(get_db)) -> A
         raise NotFoundError("品牌", str(payload.brand_id))
     # 创建前即执行 SSRF 与范围校验，非法目标不会落库
     scope = build_scope(payload.target_url, payload.max_depth, payload.max_pages)
+    assert_url_allowed(payload.target_url, scope)  # 私网/环回/链路本地地址直接拒绝
     audit = WebsiteAudit(
         brand_id=payload.brand_id,
         target_url=payload.target_url,

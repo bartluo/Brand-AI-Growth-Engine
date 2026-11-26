@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
+from app.core.security import APIKeyMiddleware
 from app.routers import (
     ai_tests,
     authority,
@@ -28,9 +29,10 @@ def create_app() -> FastAPI:
     setup_logging()
     app = FastAPI(
         title="Brand AI Growth Engine API",
-        version="0.2.0",
-        description="M01 品牌数字身份 + M03 品牌知识引擎（阶段 2）",
+        version="0.9.0",
+        description="Brand AI Growth Engine 全模块 API（M01-M10）",
     )
+    app.add_middleware(APIKeyMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],

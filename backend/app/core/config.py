@@ -51,6 +51,15 @@ class Settings(BaseSettings):
         p.mkdir(parents=True, exist_ok=True)
         return p
 
+    # ===== API 鉴权（阶段 9）=====
+    # 生产必须 REQUIRE_API_KEY=true；密钥经环境变量注入，逗号分隔多把密钥
+    require_api_key: bool = Field(default=False)
+    api_keys: str = Field(default="")
+
+    @property
+    def valid_api_keys(self) -> list[str]:
+        return [k.strip() for k in self.api_keys.split(",") if k.strip()]
+
 
 @lru_cache
 def get_settings() -> Settings:

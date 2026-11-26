@@ -14,3 +14,9 @@ storage/e2e_phase2_result.json
 *.sqlite
 dist/
 build/
+
+# 前端本地密钥
+frontend/.env.local
+
+# 运行期存储（上传、原始回答、测试结果）
+storage/
