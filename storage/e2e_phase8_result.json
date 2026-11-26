@@ -1,0 +1,33 @@
+{
+  "steps": [
+    {
+      "step": "仪表盘聚合",
+      "content": 2,
+      "sources": 9,
+      "levels": 4,
+      "platforms": 2
+    },
+    {
+      "step": "空数据状态",
+      "no_fake_metrics": true,
+      "ai_has_data": false
+    },
+    {
+      "step": "五类报告生成",
+      "types": 5
+    },
+    {
+      "step": "报告导出",
+      "formats": [
+        "markdown",
+        "csv",
+        "json"
+      ]
+    },
+    {
+      "step": "信源趋势",
+      "sources": 9,
+      "mentioned": 4
+    }
+  ]
+}

@@ -109,6 +109,11 @@ export default function AuthorityPage() {
 
       <div className="card space-y-3">
         <h2 className="font-semibold">信源列表（{sources.length}）</h2>
+        {sources.length === 0 && (
+          <div className="border-dashed border rounded-lg p-8 text-center text-slate-400 text-sm">
+            暂无信源，请先登记公开页面
+          </div>
+        )}
         {sources.map((s) => (
           <div key={s.id} className="border rounded-lg p-4 text-sm space-y-2">
             <div className="flex justify-between">

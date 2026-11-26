@@ -36,6 +36,7 @@ export default function MetricsPage() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brandId, setBrandId] = useState("");
   const [trends, setTrends] = useState<TrendPoint[]>([]);
+  const [summary, setSummary] = useState<any>(null);
   const [message, setMessage] = useState("");
 
   useEffect(() => {
@@ -50,6 +51,9 @@ export default function MetricsPage() {
       apiFetch<TrendPoint[]>(`/api/v1/ai-tests/trends?brand_id=${brandId}&limit=20`)
         .then(setTrends)
         .catch((e) => setMessage(e.message));
+      apiFetch<any>(`/api/v1/dashboard/summary?brand_id=${brandId}`)
+        .then(setSummary)
+        .catch(() => undefined);
     }
   }, [brandId]);
 
@@ -81,6 +85,29 @@ export default function MetricsPage() {
       data: trends.map((t) => t.metrics.avg_recommendation_level),
     }],
   }), [trends]);
+
+  const platformOption = useMemo(() => ({
+    tooltip: { trigger: "axis" },
+    legend: { bottom: 0, textStyle: { fontSize: 10 } },
+    grid: { left: 40, right: 15, top: 20, bottom: 45 },
+    xAxis: { type: "category",
+      data: (summary?.platform_comparison || []).map((x: any) => x.platform_code),
+      axisLabel: { fontSize: 10 } },
+    yAxis: { type: "value", minInterval: 1 },
+    series: [
+      { name: "样本", type: "bar", data: (summary?.platform_comparison || []).map((x: any) => x.samples) },
+      { name: "提及", type: "bar", data: (summary?.platform_comparison || []).map((x: any) => x.mentioned) },
+    ],
+  }), [summary]);
+
+  const levelDistOption = useMemo(() => ({
+    tooltip: { trigger: "item" },
+    xAxis: { type: "category",
+      data: (summary?.level_distribution || []).map((x: any) => `L${x.level}`) },
+    yAxis: { type: "value", minInterval: 1 },
+    series: [{ type: "bar", itemStyle: { color: "#7c3aed" },
+      data: (summary?.level_distribution || []).map((x: any) => x.count) }],
+  }), [summary]);
 
   return (
     <div className="space-y-6">
@@ -120,6 +147,20 @@ export default function MetricsPage() {
           <div className="card">
             <h2 className="font-semibold mb-3">平均内部推荐等级（L0–L5，内部分析标准，非平台官方评级）</h2>
             <ReactECharts option={levelOption} style={{ height: 260 }} />
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="card">
+              <h2 className="font-semibold mb-3">平台表现对比</h2>
+              {summary?.platform_comparison?.length ?
+                <ReactECharts option={platformOption} style={{ height: 260 }} /> :
+                <p className="text-slate-400 text-sm py-16 text-center">暂无平台测试数据</p>}
+            </div>
+            <div className="card">
+              <h2 className="font-semibold mb-3">推荐等级分布</h2>
+              {summary?.level_distribution?.length ?
+                <ReactECharts option={levelDistOption} style={{ height: 260 }} /> :
+                <p className="text-slate-400 text-sm py-16 text-center">暂无等级数据</p>}
+            </div>
           </div>
         </>
       )}

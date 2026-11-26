@@ -8,6 +8,7 @@ export const metadata: Metadata = {
 };
 
 const NAV = [
+  { href: "/dashboard", label: "仪表盘" },
   { href: "/", label: "系统总览" },
   { href: "/brands", label: "品牌档案" },
   { href: "/products", label: "产品管理" },
@@ -22,6 +23,7 @@ const NAV = [
   { href: "/authority", label: "权威信源" },
   { href: "/competitors", label: "竞品情报" },
   { href: "/growth", label: "增长主控" },
+  { href: "/reports", label: "报告中心" },
 ];
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
