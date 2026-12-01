@@ -1,5 +1,6 @@
-# 生产编排：PostgreSQL / Redis / API / Worker / 前端 / Nginx(TLS)
+# 生产编排：PostgreSQL / Redis / API / Worker / 前端 / Nginx(TLS) / pg_backup
 # 启动前：cp .env.example .env 并填写真实密钥；准备 /etc/nginx/certs 证书
+# 备份：pg_backup 每天 03:00 UTC 自动 dump，保留 30 天
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -15,6 +16,28 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+
+  pg_backup:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-bage}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?必须设置数据库密码}
+      POSTGRES_DB: ${POSTGRES_DB:-bage}
+      RETENTION_DAYS: "30"
+    volumes:
+      - backup_data:/backups
+    # 每天 03:00 UTC 备份一次
+    command: >
+      bash -c "
+        apt-get update -qq && apt-get install -y -qq cron > /dev/null &&
+        echo '0 3 * * * root /bin/bash -c \"pg_dump -h postgres -u $${POSTGRES_USER} -d $${POSTGRES_DB} --no-owner --no-privileges --clean --if-exists | gzip > /backups/\$\$(date -u +%Y%m%d_%H%M%S)_$${POSTGRES_DB}.sql.gz && find /backups -name \\\"*.sql.gz\\\" -mtime +$${RETENTION_DAYS} -delete\" > /var/log/pg_backup.log 2>&1' > /etc/cron.d/pg_backup &&
+        chmod 0644 /etc/cron.d/pg_backup &&
+        cron && tail -f /var/log/pg_backup.log
+      "
 
   redis:
     image: redis:7-alpine
@@ -36,6 +59,11 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       REDIS_URL: redis://redis:6379
+      # 阶段 16.1 安全基线：显式声明（缺一即启动失败，fail-closed）
+      APP_ENV: production
+      RBAC_STRICT: "true"
+      REQUIRE_API_KEY: "true"
+      ENV_API_KEY_FULL_ACCESS: "false"
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -46,6 +74,11 @@ services:
       interval: 15s
       timeout: 8s
       retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: '1.0'
 
   worker:
     build: ./backend
@@ -56,11 +89,18 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       REDIS_URL: redis://redis:6379
+      APP_ENV: production
+      RBAC_STRICT: "true"
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
     volumes:
       - app_storage:/app/storage
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: '1.0'
 
   frontend:
     build:
@@ -89,3 +129,4 @@ volumes:
   pgdata_prod:
   redisdata_prod:
   app_storage:
+  backup_data:
