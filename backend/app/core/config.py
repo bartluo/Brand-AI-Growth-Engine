@@ -8,8 +8,19 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _discover_env_file() -> str:
+    """自动查找 .env：优先 CWD，然后父目录（backend 启动时 .env 在项目根目录）。"""
+    cwd_env = Path(".env")
+    if cwd_env.is_file():
+        return str(cwd_env.resolve())
+    parent_env = Path("..") / ".env"
+    if parent_env.is_file():
+        return str(parent_env.resolve())
+    return str(cwd_env.resolve())  # 返回路径让 pydantic 报错或用默认
+
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=_discover_env_file(), env_file_encoding="utf-8", extra="ignore")
 
     app_env: str = "dev"
     log_level: str = "INFO"
@@ -56,9 +67,60 @@ class Settings(BaseSettings):
     require_api_key: bool = Field(default=False)
     api_keys: str = Field(default="")
 
+    # ===== 阶段 16.1：API Key 收敛策略 =====
+    # 启用数据库型 API Key（带 org/brand/permission 作用域，推荐主路径）
+    api_key_db_enabled: bool = Field(default=True)
+    # 旧的 .env 静态 API Key 是否保留全量品牌访问能力。
+    # False（默认，收敛）= 静态 key 不再跨品牌放行，仅作为最小权限降级，生产强制 False。
+    env_api_key_full_access: bool = Field(default=False)
+
     @property
     def valid_api_keys(self) -> list[str]:
         return [k.strip() for k in self.api_keys.split(",") if k.strip()]
+
+    # ===== RBAC 鉴权（阶段 15）=====
+    # JWT secret：**必须**在生产注入真实值，默认值仅用于本地开发
+    jwt_secret: str = Field(default="dev-insecure-jwt-secret-change-me")
+    jwt_algorithm: str = Field(default="HS256")
+    jwt_access_token_expire_minutes: int = Field(default=60)
+    jwt_refresh_token_expire_days: int = Field(default=30)
+    # RBAC 严格模式：true = 强制 JWT 权限检查；false = 开发宽松模式（允许 API Key / 无鉴权）
+    rbac_strict: bool = Field(default=False)
+
+    # ===== CORS（阶段 17 生产加固）=====
+    # 逗号分隔的允许来源；默认仅本地开发
+    cors_origins_raw: str = Field(default="http://localhost:3000,http://127.0.0.1:3000")
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins_raw.split(",") if o.strip()]
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.lower() in ("prod", "production")
+
+    def validate_production(self) -> list[str]:
+        """生产环境启动前校验，返回错误列表（空列表 = 通过）。
+
+        fail-closed 原则：任一安全项不满足（含变量缺失导致的默认宽松）都拒绝启动。
+        """
+        errors: list[str] = []
+        if not self.is_production:
+            return errors
+        if self.jwt_secret == "dev-insecure-jwt-secret-change-me":
+            errors.append("生产环境必须设置 JWT_SECRET（不能用默认值）")
+        if not self.require_api_key:
+            errors.append("生产环境必须 REQUIRE_API_KEY=true")
+        # rbac_strict 为布尔字段：变量缺失时默认 False，这里同时拦截"缺失"与"显式 false"
+        if self.rbac_strict is not True:
+            errors.append("生产环境必须 RBAC_STRICT=true（缺失或 false 均拒绝启动）")
+        if self.env_api_key_full_access:
+            errors.append("生产环境禁止 ENV_API_KEY_FULL_ACCESS=true（静态 Key 不得跨品牌全量放行）")
+        if "*" in self.cors_origins:
+            errors.append("生产环境 CORS 不允许通配符 *")
+        if "http://localhost" in self.cors_origins_raw or "http://127.0.0.1" in self.cors_origins_raw:
+            errors.append("生产环境 CORS 不应包含 localhost")
+        return errors
 
 
 @lru_cache
