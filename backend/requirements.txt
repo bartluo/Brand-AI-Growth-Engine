@@ -16,5 +16,8 @@ jieba==0.42.1
 pypdf==5.0.1
 python-docx==1.1.2
 beautifulsoup4==4.15.0
+PyJWT==2.15.1
+passlib==1.9.5
+bcrypt==5.0.0
 playwright==1.60.0
 pytest==8.3.3
