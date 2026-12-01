@@ -20,3 +20,15 @@ frontend/.env.local
 
 # 运行期存储（上传、原始回答、测试结果）
 storage/
+
+# ===== Wave 0 基线保护：产物/敏感/临时文件兜底 =====
+.env.*
+!.env.example
+*.tsbuildinfo
+*.log
+coverage/
+backups/
+stage14-full-inspection/
+.trae-html-share-packages/
+backend/scripts/_*
+backend/scripts/verify_security_e.py
