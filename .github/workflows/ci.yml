@@ -24,6 +24,8 @@ env:
   POSTGRES_USER: bage_ci
   POSTGRES_PASSWORD: ci_test_password
   POSTGRES_DB: bage_ci
+  # 知识文档等接口在请求链路内真实入队 arq，需要可达 Redis（无凭据的临时服务容器）。
+  REDIS_URL: redis://localhost:6379
   APP_ENV: dev
 
 jobs:
@@ -43,6 +45,16 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U bage_ci -d bage_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+      # 仅后端测试需要 Redis：知识文档创建会在请求内 arq.create_pool 入队。
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 10
