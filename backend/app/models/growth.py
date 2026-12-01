@@ -39,6 +39,10 @@ class GrowthTask(Base):
     due_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result_summary: Mapped[str | None] = mapped_column(Text)
     run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)
+    # —— M13 新增字段 ——
+    acceptance_criteria: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    retest_task_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)
+    blocked_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False

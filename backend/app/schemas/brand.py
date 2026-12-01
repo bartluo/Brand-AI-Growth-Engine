@@ -46,5 +46,8 @@ class BrandOut(BrandBase):
     model_config = ConfigDict(from_attributes=True)
     id: uuid.UUID
     slug: str
+    # 阶段 16.1（L6）：只读可信归属字段，值来自 DB 服务端关系，客户端不可伪造
+    org_id: uuid.UUID | None = None
+    team_id: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime

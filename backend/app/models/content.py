@@ -30,6 +30,9 @@ class ContentTopic(Base):
     search_intent: Mapped[str] = mapped_column(String(30), nullable=False, index=True)
     keywords: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     cluster: Mapped[str | None] = mapped_column(String(120), index=True)
+    # —— M12 新增字段 ——
+    cluster_type: Mapped[str | None] = mapped_column(String(30), index=True)
+    gap_covered: Mapped[bool] = mapped_column(Integer, nullable=False, default=0)
     outline: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     platform_suggestions: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     priority: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
@@ -75,6 +78,10 @@ class ContentAsset(Base):
     quality_scores: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     reviewer_note: Mapped[str | None] = mapped_column(Text)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # —— M12 新增字段 ——
+    canonical_url: Mapped[str | None] = mapped_column(Text)
+    primary_platform: Mapped[str | None] = mapped_column(String(40), index=True)
+    performance_status: Mapped[str] = mapped_column(String(20), nullable=False, default="NOT_FETCHED", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
