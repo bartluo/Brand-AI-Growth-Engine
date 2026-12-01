@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import { payloadCanAction, ActionCode } from "@/lib/auth";
 
 type Brand = { id: string; name: string };
 type Issue = {
@@ -105,7 +106,7 @@ export default function AuditsPage() {
               onChange={(e) => setPages(Number(e.target.value))} />
           </label>
         </div>
-        <button className="btn" onClick={startAudit}>开始诊断</button>
+        <button className="btn" disabled={!payloadCanAction("start_audit")} title={!payloadCanAction("start_audit") ? "无权限执行此操作" : ""} onClick={startAudit}>开始诊断</button>
         {message && <p className="text-sm text-slate-500">{message}</p>}
       </div>
 

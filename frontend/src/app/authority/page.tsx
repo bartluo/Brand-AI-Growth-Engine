@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import { payloadCanAction, ActionCode } from "@/lib/auth";
 
 type Brand = { id: string; name: string };
 type Source = {
@@ -102,7 +103,7 @@ export default function AuthorityPage() {
               value={form.trust_level}
               onChange={(e) => setForm({ ...form, trust_level: Number(e.target.value) })} />
           </label>
-          <button className="btn" onClick={create}>登记信源</button>
+          <button className="btn" disabled={!payloadCanAction("create_authority")} title={!payloadCanAction("create_authority") ? "无权限执行此操作" : ""} onClick={create}>登记信源</button>
           {message && <span className="text-sm text-slate-500">{message}</span>}
         </div>
       </div>
@@ -122,7 +123,7 @@ export default function AuthorityPage() {
                 <span className="badge bg-blue-50 text-blue-700 ml-2">{TYPE_LABELS[s.source_type]}</span>
                 <span className="badge bg-slate-100 ml-1">可信 {s.trust_level}</span>
               </div>
-              <button className="btn-ghost" onClick={() => check(s.id)}>检查公开页面</button>
+              <button className="btn-ghost" disabled={!payloadCanAction("check_authority")} title={!payloadCanAction("check_authority") ? "无权限执行此操作" : ""} onClick={() => check(s.id)}>检查公开页面</button>
             </div>
             <a className="text-brand underline break-all" href={s.url} target="_blank" rel="noreferrer">{s.url}</a>
             {s.last_checked_at && (

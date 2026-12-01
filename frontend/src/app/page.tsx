@@ -5,6 +5,12 @@ import { apiBase, apiFetch } from "@/lib/api";
 
 type Ready = { status: string; checks: Record<string, string> };
 
+const STATUS_MAP: Record<string, string> = { ok: "正常" };
+const CHECK_MAP: Record<string, string> = {
+  postgres: "PostgreSQL 数据库",
+  redis: "Redis 队列",
+};
+
 export default function DashboardPage() {
   const [ready, setReady] = useState<Ready | null>(null);
   const [error, setError] = useState("");
@@ -33,13 +39,13 @@ export default function DashboardPage() {
             <div>
               总体状态：
               <span className={`badge ${ready.status === "ok" ? "bg-green-100 text-green-700" : "bg-amber-100 text-amber-700"}`}>
-                {ready.status}
+                {STATUS_MAP[ready.status] || ready.status}
               </span>
             </div>
             {Object.entries(ready.checks).map(([k, v]) => (
               <div key={k} className="flex justify-between text-sm border-t pt-2">
-                <span>{k}</span>
-                <span className={v === "ok" ? "text-green-600" : "text-red-600"}>{v}</span>
+                <span>{CHECK_MAP[k] || k}</span>
+                <span className={v === "ok" ? "text-green-600" : "text-red-600"}>{STATUS_MAP[v] || v}</span>
               </div>
             ))}
           </div>

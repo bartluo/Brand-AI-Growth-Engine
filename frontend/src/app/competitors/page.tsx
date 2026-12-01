@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import { payloadCanAction, ActionCode } from "@/lib/auth";
 
 type Brand = { id: string; name: string };
 type Competitor = {
@@ -99,7 +100,7 @@ export default function CompetitorsPage() {
           onChange={(e) => setForm({ ...form, features: e.target.value })} />
         <textarea className="input" rows={2} placeholder="内容主题（每行一条）" value={form.content_themes}
           onChange={(e) => setForm({ ...form, content_themes: e.target.value })} />
-        <button className="btn" onClick={create}>建档</button>
+        <button className="btn" disabled={!payloadCanAction("create_competitor")} title={!payloadCanAction("create_competitor") ? "无权限执行此操作" : ""} onClick={create}>建档</button>
         {message && <span className="text-sm text-slate-500 ml-2">{message}</span>}
       </div>
 

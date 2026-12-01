@@ -1,51 +1,49 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+import SideNav from "@/components/side-nav";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Brand AI Growth Engine",
+  title: "品牌 AI 增长引擎",
   description: "品牌 AI 可发现性与推荐增长系统",
 };
 
-const NAV = [
-  { href: "/dashboard", label: "仪表盘" },
-  { href: "/", label: "系统总览" },
-  { href: "/brands", label: "品牌档案" },
-  { href: "/products", label: "产品管理" },
-  { href: "/facts", label: "品牌事实" },
-  { href: "/knowledge", label: "知识文档" },
-  { href: "/search", label: "检索测试" },
-  { href: "/audits", label: "官网诊断" },
-  { href: "/questions", label: "问题库" },
-  { href: "/ai-tests", label: "AI 测试" },
-  { href: "/ai-metrics", label: "可见性指标" },
-  { href: "/content", label: "GEO内容" },
-  { href: "/authority", label: "权威信源" },
-  { href: "/competitors", label: "竞品情报" },
-  { href: "/growth", label: "增长主控" },
-  { href: "/reports", label: "报告中心" },
+// 需要完整布局的路由前缀（侧边栏 + 主内容区）
+const WITH_LAYOUT_PREFIXES = [
+  "/dashboard", "/brands", "/products", "/facts", "/knowledge",
+  "/search", "/audits", "/questions", "/ai-tests", "/ai-metrics",
+  "/content", "/authority", "/competitors", "/growth", "/reports",
 ];
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+// 根路径 "/" 也需要布局，除了 /login /register
+function needsLayout(pathname: string): boolean {
+  if (pathname === "/login" || pathname === "/register") return false;
+  if (pathname === "/") return true;
+  return WITH_LAYOUT_PREFIXES.some((p) => pathname.startsWith(p));
+}
+
+// Server Component：用 cookie 判断是否显示布局（避免已登录用户被 middleware 拦截前看到空白）
+import { cookies } from "next/headers";
+
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  // 从 cookie 读 token — Server Component 里 cookies() 可以访问当前请求的 cookie
+  const cookieStore = await cookies();
+  const hasCookie = cookieStore.has("bage_access");
+
   return (
     <html lang="zh-CN">
       <body>
-        <div className="min-h-screen flex">
-          <aside className="w-56 bg-slate-900 text-slate-200 p-4 space-y-1">
-            <div className="text-base font-bold text-white mb-6">Brand AI Growth</div>
-            {NAV.map((item) => (
-              <Link
-                key={item.href}
-                href={item.href}
-                className="block rounded-lg px-3 py-2 text-sm hover:bg-slate-800"
-              >
-                {item.label}
-              </Link>
-            ))}
-          </aside>
-          <main className="flex-1 p-8 max-w-6xl">{children}</main>
-        </div>
+        <LayoutShell hasCookie={hasCookie}>{children}</LayoutShell>
       </body>
     </html>
+  );
+}
+
+// 分离 shell 让 SideNav 客户端组件可以正常工作
+function LayoutShell({ children, hasCookie }: { children: React.ReactNode; hasCookie: boolean }) {
+  return (
+    <div className="min-h-screen flex">
+      {hasCookie && <SideNav />}
+      <main className={`flex-1 p-8 ${hasCookie ? "max-w-6xl" : ""}`}>{children}</main>
+    </div>
   );
 }

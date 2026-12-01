@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import { payloadCanAction, ActionCode } from "@/lib/auth";
 
 type Brand = { id: string; name: string };
 type Platform = { code: string; name: string; adapter_key: string; configured: boolean };
@@ -120,7 +121,7 @@ export default function AITestsPage() {
               onChange={(e) => setLimit(Number(e.target.value))} />
           </label>
         </div>
-        <button className="btn" onClick={startRun}>开始测试</button>
+        <button className="btn" disabled={!payloadCanAction("start_ai_test")} title={!payloadCanAction("start_ai_test") ? "无权限执行此操作" : ""} onClick={startRun}>开始测试</button>
         {message && <p className="text-sm text-slate-500">{message}</p>}
       </div>
 
@@ -177,6 +178,7 @@ export default function AITestsPage() {
                     <span className="text-xs text-slate-500">人工修正等级：</span>
                     {[0, 1, 2, 3, 4, 5].map((lvl) => (
                       <button key={lvl} className="btn-ghost text-xs px-2 py-0.5"
+                        disabled={!payloadCanAction("review_ai_level")} title={!payloadCanAction("review_ai_level") ? "无权限执行此操作" : ""}
                         onClick={() => review(r.id, lvl)}>L{lvl}</button>
                     ))}
                   </div>

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import { payloadCanAction, ActionCode } from "@/lib/auth";
 
 type Brand = { id: string; name: string };
 type Fact = {
@@ -133,7 +134,7 @@ export default function FactsPage() {
           <input type="range" min={0} max={1} step={0.05} value={form.confidence}
             onChange={(e) => setForm({ ...form, confidence: Number(e.target.value) })} />
         </div>
-        <button className="btn" onClick={submit}>保存事实</button>
+        <button className="btn" disabled={!payloadCanAction("create_fact")} title={!payloadCanAction("create_fact") ? "无权限执行此操作" : ""} onClick={submit}>保存事实</button>
         {message && <p className="text-sm text-slate-500">{message}</p>}
       </div>
 
@@ -158,7 +159,7 @@ export default function FactsPage() {
                 )}
               </p>
               {f.review_status !== "verified" && f.source_url && (
-                <button className="btn-ghost mt-2" onClick={() => verify(f.id)}>标记为已验证</button>
+                <button className="btn-ghost mt-2" disabled={!payloadCanAction("verify_fact")} title={!payloadCanAction("verify_fact") ? "无权限执行此操作" : ""} onClick={() => verify(f.id)}>标记为已验证</button>
               )}
             </div>
           ))}

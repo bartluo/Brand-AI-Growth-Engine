@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import { payloadCanAction, ActionCode } from "@/lib/auth";
 
 type Brand = { id: string; name: string };
 type Doc = {
@@ -94,7 +95,7 @@ export default function KnowledgePage() {
         <input ref={fileRef} type="file"
           accept=".pdf,.docx,.md,.markdown,.txt,.html,.htm" />
         <p className="text-xs text-slate-400">支持 PDF / DOCX / Markdown / TXT / HTML</p>
-        <button className="btn" onClick={upload}>上传并入库</button>
+        <button className="btn" disabled={!payloadCanAction("upload_knowledge")} title={!payloadCanAction("upload_knowledge") ? "无权限执行此操作" : ""} onClick={upload}>上传并入库</button>
         {message && <p className="text-sm text-slate-500">{message}</p>}
       </div>
 

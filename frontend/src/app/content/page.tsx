@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import { payloadCanAction, ActionCode } from "@/lib/auth";
 
 type Brand = { id: string; name: string };
 type Topic = {
@@ -164,7 +165,7 @@ export default function ContentPage() {
                     {t.planned_date && <span className="badge bg-slate-100">{t.planned_date.slice(0, 10)}</span>}
                   </div>
                 </div>
-                <button className="btn shrink-0" onClick={() => generate(t.id)}>生成内容</button>
+                <button className="btn shrink-0" disabled={!payloadCanAction("generate_content")} title={!payloadCanAction("generate_content") ? "无权限执行此操作" : ""} onClick={() => generate(t.id)}>生成内容</button>
               </div>
               <div className="mt-2 text-slate-600">目标问题：{t.target_question}</div>
               <div className="text-slate-500">受众：{t.target_audience}</div>
@@ -205,11 +206,11 @@ export default function ContentPage() {
                 </div>
               </div>
               <div className="space-x-2">
-                <button className="btn-ghost" onClick={() => action("/fact-check")}>重新核验</button>
-                {asset.status === "draft" && <button className="btn-ghost" onClick={() => action("/submit")}>提交审核</button>}
-                {asset.status === "reviewing" && <button className="btn" onClick={() => action("/approve", { note: "后台审核通过" })}>通过</button>}
-                {asset.status === "reviewing" && <button className="btn-ghost" onClick={() => action("/reject", { note: "需要补充来源" })}>驳回</button>}
-                {asset.status === "approved" && <button className="btn" onClick={() => action("/publish")}>标记发布</button>}
+                <button className="btn-ghost" disabled={!payloadCanAction("audit_content")} title={!payloadCanAction("audit_content") ? "无权限执行此操作" : ""} onClick={() => action("/fact-check")}>重新核验</button>
+                {asset.status === "draft" && <button className="btn-ghost" disabled={!payloadCanAction("audit_content")} title={!payloadCanAction("audit_content") ? "无权限执行此操作" : ""} onClick={() => action("/submit")}>提交审核</button>}
+                {asset.status === "reviewing" && <button className="btn" disabled={!payloadCanAction("audit_content")} title={!payloadCanAction("audit_content") ? "无权限执行此操作" : ""} onClick={() => action("/approve", { note: "后台审核通过" })}>通过</button>}
+                {asset.status === "reviewing" && <button className="btn-ghost" disabled={!payloadCanAction("audit_content")} title={!payloadCanAction("audit_content") ? "无权限执行此操作" : ""} onClick={() => action("/reject", { note: "需要补充来源" })}>驳回</button>}
+                {asset.status === "approved" && <button className="btn" disabled={!payloadCanAction("publish_content")} title={!payloadCanAction("publish_content") ? "无权限执行此操作" : ""} onClick={() => action("/publish")}>标记发布</button>}
               </div>
             </div>
 
@@ -227,7 +228,7 @@ export default function ContentPage() {
                 <label className="label">正文编辑器（保存即创建版本并重新评分）</label>
                 <textarea className="input h-96 font-mono text-xs" value={draftBody}
                   onChange={(e) => setDraftBody(e.target.value)} />
-                <button className="btn mt-2" onClick={saveEdit}>保存修改</button>
+                <button className="btn mt-2" disabled={!payloadCanAction("generate_content")} title={!payloadCanAction("generate_content") ? "无权限执行此操作" : ""} onClick={saveEdit}>保存修改</button>
               </div>
               <div className="space-y-3 text-sm">
                 <div>

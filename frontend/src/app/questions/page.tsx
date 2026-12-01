@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import { payloadCanAction, ActionCode } from "@/lib/auth";
 
 type Brand = { id: string; name: string };
 type Question = {
@@ -92,7 +93,7 @@ export default function QuestionsPage() {
             <option value="zh-CN">中文</option>
             <option value="en-US">English</option>
           </select>
-          <button className="btn" onClick={create}>添加问题</button>
+          <button className="btn" disabled={!payloadCanAction("create_question")} title={!payloadCanAction("create_question") ? "无权限执行此操作" : ""} onClick={create}>添加问题</button>
           {message && <span className="text-sm text-slate-500">{message}</span>}
         </div>
       </div>
@@ -112,7 +113,7 @@ export default function QuestionsPage() {
                 <p>{q.question_text}</p>
               </div>
               {q.status === "active" && (
-                <button className="btn-ghost shrink-0" onClick={() => archive(q.id)}>归档</button>
+                <button className="btn-ghost shrink-0" disabled={!payloadCanAction("archive_question")} title={!payloadCanAction("archive_question") ? "无权限执行此操作" : ""} onClick={() => archive(q.id)}>归档</button>
               )}
             </div>
           ))}

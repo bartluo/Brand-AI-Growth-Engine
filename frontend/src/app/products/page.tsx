@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import { payloadCanAction, ActionCode } from "@/lib/auth";
 
 type Brand = { id: string; name: string };
 type Product = {
@@ -97,7 +98,7 @@ export default function ProductsPage() {
           <label className="label">核心功能（每行一条）</label>
           <textarea className="input" rows={3} value={features} onChange={(e) => setFeatures(e.target.value)} />
         </div>
-        <button className="btn" onClick={submit}>创建产品</button>
+        <button className="btn" disabled={!payloadCanAction("create_product")} title={!payloadCanAction("create_product") ? "无权限执行此操作" : ""} onClick={submit}>创建产品</button>
         {message && <p className="text-sm text-slate-500">{message}</p>}
       </div>
 

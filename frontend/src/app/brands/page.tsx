@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import { payloadCanAction, ActionCode } from "@/lib/auth";
 
 type Brand = {
   id: string;
@@ -34,6 +35,26 @@ const EMPTY = {
   target_users: "",
   core_values: "",
   keywords: "",
+};
+
+const FIELD_LABELS: Record<string, string> = {
+  name: "品牌名称",
+  slug: "品牌标识（URL）",
+  name_en: "英文名称",
+  website_url: "官网地址",
+  description: "品牌简介",
+  positioning: "核心定位",
+  industry: "所属行业",
+  target_market: "目标市场",
+  target_users: "目标用户",
+  core_values: "核心价值",
+  keywords: "关键词（逗号分隔）",
+};
+
+const STATUS_MAP: Record<string, string> = {
+  active: "活跃",
+  inactive: "未启用",
+  archived: "已归档",
 };
 
 export default function BrandsPage() {
@@ -75,7 +96,7 @@ export default function BrandsPage() {
         <div className="grid grid-cols-2 gap-3">
           {(Object.keys(EMPTY) as (keyof typeof EMPTY)[]).map((key) => (
             <div key={key}>
-              <label className="label">{key}</label>
+              <label className="label">{FIELD_LABELS[key] || key}</label>
               <input
                 className="input"
                 value={form[key]}
@@ -84,7 +105,7 @@ export default function BrandsPage() {
             </div>
           ))}
         </div>
-        <button className="btn" onClick={submit}>创建品牌</button>
+        <button className="btn" disabled={!payloadCanAction("create_brand")} title={!payloadCanAction("create_brand") ? "无权限执行此操作" : ""} onClick={submit}>创建品牌</button>
         {message && <p className="text-sm text-slate-500">{message}</p>}
       </div>
 
@@ -95,7 +116,7 @@ export default function BrandsPage() {
             <div key={b.id} className="border rounded-lg p-4 text-sm">
               <div className="flex justify-between">
                 <span className="font-semibold">{b.name}</span>
-                <span className="badge bg-slate-100 text-slate-600">{b.status}</span>
+                <span className="badge bg-slate-100 text-slate-600">{STATUS_MAP[b.status] || b.status}</span>
               </div>
               <div className="text-slate-500 mt-1">
                 {b.industry || "未填行业"} · {b.target_market || "未填目标市场"} ·{" "}
