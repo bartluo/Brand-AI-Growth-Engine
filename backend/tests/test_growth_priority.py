@@ -26,12 +26,15 @@ def test_priority_bands() -> None:
     assert priority_band(2).startswith("P3")
 
 
-def test_all_twelve_tools_registered() -> None:
+def test_all_seventeen_tools_registered() -> None:
     expected = {
         "brand_init", "brand_scan", "website_audit", "knowledge_search",
         "content_generate", "content_validate", "authority_scan",
         "ai_test_run", "competitor_scan", "growth_plan",
         "task_execute", "growth_report",
+        # M13 新增
+        "growth_diagnose", "growth_strategies", "growth_plan_create",
+        "growth_retest", "growth_cockpit",
     }
     assert set(TOOL_SPECS) == expected
 

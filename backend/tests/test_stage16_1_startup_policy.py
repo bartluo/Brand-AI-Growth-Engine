@@ -1,0 +1,63 @@
+"""阶段 16.1 L1 验收：生产环境 fail-closed 启动保护。
+
+验证 validate_production()：
+- 生产环境 RBAC_STRICT 缺失/false → 拒绝启动
+- 生产环境 ENV_API_KEY_FULL_ACCESS=true → 拒绝启动
+- 生产环境默认 JWT_SECRET → 拒绝启动
+- 全部合规 → 通过
+"""
+from __future__ import annotations
+
+import pytest
+
+from app.core.config import get_settings
+
+
+@pytest.fixture(autouse=True)
+def _reset_env(monkeypatch):
+    """把全局 settings 复位到已知生产配置，测试间互不污染。"""
+    monkeypatch.setattr(settings, "app_env", "production")
+    monkeypatch.setattr(settings, "jwt_secret", "test-prod-secret-0123456789abcdef")
+    monkeypatch.setattr(settings, "require_api_key", True)
+    monkeypatch.setattr(settings, "rbac_strict", True)
+    monkeypatch.setattr(settings, "env_api_key_full_access", False)
+    monkeypatch.setattr(settings, "cors_origins_raw", "https://app.example.com")
+    yield
+
+
+settings = get_settings()
+
+
+def test_production_compliant_passes() -> None:
+    assert settings.validate_production() == []
+
+
+def test_production_rbac_strict_false_rejected(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "rbac_strict", False)
+    errors = settings.validate_production()
+    assert any("RBAC_STRICT" in e for e in errors)
+
+
+def test_production_env_key_full_access_rejected(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "env_api_key_full_access", True)
+    errors = settings.validate_production()
+    assert any("ENV_API_KEY_FULL_ACCESS" in e for e in errors)
+
+
+def test_production_default_jwt_secret_rejected(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "jwt_secret", "dev-insecure-jwt-secret-change-me")
+    errors = settings.validate_production()
+    assert any("JWT_SECRET" in e for e in errors)
+
+
+def test_production_require_api_key_off_rejected(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "require_api_key", False)
+    errors = settings.validate_production()
+    assert any("REQUIRE_API_KEY" in e for e in errors)
+
+
+def test_non_production_skips_validation(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "app_env", "dev")
+    monkeypatch.setattr(settings, "rbac_strict", False)  # dev 允许宽松
+    monkeypatch.setattr(settings, "env_api_key_full_access", True)  # dev 允许（默认收敛开关）
+    assert settings.validate_production() == []
