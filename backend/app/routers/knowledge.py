@@ -6,6 +6,9 @@ from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.auth.context import AuthContext
+from app.auth.dependencies import get_auth_context, require_permission
+from app.auth.resource_guard import require_resource_brand
 from app.core.config import settings
 from app.core.exceptions import NotFoundError, ValidationError
 from app.db.session import get_db
@@ -19,7 +22,16 @@ from app.worker.queue import enqueue_document_processing
 router = APIRouter(prefix="/api/v1/knowledge", tags=["M03 知识引擎"])
 
 
-@router.post("/documents", response_model=DocumentOut, status_code=202)
+def _check_brand(ctx: AuthContext, brand_id: uuid.UUID, label: str) -> None:
+    """JWT 用户做品牌归属校验；API Key 走其作用域；宽松模式匿名跳过。"""
+    if ctx.user_id is not None and not ctx.is_super_admin:
+        if not ctx.can_access_brand(brand_id):
+            from fastapi import HTTPException
+            raise HTTPException(status_code=403, detail=f"无权限访问品牌 {brand_id}（{label}）")
+
+
+@router.post("/documents", response_model=DocumentOut, status_code=202,
+             dependencies=[Depends(require_permission("knowledge.upload"))])
 async def upload_document(
     file: UploadFile = File(...),
     brand_id: uuid.UUID = Form(...),
@@ -30,6 +42,9 @@ async def upload_document(
     if not db.get(Brand, brand_id):
         raise NotFoundError("品牌", str(brand_id))
     doc_type = detect_doc_type(file.filename or "")
+    # detect_doc_type 返回规范类型名（pdf/docx/markdown/txt/html），此处与扩展名集合对齐比较
+    if ("." + doc_type) not in SUPPORTED_EXTENSIONS:
+        raise ValidationError(f"不支持的文件类型：{file.filename or ''}（允许：{', '.join(SUPPORTED_EXTENSIONS)}）")
 
     # 同名文档再次上传 = 新版本：旧版本归档，新版本重新入队
     base_title = title or (file.filename or "未命名文档")
@@ -47,6 +62,10 @@ async def upload_document(
     stored_name = f"{uuid.uuid4().hex}{('.' + doc_type) if doc_type != 'markdown' else '.md'}"
     stored_path = brand_dir / stored_name
     content = await file.read()
+    # M14 安全加固：文件大小上限 20MB
+    MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise ValidationError(f"文件过大（{len(content)//1024//1024}MB），上限 20MB")
     if not content:
         raise ValidationError("上传文件为空")
     stored_path.write_bytes(content)
@@ -71,7 +90,8 @@ async def upload_document(
     return DocumentOut.model_validate(document)
 
 
-@router.get("/documents", response_model=Page[DocumentOut])
+@router.get("/documents", response_model=Page[DocumentOut],
+            dependencies=[Depends(require_permission("knowledge.view"))])
 def list_documents(
     brand_id: uuid.UUID,
     status: str | None = None,
@@ -89,7 +109,9 @@ def list_documents(
     return Page(items=[DocumentOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
-@router.get("/documents/{document_id}", response_model=DocumentOut)
+@router.get("/documents/{document_id}", response_model=DocumentOut,
+            dependencies=[Depends(require_permission("knowledge.view")),
+                          Depends(require_resource_brand(KnowledgeDocument, "document_id"))])
 def get_document(document_id: uuid.UUID, db: Session = Depends(get_db)) -> DocumentOut:
     document = db.get(KnowledgeDocument, document_id)
     if not document:
@@ -97,7 +119,9 @@ def get_document(document_id: uuid.UUID, db: Session = Depends(get_db)) -> Docum
     return DocumentOut.model_validate(document)
 
 
-@router.get("/documents/{document_id}/chunks")
+@router.get("/documents/{document_id}/chunks",
+            dependencies=[Depends(require_permission("knowledge.view")),
+                          Depends(require_resource_brand(KnowledgeDocument, "document_id"))])
 def get_document_chunks(document_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
     document = db.get(KnowledgeDocument, document_id)
     if not document:
@@ -108,7 +132,9 @@ def get_document_chunks(document_id: uuid.UUID, db: Session = Depends(get_db)) -
     return {"document_id": str(document_id), "chunk_count": count}
 
 
-@router.post("/documents/{document_id}/reprocess", response_model=DocumentOut, status_code=202)
+@router.post("/documents/{document_id}/reprocess", response_model=DocumentOut, status_code=202,
+             dependencies=[Depends(require_permission("knowledge.edit")),
+                           Depends(require_resource_brand(KnowledgeDocument, "document_id"))])
 async def reprocess_document(document_id: uuid.UUID, db: Session = Depends(get_db)) -> DocumentOut:
     document = db.get(KnowledgeDocument, document_id)
     if not document:
@@ -121,7 +147,9 @@ async def reprocess_document(document_id: uuid.UUID, db: Session = Depends(get_d
     return DocumentOut.model_validate(document)
 
 
-@router.delete("/documents/{document_id}", status_code=204, response_model=None)
+@router.delete("/documents/{document_id}", status_code=204, response_model=None,
+               dependencies=[Depends(require_permission("knowledge.delete")),
+                             Depends(require_resource_brand(KnowledgeDocument, "document_id"))])
 def delete_document(document_id: uuid.UUID, db: Session = Depends(get_db)) -> None:
     document = db.get(KnowledgeDocument, document_id)
     if not document:
@@ -138,7 +166,10 @@ def delete_document(document_id: uuid.UUID, db: Session = Depends(get_db)) -> No
         pass
 
 
-@router.post("/search", response_model=SearchResponse)
-def search(payload: SearchRequest) -> SearchResponse:
+@router.post("/search", response_model=SearchResponse,
+             dependencies=[Depends(require_permission("knowledge.view"))])
+def search(payload: SearchRequest,
+           ctx: AuthContext = Depends(get_auth_context)) -> SearchResponse:
+    _check_brand(ctx, payload.brand_id, "POST /knowledge/search")
     # 真实向量检索：查询向量化 → pgvector 余弦距离排序，无任何固定返回
     return knowledge_search(payload)

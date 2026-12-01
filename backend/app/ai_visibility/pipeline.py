@@ -200,13 +200,22 @@ async def run_ai_test(run_id: str) -> dict:
             logger.info("AI 测试 %s 完成：成功 %d 失败 %d", run_id, succeeded, failed)
             return {"run_id": run_id, "succeeded": succeeded, "failed": failed}
         except Exception as exc:
+            from app.adapters.provider_error import ProviderError
             db.rollback()
             run = db.get(AITestRun, run_uuid)
             run.status = "failed"
-            run.error_summary = str(exc)[:1000]
             run.finished_at = datetime.now(timezone.utc)
+            # Provider 不可重试错误 → 标记原因后正常返回（不 raise，避免 Worker 盲目重试）
+            if isinstance(exc, ProviderError) and not exc.retryable:
+                run.error_summary = f"{exc.front_code}: {exc.message}"
+                db.commit()
+                logger.warning("AI 测试 %s 终止（Provider 不可重试）: %s", run_id, exc.message)
+                return {"run_id": run_id, "retryable": False,
+                        "reason": exc.front_code, "message": exc.message}
+            # 基础设施故障 / 编程错误 → raise 让 Worker 按 max_tries 重试
+            run.error_summary = str(exc)[:1000]
             db.commit()
-            logger.exception("AI 测试 %s 失败: %s", run_id, exc)
+            logger.exception("AI 测试 %s 失败（基础设施/未知）: %s", run_id, exc)
             raise
 
 

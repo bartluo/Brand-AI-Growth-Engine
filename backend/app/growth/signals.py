@@ -115,6 +115,25 @@ def generate_growth_tasks(brand_id: str) -> dict:
                 action="manual_create_competitor", payload={"brand_id": brand_id},
             )
 
+        # 兜底：没有任何条件命中时，基于 M12 诊断信号生成基础任务
+        if created == 0:
+            from app.growth.diagnoser import run_diagnosis
+            diag = run_diagnosis(brand_id, persist=False)
+            problems = diag.get("problems", [])
+            for p in problems[:5]:
+                pt = p.get("problem_type", "")
+                problem_text = p.get("problem", "")[:60]
+                source_mod = p.get("source_module", "diagnosis")
+                _add_task(
+                    db, brand_id=brand_uuid,
+                    title=f"[M12 诊断] {problem_text}",
+                    category=f"diagnosis:{pt}", source_module=source_mod,
+                    source_ref={"problem": p},
+                    impact=4, confidence=3, urgency=4, effort=2,
+                    action="manual_fix", payload={"brand_id": brand_id, "problem_type": pt},
+                )
+                created.append({"title": problem_text})
+
         db.flush()
         tasks = db.execute(
             select(GrowthTask).where(

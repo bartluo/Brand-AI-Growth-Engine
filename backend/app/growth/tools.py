@@ -58,6 +58,17 @@ TOOL_SPECS: dict[str, ToolSpec] = {
     "task_execute": ToolSpec("task_execute", "执行单个增长任务（外部影响需审批）",
                              ("brand_id", "task_id"), "external", True),
     "growth_report": ToolSpec("growth_report", "汇总跨模块增长报告", ("brand_id",), "read"),
+    # —— M13 新增工具 ——
+    "growth_diagnose": ToolSpec("growth_diagnose", "品牌增长诊断（12 类问题 + 8 类机会）",
+                                ("brand_id",), "read"),
+    "growth_strategies": ToolSpec("growth_strategies", "基于诊断生成 8 类优化策略",
+                                  ("brand_id",), "write"),
+    "growth_plan_create": ToolSpec("growth_plan_create", "创建 7/30/90 天增长计划",
+                                    ("brand_id", "horizon"), "write"),
+    "growth_retest": ToolSpec("growth_retest", "执行复测（before/after 对比）",
+                               ("retest_id",), "read"),
+    "growth_cockpit": ToolSpec("growth_cockpit", "增长驾驶舱快照",
+                                ("brand_id",), "read"),
 }
 
 
@@ -237,6 +248,53 @@ def t_growth_report(payload: dict) -> dict:
     return _ok("growth_report", build_growth_report(payload["brand_id"]))
 
 
+# —— M13 新增工具 ——
+
+def t_growth_diagnose(payload: dict) -> dict:
+    from app.growth.diagnoser import run_diagnosis
+    result = run_diagnosis(str(payload["brand_id"]), persist=True, trigger="agent")
+    return _ok("growth_diagnose", result)
+
+
+def t_growth_strategies(payload: dict) -> dict:
+    from app.growth.diagnoser import run_diagnosis
+    from app.growth.strategy_generator import generate_strategies
+    from app.db.session import SessionLocal
+    from app.models import GrowthDiagnosis
+    import uuid as _uuid
+
+    brand_id = str(payload["brand_id"])
+    diagnosis_id = payload.get("diagnosis_id")
+    if not diagnosis_id:
+        diag = run_diagnosis(brand_id, persist=True, trigger="agent_strategies")
+        problems, opportunities = diag["problems"], diag["opportunities"]
+        diagnosis_id = diag.get("diagnosis_id")
+    else:
+        with SessionLocal() as db:
+            d = db.get(GrowthDiagnosis, _uuid.UUID(str(diagnosis_id)))
+            if not d:
+                return _fail("growth_strategies", f"诊断不存在: {diagnosis_id}")
+            problems, opportunities = d.problems or [], d.opportunities or []
+    drafts = generate_strategies(brand_id, problems, opportunities,
+                                  diagnosis_id=str(diagnosis_id), persist=True)
+    return _ok("growth_strategies", {"strategies_count": len(drafts), "diagnosis_id": diagnosis_id})
+
+
+def t_growth_plan_create(payload: dict) -> dict:
+    from app.growth.planner import generate_plan
+    return _ok("growth_plan_create", generate_plan(str(payload["brand_id"]), str(payload.get("horizon", "30d"))))
+
+
+def t_growth_retest(payload: dict) -> dict:
+    from app.growth.retest import run_retest
+    return _ok("growth_retest", run_retest(str(payload["retest_id"])))
+
+
+def t_growth_cockpit(payload: dict) -> dict:
+    from app.growth.cockpit import build_cockpit
+    return _ok("growth_cockpit", build_cockpit(str(payload["brand_id"])))
+
+
 IMPL: dict[str, Callable[[dict], dict]] = {
     "brand_init": t_brand_init,
     "brand_scan": t_brand_scan,
@@ -250,6 +308,11 @@ IMPL: dict[str, Callable[[dict], dict]] = {
     "growth_plan": t_growth_plan,
     "task_execute": t_task_execute,
     "growth_report": t_growth_report,
+    "growth_diagnose": t_growth_diagnose,
+    "growth_strategies": t_growth_strategies,
+    "growth_plan_create": t_growth_plan_create,
+    "growth_retest": t_growth_retest,
+    "growth_cockpit": t_growth_cockpit,
 }
 
 

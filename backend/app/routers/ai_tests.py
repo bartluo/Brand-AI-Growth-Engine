@@ -10,6 +10,8 @@ from sqlalchemy.orm import Session
 from app.adapters.ai_platform import get_chat_adapter
 from app.ai_visibility.metrics import compute_brand_trends, compute_run_metrics
 from app.ai_visibility.pipeline import _brand_context, analyze_manual_answer, _persist_result, _store_raw
+from app.auth.dependencies import require_permission
+from app.auth.resource_guard import require_resource_brand
 from app.core.exceptions import NotFoundError, ValidationError
 from app.db.session import get_db
 from app.models import AITestResult, AITestRun, AIPlatform, Brand, QueryQuestion
@@ -28,7 +30,8 @@ from app.core.config import settings
 router = APIRouter(prefix="/api/v1/ai-tests", tags=["M02/M08 AI 可见性测试"])
 
 
-@router.get("/platforms", response_model=list[PlatformOut])
+@router.get("/platforms", response_model=list[PlatformOut],
+            dependencies=[Depends(require_permission("ai_test.view"))])
 def list_platforms(db: Session = Depends(get_db)) -> list[PlatformOut]:
     rows = db.execute(select(AIPlatform).where(AIPlatform.status == "active")).scalars()
     result = []
@@ -49,7 +52,8 @@ def list_platforms(db: Session = Depends(get_db)) -> list[PlatformOut]:
     return result
 
 
-@router.post("/runs", response_model=RunOut, status_code=202)
+@router.post("/runs", response_model=RunOut, status_code=202,
+             dependencies=[Depends(require_permission("ai_test.run"))])
 async def create_run(payload: RunCreate, db: Session = Depends(get_db)) -> RunOut:
     brand = db.get(Brand, payload.brand_id)
     if not brand:
@@ -90,7 +94,8 @@ async def create_run(payload: RunCreate, db: Session = Depends(get_db)) -> RunOu
     return RunOut.model_validate(run)
 
 
-@router.get("/runs", response_model=Page[RunOut])
+@router.get("/runs", response_model=Page[RunOut],
+            dependencies=[Depends(require_permission("ai_test.view"))])
 def list_runs(
     brand_id: uuid.UUID,
     page: int = Query(1, ge=1),
@@ -107,7 +112,9 @@ def list_runs(
     return Page(items=[RunOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
-@router.get("/runs/{run_id}", response_model=RunOut)
+@router.get("/runs/{run_id}", response_model=RunOut,
+            dependencies=[Depends(require_permission("ai_test.view")),
+                          Depends(require_resource_brand(AITestRun, "run_id"))])
 def get_run(run_id: uuid.UUID, db: Session = Depends(get_db)) -> RunOut:
     run = db.get(AITestRun, run_id)
     if not run:
@@ -115,7 +122,9 @@ def get_run(run_id: uuid.UUID, db: Session = Depends(get_db)) -> RunOut:
     return RunOut.model_validate(run)
 
 
-@router.get("/runs/{run_id}/results", response_model=list[ResultOut])
+@router.get("/runs/{run_id}/results", response_model=list[ResultOut],
+            dependencies=[Depends(require_permission("ai_test.view")),
+                          Depends(require_resource_brand(AITestRun, "run_id"))])
 def list_results(run_id: uuid.UUID, db: Session = Depends(get_db)) -> list[ResultOut]:
     if not db.get(AITestRun, run_id):
         raise NotFoundError("测试运行", str(run_id))
@@ -125,20 +134,25 @@ def list_results(run_id: uuid.UUID, db: Session = Depends(get_db)) -> list[Resul
     return [ResultOut.model_validate(r) for r in rows]
 
 
-@router.get("/runs/{run_id}/metrics")
+@router.get("/runs/{run_id}/metrics",
+            dependencies=[Depends(require_permission("ai_test.view")),
+                          Depends(require_resource_brand(AITestRun, "run_id"))])
 def run_metrics(run_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
     if not db.get(AITestRun, run_id):
         raise NotFoundError("测试运行", str(run_id))
     return compute_run_metrics(str(run_id), db)
 
 
-@router.get("/trends")
+@router.get("/trends",
+            dependencies=[Depends(require_permission("ai_test.view"))])
 def trends(brand_id: uuid.UUID, limit: int = Query(20, ge=1, le=100),
            db: Session = Depends(get_db)) -> list[dict]:
     return compute_brand_trends(str(brand_id), db, limit)
 
 
-@router.post("/runs/{run_id}/manual-results", response_model=ResultOut, status_code=201)
+@router.post("/runs/{run_id}/manual-results", response_model=ResultOut, status_code=201,
+             dependencies=[Depends(require_permission("ai_test.run")),
+                           Depends(require_resource_brand(AITestRun, "run_id"))])
 def submit_manual_answer(run_id: uuid.UUID, payload: ManualAnswerIn,
                          db: Session = Depends(get_db)) -> ResultOut:
     """无官方 API 平台的人工录入通道，与自动调用共用分析规则。"""
@@ -175,7 +189,9 @@ def submit_manual_answer(run_id: uuid.UUID, payload: ManualAnswerIn,
     return ResultOut.model_validate(result)
 
 
-@router.patch("/results/{result_id}/review", response_model=ResultOut)
+@router.patch("/results/{result_id}/review", response_model=ResultOut,
+              dependencies=[Depends(require_permission("ai_test.run")),
+                            Depends(require_resource_brand(AITestResult, "result_id"))])
 def review_result(result_id: uuid.UUID, payload: ReviewIn,
                   db: Session = Depends(get_db)) -> ResultOut:
     """人工复核：可修正推荐等级，复核后指标以 reviewed_level 为准。"""

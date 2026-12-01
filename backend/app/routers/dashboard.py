@@ -7,6 +7,7 @@ from fastapi.responses import Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import require_permission
 from app.core.exceptions import ValidationError
 from app.dashboard.reports import PERIOD_DAYS, build_report, export_report
 from app.dashboard.service import build_dashboard
@@ -16,12 +17,14 @@ from app.models import AuthoritySource, SourceCheck
 router = APIRouter(tags=["后台仪表盘与报告"])
 
 
-@router.get("/api/v1/dashboard/summary")
+@router.get("/api/v1/dashboard/summary",
+            dependencies=[Depends(require_permission("dashboard.view"))])
 def dashboard_summary(brand_id: uuid.UUID) -> dict:
     return build_dashboard(str(brand_id))
 
 
-@router.get("/api/v1/authority-sources/trend")
+@router.get("/api/v1/authority-sources/trend",
+            dependencies=[Depends(require_permission("authority.view"))])
 def authority_trend(brand_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
     """信源变化趋势：每个信源的最近状态 + 累计检查次数。"""
     sources = db.execute(
@@ -49,7 +52,8 @@ def authority_trend(brand_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
     return {"total": len(items), "mentioned": mentioned, "sources": items}
 
 
-@router.get("/api/v1/reports")
+@router.get("/api/v1/reports",
+            dependencies=[Depends(require_permission("report.view"))])
 def get_report(
     brand_id: uuid.UUID,
     report_type: str = Query(pattern="^(growth|ai_visibility|website_diagnosis|competitor|content)$"),
@@ -58,7 +62,8 @@ def get_report(
     return build_report(str(brand_id), report_type, period)
 
 
-@router.get("/api/v1/reports/export")
+@router.get("/api/v1/reports/export",
+            dependencies=[Depends(require_permission("report.export"))])
 def export(
     brand_id: uuid.UUID,
     report_type: str = Query(pattern="^(growth|ai_visibility|website_diagnosis|competitor|content)$"),

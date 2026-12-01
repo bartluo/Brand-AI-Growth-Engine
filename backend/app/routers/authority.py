@@ -6,6 +6,8 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import require_permission
+from app.auth.resource_guard import require_resource_brand
 from app.authority.checker import check_source
 from app.core.exceptions import NotFoundError, ValidationError
 from app.db.session import get_db
@@ -16,7 +18,8 @@ from app.schemas.common import Page
 router = APIRouter(prefix="/api/v1/authority-sources", tags=["M06 权威信源"])
 
 
-@router.get("", response_model=Page[SourceOut])
+@router.get("", response_model=Page[SourceOut],
+            dependencies=[Depends(require_permission("authority.view"))])
 def list_sources(
     brand_id: uuid.UUID,
     source_type: str | None = None,
@@ -37,7 +40,8 @@ def list_sources(
     return Page(items=[SourceOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
-@router.post("", response_model=SourceOut, status_code=201)
+@router.post("", response_model=SourceOut, status_code=201,
+             dependencies=[Depends(require_permission("authority.edit"))])
 def create_source(payload: SourceCreate, db: Session = Depends(get_db)) -> SourceOut:
     if not db.get(Brand, payload.brand_id):
         raise NotFoundError("品牌", str(payload.brand_id))
@@ -56,7 +60,9 @@ def create_source(payload: SourceCreate, db: Session = Depends(get_db)) -> Sourc
     return SourceOut.model_validate(source)
 
 
-@router.patch("/{source_id}", response_model=SourceOut)
+@router.patch("/{source_id}", response_model=SourceOut,
+              dependencies=[Depends(require_permission("authority.edit")),
+                            Depends(require_resource_brand(AuthoritySource, "source_id"))])
 def update_source(source_id: uuid.UUID, payload: SourceUpdate,
                   db: Session = Depends(get_db)) -> SourceOut:
     source = db.get(AuthoritySource, source_id)
@@ -69,7 +75,9 @@ def update_source(source_id: uuid.UUID, payload: SourceUpdate,
     return SourceOut.model_validate(source)
 
 
-@router.post("/{source_id}/check", response_model=CheckOut, status_code=201)
+@router.post("/{source_id}/check", response_model=CheckOut, status_code=201,
+             dependencies=[Depends(require_permission("authority.edit")),
+                           Depends(require_resource_brand(AuthoritySource, "source_id"))])
 def run_check(source_id: uuid.UUID, db: Session = Depends(get_db)) -> CheckOut:
     """同步执行一次公开页面检查（单页，受 SSRF 防护约束）。"""
     source = db.get(AuthoritySource, source_id)
@@ -83,7 +91,9 @@ def run_check(source_id: uuid.UUID, db: Session = Depends(get_db)) -> CheckOut:
     return CheckOut.model_validate(check)
 
 
-@router.get("/{source_id}/checks", response_model=list[CheckOut])
+@router.get("/{source_id}/checks", response_model=list[CheckOut],
+            dependencies=[Depends(require_permission("authority.view")),
+                          Depends(require_resource_brand(AuthoritySource, "source_id"))])
 def list_checks(source_id: uuid.UUID, db: Session = Depends(get_db)) -> list[CheckOut]:
     if not db.get(AuthoritySource, source_id):
         raise NotFoundError("信源", str(source_id))

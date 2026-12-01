@@ -6,6 +6,8 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import require_permission
+from app.auth.resource_guard import require_resource_brand
 from app.core.exceptions import NotFoundError
 from app.db.session import get_db
 from app.models import Brand, QueryQuestion
@@ -15,7 +17,8 @@ from app.schemas.question import QuestionBulkCreate, QuestionCreate, QuestionOut
 router = APIRouter(prefix="/api/v1/questions", tags=["M02 问题库"])
 
 
-@router.get("", response_model=Page[QuestionOut])
+@router.get("", response_model=Page[QuestionOut],
+            dependencies=[Depends(require_permission("question.view"))])
 def list_questions(
     brand_id: uuid.UUID,
     category: str | None = None,
@@ -40,7 +43,8 @@ def list_questions(
     return Page(items=[QuestionOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
-@router.post("", response_model=QuestionOut, status_code=201)
+@router.post("", response_model=QuestionOut, status_code=201,
+             dependencies=[Depends(require_permission("question.edit"))])
 def create_question(payload: QuestionCreate, db: Session = Depends(get_db)) -> QuestionOut:
     if not db.get(Brand, payload.brand_id):
         raise NotFoundError("品牌", str(payload.brand_id))
@@ -51,7 +55,8 @@ def create_question(payload: QuestionCreate, db: Session = Depends(get_db)) -> Q
     return QuestionOut.model_validate(question)
 
 
-@router.post("/bulk", status_code=201)
+@router.post("/bulk", status_code=201,
+             dependencies=[Depends(require_permission("question.edit"))])
 def bulk_create(payload: QuestionBulkCreate, db: Session = Depends(get_db)) -> dict:
     if not db.get(Brand, payload.brand_id):
         raise NotFoundError("品牌", str(payload.brand_id))
@@ -61,7 +66,9 @@ def bulk_create(payload: QuestionBulkCreate, db: Session = Depends(get_db)) -> d
     return {"created": len(rows)}
 
 
-@router.patch("/{question_id}", response_model=QuestionOut)
+@router.patch("/{question_id}", response_model=QuestionOut,
+              dependencies=[Depends(require_permission("question.edit")),
+                            Depends(require_resource_brand(QueryQuestion, "question_id"))])
 def update_question(question_id: uuid.UUID, payload: QuestionUpdate,
                     db: Session = Depends(get_db)) -> QuestionOut:
     question = db.get(QueryQuestion, question_id)
@@ -74,7 +81,9 @@ def update_question(question_id: uuid.UUID, payload: QuestionUpdate,
     return QuestionOut.model_validate(question)
 
 
-@router.delete("/{question_id}", status_code=204, response_model=None)
+@router.delete("/{question_id}", status_code=204, response_model=None,
+               dependencies=[Depends(require_permission("question.edit")),
+                             Depends(require_resource_brand(QueryQuestion, "question_id"))])
 def archive_question(question_id: uuid.UUID, db: Session = Depends(get_db)) -> None:
     question = db.get(QueryQuestion, question_id)
     if not question:

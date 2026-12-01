@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 from app.db.session import SessionLocal
+from app.growth.retest import create_retest_for_task
 from app.growth.tools import call_tool
 from app.models import ApprovalRequest, GrowthTask, TaskLog
 
@@ -67,6 +68,15 @@ def execute_task(task_id: str, *, approved: bool = False) -> dict:
             task.result_summary = str(result["data"])[:500]
             _log(db, task_id=task.id, run_id=task.run_id, event="success",
                  message="工具执行成功", detail={"tool": tool_name})
+            # —— M13：任务完成后自动创建复测 ——
+            try:
+                retest = create_retest_for_task(str(task.id))
+                _log(db, task_id=task.id, run_id=task.run_id, event="retest_scheduled",
+                     message=f"已创建复测 retest_id={retest['retest_id']}",
+                     detail={"retest_type": retest.get("retest_type")})
+            except Exception as exc:
+                _log(db, task_id=task.id, run_id=task.run_id, event="retest_failed",
+                     message=f"复测创建失败: {exc}", level="warning")
         else:
             task.status = "failed"
             task.result_summary = result["error"]

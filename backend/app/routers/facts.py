@@ -7,6 +7,8 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import require_permission
+from app.auth.resource_guard import require_resource_brand
 from app.core.exceptions import NotFoundError, ValidationError
 from app.db.session import get_db
 from app.models import Brand, BrandFact, Product
@@ -16,7 +18,8 @@ from app.schemas.common import Page
 router = APIRouter(prefix="/api/v1/facts", tags=["M01 品牌事实"])
 
 
-@router.get("", response_model=Page[FactOut])
+@router.get("", response_model=Page[FactOut],
+            dependencies=[Depends(require_permission("fact.view"))])
 def list_facts(
     brand_id: uuid.UUID,
     review_status: str | None = None,
@@ -37,7 +40,8 @@ def list_facts(
     return Page(items=[FactOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
-@router.post("", response_model=FactOut, status_code=201)
+@router.post("", response_model=FactOut, status_code=201,
+             dependencies=[Depends(require_permission("fact.edit"))])
 def create_fact(payload: FactCreate, db: Session = Depends(get_db)) -> FactOut:
     if not db.get(Brand, payload.brand_id):
         raise NotFoundError("品牌", str(payload.brand_id))
@@ -55,7 +59,9 @@ def create_fact(payload: FactCreate, db: Session = Depends(get_db)) -> FactOut:
     return FactOut.model_validate(fact)
 
 
-@router.patch("/{fact_id}", response_model=FactOut)
+@router.patch("/{fact_id}", response_model=FactOut,
+              dependencies=[Depends(require_permission("fact.edit")),
+                            Depends(require_resource_brand(BrandFact, "fact_id"))])
 def update_fact(fact_id: uuid.UUID, payload: FactUpdate, db: Session = Depends(get_db)) -> FactOut:
     fact = db.get(BrandFact, fact_id)
     if not fact:

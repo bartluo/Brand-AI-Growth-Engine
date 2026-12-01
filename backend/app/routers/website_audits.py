@@ -7,6 +7,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.audits.ssrf import assert_url_allowed, build_scope
+from app.auth.dependencies import require_permission
+from app.auth.resource_guard import require_resource_brand
 from app.core.exceptions import NotFoundError
 from app.db.session import get_db
 from app.models import Brand, WebsiteAudit, WebsitePage
@@ -17,7 +19,8 @@ from app.worker.queue import enqueue_website_audit
 router = APIRouter(prefix="/api/v1/website-audits", tags=["M04 官网技术诊断"])
 
 
-@router.post("", response_model=AuditOut, status_code=202)
+@router.post("", response_model=AuditOut, status_code=202,
+             dependencies=[Depends(require_permission("website_audit.run"))])
 async def create_audit(payload: AuditCreate, db: Session = Depends(get_db)) -> AuditOut:
     if not db.get(Brand, payload.brand_id):
         raise NotFoundError("品牌", str(payload.brand_id))
@@ -39,7 +42,8 @@ async def create_audit(payload: AuditCreate, db: Session = Depends(get_db)) -> A
     return AuditOut.model_validate(audit)
 
 
-@router.get("", response_model=Page[AuditOut])
+@router.get("", response_model=Page[AuditOut],
+            dependencies=[Depends(require_permission("website_audit.view"))])
 def list_audits(
     brand_id: uuid.UUID,
     page: int = Query(1, ge=1),
@@ -54,7 +58,8 @@ def list_audits(
     return Page(items=[AuditOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
-@router.get("/history", response_model=list[AuditHistoryPoint])
+@router.get("/history", response_model=list[AuditHistoryPoint],
+            dependencies=[Depends(require_permission("website_audit.view"))])
 def audit_history(brand_id: uuid.UUID, limit: int = Query(10, ge=1, le=50),
                   db: Session = Depends(get_db)) -> list[AuditHistoryPoint]:
     rows = db.execute(
@@ -66,7 +71,9 @@ def audit_history(brand_id: uuid.UUID, limit: int = Query(10, ge=1, le=50),
     return [AuditHistoryPoint.model_validate(r) for r in rows]
 
 
-@router.get("/{audit_id}", response_model=AuditOut)
+@router.get("/{audit_id}", response_model=AuditOut,
+            dependencies=[Depends(require_permission("website_audit.view")),
+                          Depends(require_resource_brand(WebsiteAudit, "audit_id"))])
 def get_audit(audit_id: uuid.UUID, db: Session = Depends(get_db)) -> AuditOut:
     audit = db.get(WebsiteAudit, audit_id)
     if not audit:
@@ -74,7 +81,9 @@ def get_audit(audit_id: uuid.UUID, db: Session = Depends(get_db)) -> AuditOut:
     return AuditOut.model_validate(audit)
 
 
-@router.get("/{audit_id}/pages", response_model=list[PageOut])
+@router.get("/{audit_id}/pages", response_model=list[PageOut],
+            dependencies=[Depends(require_permission("website_audit.view")),
+                          Depends(require_resource_brand(WebsiteAudit, "audit_id"))])
 def get_audit_pages(audit_id: uuid.UUID, db: Session = Depends(get_db)) -> list[PageOut]:
     if not db.get(WebsiteAudit, audit_id):
         raise NotFoundError("审计任务", str(audit_id))
@@ -84,7 +93,9 @@ def get_audit_pages(audit_id: uuid.UUID, db: Session = Depends(get_db)) -> list[
     return [PageOut.model_validate(r) for r in rows]
 
 
-@router.post("/{audit_id}/retry", response_model=AuditOut, status_code=202)
+@router.post("/{audit_id}/retry", response_model=AuditOut, status_code=202,
+             dependencies=[Depends(require_permission("website_audit.run")),
+                           Depends(require_resource_brand(WebsiteAudit, "audit_id"))])
 async def retry_audit(audit_id: uuid.UUID, db: Session = Depends(get_db)) -> AuditOut:
     audit = db.get(WebsiteAudit, audit_id)
     if not audit:

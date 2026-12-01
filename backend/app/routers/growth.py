@@ -7,6 +7,8 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import require_permission
+from app.auth.resource_guard import require_resource_brand
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.db.session import get_db
 from app.growth.executor import execute_task
@@ -29,12 +31,14 @@ from app.worker.queue import enqueue_agent_run
 router = APIRouter(prefix="/api/v1/growth", tags=["M10 增长主控"])
 
 
-@router.get("/tools")
+@router.get("/tools",
+            dependencies=[Depends(require_permission("growth.view"))])
 def tools() -> list[dict]:
     return list_tools()
 
 
-@router.post("/runs", response_model=RunOut, status_code=202)
+@router.post("/runs", response_model=RunOut, status_code=202,
+             dependencies=[Depends(require_permission("growth.run"))])
 async def create_run(payload: AgentRunCreate, db: Session = Depends(get_db)) -> RunOut:
     run = AgentRun(
         brand_id=payload.brand_id,
@@ -54,7 +58,8 @@ async def create_run(payload: AgentRunCreate, db: Session = Depends(get_db)) -> 
     return RunOut.model_validate(run)
 
 
-@router.get("/runs", response_model=Page[RunOut])
+@router.get("/runs", response_model=Page[RunOut],
+            dependencies=[Depends(require_permission("growth.view"))])
 def list_runs(brand_id: uuid.UUID, page: int = Query(1, ge=1),
               page_size: int = Query(20, ge=1, le=100),
               db: Session = Depends(get_db)) -> Page[RunOut]:
@@ -66,7 +71,9 @@ def list_runs(brand_id: uuid.UUID, page: int = Query(1, ge=1),
     return Page(items=[RunOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
-@router.get("/runs/{run_id}", response_model=RunOut)
+@router.get("/runs/{run_id}", response_model=RunOut,
+            dependencies=[Depends(require_permission("growth.view")),
+                          Depends(require_resource_brand(AgentRun, "run_id"))])
 def get_run(run_id: uuid.UUID, db: Session = Depends(get_db)) -> RunOut:
     run = db.get(AgentRun, run_id)
     if not run:
@@ -74,7 +81,9 @@ def get_run(run_id: uuid.UUID, db: Session = Depends(get_db)) -> RunOut:
     return RunOut.model_validate(run)
 
 
-@router.get("/runs/{run_id}/logs", response_model=list[LogOut])
+@router.get("/runs/{run_id}/logs", response_model=list[LogOut],
+            dependencies=[Depends(require_permission("growth.view")),
+                          Depends(require_resource_brand(AgentRun, "run_id"))])
 def run_logs(run_id: uuid.UUID, db: Session = Depends(get_db)) -> list[LogOut]:
     rows = db.execute(
         select(TaskLog).where(TaskLog.run_id == run_id).order_by(TaskLog.created_at)
@@ -82,12 +91,14 @@ def run_logs(run_id: uuid.UUID, db: Session = Depends(get_db)) -> list[LogOut]:
     return [LogOut.model_validate(r) for r in rows]
 
 
-@router.post("/plan")
+@router.post("/plan",
+             dependencies=[Depends(require_permission("growth.run"))])
 def plan(brand_id: uuid.UUID) -> dict:
     return generate_growth_tasks(str(brand_id))
 
 
-@router.get("/tasks", response_model=Page[TaskOut])
+@router.get("/tasks", response_model=Page[TaskOut],
+            dependencies=[Depends(require_permission("growth.view"))])
 def list_tasks(brand_id: uuid.UUID, status: str | None = None,
                page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
                db: Session = Depends(get_db)) -> Page[TaskOut]:
@@ -102,7 +113,9 @@ def list_tasks(brand_id: uuid.UUID, status: str | None = None,
     return Page(items=[TaskOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
-@router.get("/tasks/{task_id}/logs", response_model=list[LogOut])
+@router.get("/tasks/{task_id}/logs", response_model=list[LogOut],
+            dependencies=[Depends(require_permission("growth.view")),
+                          Depends(require_resource_brand(GrowthTask, "task_id"))])
 def task_logs(task_id: uuid.UUID, db: Session = Depends(get_db)) -> list[LogOut]:
     rows = db.execute(
         select(TaskLog).where(TaskLog.task_id == task_id).order_by(TaskLog.created_at)
@@ -110,7 +123,9 @@ def task_logs(task_id: uuid.UUID, db: Session = Depends(get_db)) -> list[LogOut]
     return [LogOut.model_validate(r) for r in rows]
 
 
-@router.post("/tasks/{task_id}/cancel", response_model=TaskOut)
+@router.post("/tasks/{task_id}/cancel", response_model=TaskOut,
+             dependencies=[Depends(require_permission("growth.edit")),
+                           Depends(require_resource_brand(GrowthTask, "task_id"))])
 def cancel_task(task_id: uuid.UUID, db: Session = Depends(get_db)) -> TaskOut:
     task = db.get(GrowthTask, task_id)
     if not task:
@@ -125,7 +140,9 @@ def cancel_task(task_id: uuid.UUID, db: Session = Depends(get_db)) -> TaskOut:
     return TaskOut.model_validate(task)
 
 
-@router.post("/tasks/{task_id}/retry", response_model=TaskOut)
+@router.post("/tasks/{task_id}/retry", response_model=TaskOut,
+             dependencies=[Depends(require_permission("growth.run")),
+                           Depends(require_resource_brand(GrowthTask, "task_id"))])
 def retry_task(task_id: uuid.UUID, db: Session = Depends(get_db)) -> TaskOut:
     task = db.get(GrowthTask, task_id)
     if not task:
@@ -139,7 +156,9 @@ def retry_task(task_id: uuid.UUID, db: Session = Depends(get_db)) -> TaskOut:
     return TaskOut.model_validate(task)
 
 
-@router.post("/tasks/{task_id}/execute", response_model=TaskOut)
+@router.post("/tasks/{task_id}/execute", response_model=TaskOut,
+             dependencies=[Depends(require_permission("growth.run")),
+                           Depends(require_resource_brand(GrowthTask, "task_id"))])
 def execute(task_id: uuid.UUID, approved: bool = False,
             db: Session = Depends(get_db)) -> TaskOut:
     result = execute_task(str(task_id), approved=approved)
@@ -147,7 +166,8 @@ def execute(task_id: uuid.UUID, approved: bool = False,
     return TaskOut.model_validate(task)
 
 
-@router.post("/approvals", response_model=ApprovalOut, status_code=201)
+@router.post("/approvals", response_model=ApprovalOut, status_code=201,
+             dependencies=[Depends(require_permission("growth.approve"))])
 def create_approval(payload: ApprovalCreate, db: Session = Depends(get_db)) -> ApprovalOut:
     approval = ApprovalRequest(**payload.model_dump(), status="pending")
     db.add(approval)
@@ -156,7 +176,8 @@ def create_approval(payload: ApprovalCreate, db: Session = Depends(get_db)) -> A
     return ApprovalOut.model_validate(approval)
 
 
-@router.get("/approvals", response_model=Page[ApprovalOut])
+@router.get("/approvals", response_model=Page[ApprovalOut],
+            dependencies=[Depends(require_permission("growth.view"))])
 def list_approvals(brand_id: uuid.UUID, status: str | None = None,
                    db: Session = Depends(get_db)) -> Page[ApprovalOut]:
     stmt = select(ApprovalRequest).where(ApprovalRequest.brand_id == brand_id)
@@ -167,7 +188,9 @@ def list_approvals(brand_id: uuid.UUID, status: str | None = None,
     return Page(items=[ApprovalOut.model_validate(r) for r in rows], total=total, page=1, page_size=100)
 
 
-@router.post("/approvals/{approval_id}/review", response_model=ApprovalOut)
+@router.post("/approvals/{approval_id}/review", response_model=ApprovalOut,
+             dependencies=[Depends(require_permission("growth.approve")),
+                           Depends(require_resource_brand(ApprovalRequest, "approval_id"))])
 def review_approval(approval_id: uuid.UUID, payload: ApprovalReview,
                     db: Session = Depends(get_db)) -> ApprovalOut:
     approval = db.get(ApprovalRequest, approval_id)
@@ -182,6 +205,7 @@ def review_approval(approval_id: uuid.UUID, payload: ApprovalReview,
     return ApprovalOut.model_validate(approval)
 
 
-@router.get("/report")
+@router.get("/report",
+            dependencies=[Depends(require_permission("growth.view"))])
 def report(brand_id: uuid.UUID) -> dict:
     return build_growth_report(str(brand_id))

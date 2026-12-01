@@ -6,6 +6,8 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import require_permission
+from app.auth.resource_guard import require_resource_brand
 from app.content_factory.pipeline import evaluate_asset, transition_asset
 from app.content_factory.planning import score_priority
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
@@ -42,7 +44,8 @@ def _priority(payload: TopicCreate) -> tuple[float, dict]:
     )
 
 
-@router.get("/topics", response_model=Page[TopicOut])
+@router.get("/topics", response_model=Page[TopicOut],
+            dependencies=[Depends(require_permission("content.view"))])
 def list_topics(
     brand_id: uuid.UUID,
     content_type: str | None = None,
@@ -64,7 +67,8 @@ def list_topics(
     return Page(items=[TopicOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
-@router.post("/topics", response_model=TopicOut, status_code=201)
+@router.post("/topics", response_model=TopicOut, status_code=201,
+             dependencies=[Depends(require_permission("content.edit"))])
 def create_topic(payload: TopicCreate, db: Session = Depends(get_db)) -> TopicOut:
     if not db.get(Brand, payload.brand_id):
         raise NotFoundError("品牌", str(payload.brand_id))
@@ -76,7 +80,8 @@ def create_topic(payload: TopicCreate, db: Session = Depends(get_db)) -> TopicOu
     return TopicOut.model_validate(topic)
 
 
-@router.post("/assets/generate", response_model=AssetOut, status_code=202)
+@router.post("/assets/generate", response_model=AssetOut, status_code=202,
+             dependencies=[Depends(require_permission("content.edit"))])
 async def generate_asset(payload: GenerateFromTopic, db: Session = Depends(get_db)) -> AssetOut:
     topic = db.get(ContentTopic, payload.topic_id)
     if not topic:
@@ -112,7 +117,8 @@ async def generate_asset(payload: GenerateFromTopic, db: Session = Depends(get_d
     return AssetOut.model_validate(asset)
 
 
-@router.get("/assets", response_model=Page[AssetOut])
+@router.get("/assets", response_model=Page[AssetOut],
+            dependencies=[Depends(require_permission("content.view"))])
 def list_assets(
     brand_id: uuid.UUID,
     status: str | None = None,
@@ -130,7 +136,9 @@ def list_assets(
     return Page(items=[AssetOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
-@router.get("/assets/{asset_id}", response_model=AssetOut)
+@router.get("/assets/{asset_id}", response_model=AssetOut,
+            dependencies=[Depends(require_permission("content.view")),
+                          Depends(require_resource_brand(ContentAsset, "asset_id"))])
 def get_asset(asset_id: uuid.UUID, db: Session = Depends(get_db)) -> AssetOut:
     asset = db.get(ContentAsset, asset_id)
     if not asset:
@@ -138,7 +146,9 @@ def get_asset(asset_id: uuid.UUID, db: Session = Depends(get_db)) -> AssetOut:
     return AssetOut.model_validate(asset)
 
 
-@router.patch("/assets/{asset_id}", response_model=AssetOut)
+@router.patch("/assets/{asset_id}", response_model=AssetOut,
+              dependencies=[Depends(require_permission("content.edit")),
+                            Depends(require_resource_brand(ContentAsset, "asset_id"))])
 def update_asset(asset_id: uuid.UUID, payload: AssetUpdate,
                  db: Session = Depends(get_db)) -> AssetOut:
     asset = db.get(ContentAsset, asset_id)
@@ -180,7 +190,9 @@ def update_asset(asset_id: uuid.UUID, payload: AssetUpdate,
     return AssetOut.model_validate(asset)
 
 
-@router.post("/assets/{asset_id}/fact-check", response_model=AssetOut)
+@router.post("/assets/{asset_id}/fact-check", response_model=AssetOut,
+             dependencies=[Depends(require_permission("content.edit")),
+                           Depends(require_resource_brand(ContentAsset, "asset_id"))])
 def rerun_fact_check(asset_id: uuid.UUID, db: Session = Depends(get_db)) -> AssetOut:
     asset = db.get(ContentAsset, asset_id)
     if not asset:
@@ -214,13 +226,17 @@ def _do_transition(asset_id: uuid.UUID, action: str, note: str | None, db: Sessi
     return asset
 
 
-@router.post("/assets/{asset_id}/submit", response_model=AssetOut)
+@router.post("/assets/{asset_id}/submit", response_model=AssetOut,
+             dependencies=[Depends(require_permission("content.edit")),
+                           Depends(require_resource_brand(ContentAsset, "asset_id"))])
 def submit_asset(asset_id: uuid.UUID, db: Session = Depends(get_db)) -> AssetOut:
     asset = _do_transition(asset_id, "submit", "提交人工审核", db)
     return AssetOut.model_validate(asset)
 
 
-@router.post("/assets/{asset_id}/approve", response_model=AssetOut)
+@router.post("/assets/{asset_id}/approve", response_model=AssetOut,
+             dependencies=[Depends(require_permission("content.publish")),
+                           Depends(require_resource_brand(ContentAsset, "asset_id"))])
 def approve_asset(asset_id: uuid.UUID, payload: ReviewAction,
                   db: Session = Depends(get_db)) -> AssetOut:
     asset = db.get(ContentAsset, asset_id)
@@ -233,7 +249,9 @@ def approve_asset(asset_id: uuid.UUID, payload: ReviewAction,
     return AssetOut.model_validate(asset)
 
 
-@router.post("/assets/{asset_id}/reject", response_model=AssetOut)
+@router.post("/assets/{asset_id}/reject", response_model=AssetOut,
+             dependencies=[Depends(require_permission("content.publish")),
+                           Depends(require_resource_brand(ContentAsset, "asset_id"))])
 def reject_asset(asset_id: uuid.UUID, payload: ReviewAction,
                  db: Session = Depends(get_db)) -> AssetOut:
     note = payload.note or "内容被驳回，请修改后重新提交"
@@ -241,14 +259,18 @@ def reject_asset(asset_id: uuid.UUID, payload: ReviewAction,
     return AssetOut.model_validate(asset)
 
 
-@router.post("/assets/{asset_id}/publish", response_model=AssetOut)
+@router.post("/assets/{asset_id}/publish", response_model=AssetOut,
+             dependencies=[Depends(require_permission("content.publish")),
+                           Depends(require_resource_brand(ContentAsset, "asset_id"))])
 def publish_asset(asset_id: uuid.UUID, db: Session = Depends(get_db)) -> AssetOut:
     # 系统内发布：仅标记审核通过的内容可交付；第三方平台发布由 M07 连接器实现
     asset = _do_transition(asset_id, "publish", "系统内标记发布（等待 M07 外部连接器）", db)
     return AssetOut.model_validate(asset)
 
 
-@router.get("/assets/{asset_id}/versions", response_model=list[VersionOut])
+@router.get("/assets/{asset_id}/versions", response_model=list[VersionOut],
+            dependencies=[Depends(require_permission("content.view")),
+                          Depends(require_resource_brand(ContentAsset, "asset_id"))])
 def list_versions(asset_id: uuid.UUID, db: Session = Depends(get_db)) -> list[VersionOut]:
     if not db.get(ContentAsset, asset_id):
         raise NotFoundError("内容资产", str(asset_id))
