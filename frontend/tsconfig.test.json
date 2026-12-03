@@ -1,0 +1,23 @@
+{
+  // Wave 2.3 前端解析函数单测专用配置：
+  // 仅用于把真实 api.ts（含依赖）与 node:test 测试文件编译到独立的
+  // .test-build/ 目录后用 Node 22 内置测试运行器执行。
+  // 继承生产 tsconfig，只覆盖测试编译必需项；不影响 next 生产构建与 `tsc --noEmit`。
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "target": "ES2020",
+    "outDir": "./.test-build",
+    "rootDir": ".",
+    "incremental": false,
+    "types": ["node"]
+  },
+  "include": [
+    "src/lib/api.ts",
+    "src/lib/auth.ts",
+    "src/lib/__tests__/api.content-disposition.test.ts"
+  ],
+  "exclude": ["node_modules", ".next", ".test-build"]
+}

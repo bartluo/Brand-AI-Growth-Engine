@@ -5,6 +5,7 @@ __pycache__/
 venv/
 node_modules/
 .next/
+frontend/.test-build/
 storage/uploads/*
 !storage/uploads/.gitkeep
 storage/*.log
