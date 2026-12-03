@@ -28,7 +28,7 @@
 
 生产在 `.env` 设置 `REQUIRE_API_KEY=true` 与 `API_KEYS`（逗号分隔多把），
 所有 `/api/v1/**` 请求必须带 `X-API-Key`，无凭证返回 401；`/health`、`/ready`、`/docs` 公开。
-前端通过 `frontend/.env.local` 的 `NEXT_PUBLIC_API_KEY` 注入（该文件已被 git 忽略）。
+浏览器端前端不内置静态 API Key，登录后统一使用 JWT `Authorization: Bearer` 鉴权（含自动刷新）；`X-API-Key` 仅保留给受控的服务端客户端。
 
 ## 生产部署
 

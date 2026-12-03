@@ -10,8 +10,8 @@ export default function LoginPage() {
   const router = useRouter();
   const params = useSearchParams();
   const next = params.get("next") || "/";
-  const [username, setUsername] = useState("admin");
-  const [password, setPassword] = useState("Admin@2026!Secure");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
