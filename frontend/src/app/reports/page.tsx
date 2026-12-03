@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, apiFetchBlob } from "@/lib/api";
 import { useBrands } from "@/components/use-brands";
 import { EmptyState, ErrorState, LoadingState } from "@/components/states";
 
@@ -17,6 +17,25 @@ const PERIODS = [
   { value: "weekly", label: "周报" },
   { value: "monthly", label: "月报" },
 ];
+const EXPORT_FORMATS = ["markdown", "csv", "json"] as const;
+type ExportFormat = (typeof EXPORT_FORMATS)[number];
+
+// 触发浏览器下载并确保临时 ObjectURL 被释放
+function triggerDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.rel = "noopener";
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    // 下载已触发，及时回收，不保留对 blob 的引用
+    URL.revokeObjectURL(url);
+  }
+}
 
 export default function ReportsPage() {
   const { brands, brandId, setBrandId, loading: bLoading, error: bError } = useBrands();
@@ -25,6 +44,9 @@ export default function ReportsPage() {
   const [data, setData] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  // 每个导出格式独立的下载状态，防止重复点击并发下载
+  const [exporting, setExporting] = useState<ExportFormat | null>(null);
+  const [exportError, setExportError] = useState("");
 
   useEffect(() => {
     if (!brandId) return;
@@ -35,9 +57,22 @@ export default function ReportsPage() {
     ).then(setData).catch((e) => setError(e.message)).finally(() => setLoading(false));
   }, [brandId, reportType, period]);
 
-  const exportUrl = (format: string) =>
-    `http://127.0.0.1:8000/api/v1/reports/export?brand_id=${brandId}` +
-    `&report_type=${reportType}&period=${period}&format=${format}`;
+  async function handleExport(format: ExportFormat) {
+    if (!brandId || exporting) return;
+    setExporting(format);
+    setExportError("");
+    try {
+      const path = `/api/v1/reports/export?brand_id=${brandId}` +
+        `&report_type=${reportType}&period=${period}&format=${format}`;
+      const { blob, filename } = await apiFetchBlob(path);
+      triggerDownload(blob, filename);
+    } catch (e) {
+      // 非 2xx（含 401/403/500）会走到这里：明确提示，绝不把错误响应当文件下载
+      setExportError(e instanceof Error ? e.message : "导出失败，请稍后重试");
+    } finally {
+      setExporting(null);
+    }
+  }
 
   return (
     <div className="space-y-6">
@@ -57,13 +92,27 @@ export default function ReportsPage() {
           ))}
         </div>
         <div className="flex gap-2 md:ml-auto">
-          {(["markdown", "csv", "json"] as const).map((f) => (
-            <a key={f} href={exportUrl(f)}
-              className="btn-ghost text-xs uppercase"
-              target="_blank" rel="noreferrer">导出 {f}</a>
-          ))}
+          {EXPORT_FORMATS.map((f) => {
+            const isExporting = exporting === f;
+            return (
+              <button key={f}
+                type="button"
+                className="btn-ghost text-xs uppercase disabled:opacity-50 disabled:cursor-not-allowed"
+                onClick={() => handleExport(f)}
+                disabled={!brandId || exporting !== null}
+                aria-busy={isExporting}>
+                {isExporting ? `导出中… ${f}` : `导出 ${f}`}
+              </button>
+            );
+          })}
         </div>
       </div>
+
+      {exportError ? (
+        <div className="card border border-red-200 bg-red-50 text-sm text-red-700" role="alert">
+          报告导出失败：{exportError}
+        </div>
+      ) : null}
 
       {bLoading || loading ? <LoadingState label="正在生成报告…" /> :
         bError || error ? <ErrorState message={bError || error} /> :

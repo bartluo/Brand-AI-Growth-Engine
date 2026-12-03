@@ -35,7 +35,52 @@ function shouldProactiveRefresh(): boolean {
   return p.exp * 1000 - 300_000 < Date.now();
 }
 
-export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+// 导出格式 → 后端无法提供文件名时的安全默认名（扩展名与后端 export_report 保持一致）
+const DEFAULT_BLOB_FILENAMES: Record<string, string> = {
+  markdown: "report.md",
+  csv: "report.csv",
+  json: "report.json",
+};
+
+// 仅取文件名本身，剥除任何路径/控制字符，避免响应头内容被拼成危险路径
+function sanitizeFilename(name: string): string {
+  const trimmed = name.trim().replace(/^["']|["']$/g, "");
+  const base = trimmed.split(/[\\/]/).pop() || "";
+  const cleaned = base.replace(/[\x00-\x1f]/g, "").trim();
+  return cleaned;
+}
+
+// 解析 Content-Disposition：优先 filename*（RFC 5987，含 UTF-8 编码），其次 filename；失败回退默认名
+export function parseContentDisposition(disposition: string | null, fallback: string): string {
+  if (!disposition) return fallback;
+
+  const star = /filename\*\s*=\s*([^;]+)/i.exec(disposition);
+  if (star) {
+    const raw = star[1].trim().replace(/^["']|["']$/g, "");
+    const idx = raw.indexOf("'");
+    // 形如 UTF-8''%E6%8A%A5%E5%91%8A.md：跳过 charset'lang' 前缀后做 percent-decode
+    const value = idx >= 0 ? raw.slice(raw.indexOf("'", idx + 1) + 1) : raw;
+    try {
+      const decoded = decodeURIComponent(value);
+      const safe = sanitizeFilename(decoded);
+      if (safe) return safe;
+    } catch {
+      // 解码失败则继续尝试普通 filename
+    }
+  }
+
+  const plain = /filename\s*=\s*([^;]+)/i.exec(disposition);
+  if (plain) {
+    const safe = sanitizeFilename(plain[1]);
+    if (safe) return safe;
+  }
+
+  return fallback;
+}
+
+// 共享认证传输层：JSON 与 Blob 请求复用同一套 JWT 注入 / 主动刷新 / 401 被动刷新重试 / 跳登录。
+// 返回原始 Response（已通过 401 重试且 resp.ok 为真，或 204）；非 2xx 由调用方按内容类型处理。
+async function authedFetch(path: string, init?: RequestInit): Promise<Response> {
   const isAuthPath = AUTH_PATHS.some((p) => path.startsWith(p));
 
   // 主动 refresh：token 快过期且有 refresh_token
@@ -69,8 +114,7 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
         const retryHeaders: Record<string, string> = { ...headers, Authorization: `Bearer ${newToken}` };
         const retryResp = await fetch(`${BASE}${path}`, { headers: retryHeaders, cache: "no-store", ...init });
         if (retryResp.ok) {
-          if (retryResp.status === 204) return undefined as T;
-          return retryResp.json() as Promise<T>;
+          return retryResp;
         }
         // 重试还是 401 → refresh_token 也失效了
       } catch {
@@ -86,16 +130,48 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     throw new Error("登录已过期，请重新登录");
   }
 
+  return resp;
+}
+
+// 从非 2xx 响应提取可读错误（错误体通常是 JSON {detail|message}）
+async function extractError(resp: Response): Promise<Error> {
+  let message = `HTTP ${resp.status}`;
+  try {
+    const data = await resp.json();
+    message = data.detail || data.message || message;
+  } catch { /* 非 JSON 错误响应 */ }
+  return new Error(message);
+}
+
+export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const resp = await authedFetch(path, init);
+
   if (!resp.ok) {
-    let message = `HTTP ${resp.status}`;
-    try {
-      const data = await resp.json();
-      message = data.detail || data.message || message;
-    } catch { /* 非 JSON 错误响应 */ }
-    throw new Error(message);
+    throw await extractError(resp);
   }
   if (resp.status === 204) return undefined as T;
   return resp.json() as Promise<T>;
+}
+
+export interface BlobResult {
+  blob: Blob;
+  filename: string;
+}
+
+// 带鉴权的文件下载：复用 authedFetch 的 JWT/刷新/重试；非 2xx 不会被当成文件，而是抛错由调用方提示
+export async function apiFetchBlob(path: string, init?: RequestInit): Promise<BlobResult> {
+  const resp = await authedFetch(path, init);
+
+  if (!resp.ok) {
+    throw await extractError(resp);
+  }
+
+  const blob = await resp.blob();
+  // 后端当前总会返回 Content-Disposition；这里仅在响应头缺失/不可解析时按请求 format 兜底
+  const formatMatch = /[?&]format=([a-z0-9]+)/i.exec(path);
+  const fallback = (formatMatch && DEFAULT_BLOB_FILENAMES[formatMatch[1]]) || "report.download";
+  const filename = parseContentDisposition(resp.headers.get("Content-Disposition"), fallback);
+  return { blob, filename };
 }
 
 export const apiBase = BASE;
