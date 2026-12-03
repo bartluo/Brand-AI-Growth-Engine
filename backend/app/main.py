@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.auth.middleware import AuthMiddleware, BrandAccessMiddleware
 from app.core.audit import AuditMiddleware
 from app.core.config import settings
+from app.core.cors_error_headers import CorsErrorHeadersMiddleware
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
 from app.core.rate_limit import RateLimitMiddleware
@@ -65,11 +66,16 @@ def create_app() -> FastAPI:
     )
     # —— 中间件顺序（FastAPI/Starlette：后 add 的先执行请求）——
     # 文档：add_middleware 用 insert(0)，后加的在执行链最外层，请求进来最先到它。
-    # 正确请求方向（外→内）：
-    #   SecurityHeaders → CORS → RateLimit → Audit → BrandAccess → Auth → route
+    # 下列代码是 add 顺序（先写先 add，位于栈更内层）；运行时经 build_middleware_stack
+    # 反转包装后，真实请求方向（外→内）为：
+    #   CorsErrorHeaders → Auth → BrandAccess → Audit → RateLimit → CORS → SecurityHeaders → route
+    # 响应返回方向（内→外）与请求方向相反。
     # AuthMiddleware 必须最先执行，注入 request.state.current_user + brand_id。
     # BrandAccessMiddleware 在 Auth 之后执行，读取 current_user 做品牌隔离检查。
-    # 所以 Auth 必须**最后** add（让它成为最外层），BrandAccess 倒数第二 add。
+    # 严格 CORS 预检在 BrandAccess 中透传，向内由 CORSMiddleware 短路，不触达业务路由。
+    # CorsErrorHeaders 位于最外层：仅对命中 settings.cors_origins 白名单的请求，给外层短路
+    # （BrandAccess 401/403、RateLimit 429）的错误响应补 ACAO/ACAC/Vary，使合法跨源前端能
+    # 读取状态码；不做授权判定、不扩大白名单。
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         CORSMiddleware,
@@ -81,7 +87,8 @@ def create_app() -> FastAPI:
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(AuditMiddleware)
     app.add_middleware(BrandAccessMiddleware)   # 次外层：执行时 current_user 已被 Auth 注入
-    app.add_middleware(AuthMiddleware)          # 最外层：最先执行，注入 current_user
+    app.add_middleware(AuthMiddleware)          # 注入 current_user
+    app.add_middleware(CorsErrorHeadersMiddleware)  # 最外层：仅为白名单 Origin 的错误响应补 CORS 头
 
     register_exception_handlers(app)
     app.include_router(auth.router)          # M15 RBAC 登录/注册

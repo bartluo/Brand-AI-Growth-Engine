@@ -8,6 +8,8 @@
    - 三层 brand_id 提取：path UUID / query brand_id / JSON body brand_id
    - 匿名（strict）→ 401；已认证但越权 → 403；super_admin / 授权品牌 → 放行
    - API Key 不再匿名全量放行，必须落在其授权品牌集合内
+   - 严格 CORS 预检（OPTIONS + Origin + Access-Control-Request-Method）透传给内层
+     CORSMiddleware 短路；普通 OPTIONS 不享受此豁免，仍走强制认证
 
 中间件顺序（main.py 中后 add 先执行）：Auth 最外层先注入身份，BrandAccess 内层读取。
 """
@@ -52,6 +54,23 @@ _PUBLIC_PREFIXES = (
 
 def _is_public(path: str) -> bool:
     return any(path.startswith(p) for p in _PUBLIC_PREFIXES)
+
+
+def _is_cors_preflight(request: Request) -> bool:
+    """严格识别 CORS 预检请求（与 starlette CORSMiddleware 的判定保持一致）。
+
+    必须同时满足：method == OPTIONS、携带 Origin、携带 Access-Control-Request-Method。
+    预检按浏览器规范不携带凭证，且会被内层 CORSMiddleware 直接短路、不触达业务路由，
+    因此可安全透传给 CORS 处理。普通 OPTIONS（缺 Origin 或 ACRM）不在此列，
+    仍按原认证/品牌隔离流程处理，绝不据此放行，避免成为认证绕过入口。
+    """
+    if request.method != "OPTIONS":
+        return False
+    headers = request.headers
+    return (
+        headers.get("origin") is not None
+        and headers.get("access-control-request-method") is not None
+    )
 
 
 def _build_jwt_context(payload: dict) -> AuthContext:
@@ -128,11 +147,16 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
 
 class BrandAccessMiddleware(BaseHTTPMiddleware):
-    """基于 AuthContext 的品牌访问拦截。"""
+    """基于 AuthContext 的品牌访问拦截（严格 CORS 预检透传除外）。"""
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
         if _is_public(path):
+            return await call_next(request)
+
+        # 严格 CORS 预检：不带凭证、不触达业务，透传给内层 CORSMiddleware 短路处理。
+        # 仅对三条件齐备的真实预检放行；普通 OPTIONS 不受影响，继续走品牌强制认证。
+        if _is_cors_preflight(request):
             return await call_next(request)
 
         brand_id = self._extract_from_path(path)
