@@ -25,7 +25,6 @@ LLM_API_KEY=ark-xxxxxxxx-xxxxxxxx-xxxxxxxx-xxxxxxxxxxxxxxxx
 API_KEYS=bage_replace_with_32_char_random_key
 REQUIRE_API_KEY=true
 NEXT_PUBLIC_API_BASE=https://api.yourbrand.ai
-NEXT_PUBLIC_API_KEY=bage_same_key_as_backend
 ```
 
 > **重要**：.env.production **绝对不要** commit 到 Git。

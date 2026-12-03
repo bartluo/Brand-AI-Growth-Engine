@@ -9,9 +9,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 # 构建期注入后端地址（生产用同源反向代理，默认空即可）
 ARG NEXT_PUBLIC_API_BASE=""
-ARG NEXT_PUBLIC_API_KEY=""
 ENV NEXT_PUBLIC_API_BASE=$NEXT_PUBLIC_API_BASE
-ENV NEXT_PUBLIC_API_KEY=$NEXT_PUBLIC_API_KEY
 RUN npm run build
 
 FROM node:20-slim AS runner

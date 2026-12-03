@@ -1,8 +1,7 @@
-// 统一 API Client：JWT 自动 refresh + 401 跳登录 + X-API-Key fallback
+// 统一 API Client：JWT 自动 refresh + 401 跳登录（浏览器端仅使用 JWT Bearer，不内置静态 API Key）
 import { getAccessToken, getRefreshToken, clearAuth, storeAuth, getCurrentPayload } from "./auth";
 
 const BASE = process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:8000";
-const API_KEY = process.env.NEXT_PUBLIC_API_KEY || "";
 
 // 白名单：这些路径 401 不要触发 refresh 或跳登录（认证端点自己）
 const AUTH_PATHS = ["/api/v1/auth/login", "/api/v1/auth/register", "/api/v1/auth/refresh", "/ready"];
@@ -54,7 +53,6 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   const headers: Record<string, string> = {
     ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...(!token && API_KEY ? { "X-API-Key": API_KEY } : {}),
     ...((init?.headers || {}) as Record<string, string>),
   };
 

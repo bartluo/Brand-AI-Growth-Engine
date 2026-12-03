@@ -83,7 +83,7 @@
 
 | # | 风险类别 | 等级 | 说明 | 缓解措施 | 剩余风险 |
 |---|----------|------|------|----------|----------|
-| R06 | 前端 API Key 泄露 | MEDIUM | `frontend/.env.local` 有 `NEXT_PUBLIC_API_KEY`，Next.js 会编译进 JS bundle，任何用户查看源码可见 | .env.local 在 .gitignore；生产用独立受限 API Key（只可调用前端需用到的端点） | 用户拿到 Key 后可持续调用直到 Key 轮换 |
+| R06 | 前端 API Key 泄露 | ~~MEDIUM~~ → RESOLVED（Stage17 Wave2 T1） | 历史上 `frontend/.env.local` 的 `NEXT_PUBLIC_API_KEY` 会被 Next.js 编译进 JS bundle，任何用户查看源码可见 | 前端已删除 `NEXT_PUBLIC_API_KEY` 读取与 `X-API-Key` fallback，浏览器端统一改用 JWT Bearer（含自动刷新）；Dockerfile 移除对应构建 ARG/ENV；后端 `X-API-Key` 仅保留给受控服务端客户端 | 浏览器 bundle 不再含静态 API Key；遗留的本地 `.env.local` 旧条目需在独立的密钥轮换任务中清理/轮换 |
 | R07 | JWT / 会话管理 | LOW | 未实现完整 User + JWT + Refresh Token | 当前 API Key 模式够用（单品牌单 Key）；记录为后续架构级改造 | 多人协作场景 Key 无法独立吊销 |
 | R08 | 速率限制粒度 | LOW | 进程内 InMemoryRateLimiter，多 worker 时各 worker 独立计数 | Redis 接入后切换 Redis 滑窗 | 短期可接受，正式部署时需 Redis |
 | R09 | HTTPS 强制 | MEDIUM | 生产 nginx 配置有 `listen 443 ssl`，但 localhost 开发不加 HSTS | 生产部署必须配置真实证书；SecurityHeadersMiddleware 会自动在非 localhost HTTPS 下加 HSTS | 忘记配置证书则 HTTP 明文传输 |
