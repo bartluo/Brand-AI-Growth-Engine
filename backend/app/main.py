@@ -83,6 +83,10 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        # Wave 2.3 F-2：向跨域前端 JS 暴露附件文件名响应头，否则浏览器仅允许读取
+        # CORS 安全列表头，response.headers.get("Content-Disposition") 会得到 null。
+        # 仅暴露这一个必要头，不扩大 allow_origins / credentials / methods / headers。
+        expose_headers=["Content-Disposition"],
     )
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(AuditMiddleware)
