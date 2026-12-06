@@ -1,0 +1,9 @@
+﻿field,value
+brand_id,d948849a-2c7e-4aa1-b8d6-1ad3346f6f5e
+report_type,ai_visibility
+period,weekly
+generated_at,2026-12-03T12:25:32.277001+00:00
+window_start,2026-11-26T12:25:32.277001+00:00
+runs,[]
+level_distribution,[]
+sample_note,指标基于已保存测试样本，样本量见各运行 metrics，不代表平台整体结论

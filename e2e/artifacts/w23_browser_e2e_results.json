@@ -1,0 +1,172 @@
+[
+  {
+    "id": "W23-E2E1",
+    "title": "真实导出 Content-Disposition 浏览器 JS 可读且与网络层一致（无 mock）",
+    "status": "PASS",
+    "detail": "浏览器 JS 成功读取真实 Content-Disposition（F-2 核心）；CORS 控制头在网络层正确（精确来源+凭证+暴露 CD，无通配），且按 Fetch 规范对 JS 隐藏",
+    "evidence": [
+      "status-200=True",
+      "js-cd-not-null=True",
+      "js-cd-is-attachment=True",
+      "body-nonempty=True",
+      "network-captured=True",
+      "js-equals-network-cd=True",
+      "network-expose-lists-cd=True",
+      "network-acao-exact-origin=True",
+      "network-acao-not-wildcard=True",
+      "network-acac-true=True",
+      "spec-control-headers-hidden-from-js=True",
+      "JS 读取 CD='attachment; filename=\"report.md\"'（控制头对 JS: expose=None ACAO=None，规范预期 null）",
+      "网络层 CD='attachment; filename=\"report.md\"' expose='Content-Disposition' ACAO='http://127.0.0.1:3000' ACAC='true'"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "WebSocket connection to 'ws://127.0.0.1:3000/_next/webpack-hmr' failed: Error during WebSocket handshake: net::ERR_INVALID_HTTP_RESPONSE"
+      },
+      {
+        "type": "error",
+        "text": "WebSocket connection to 'ws://127.0.0.1:3000/_next/webpack-hmr' failed: Error during WebSocket handshake: net::ERR_INVALID_HTTP_RESPONSE"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "W23-E2E2-AUX",
+    "title": "filename* RFC5987 中文文件名读取与解码（隔离真实 HTTP 服务，辅助验证）",
+    "status": "PASS",
+    "detail": "辅助验证：真实跨域 HTTP 下 filename* 中文可被浏览器读取并正确 RFC5987 解码；真实导出接口当前仅发 ASCII filename，故本项不冒充真实导出实测",
+    "evidence": [
+      "status-200=True",
+      "raw-cd-readable=True",
+      "network-expose-lists-cd=True",
+      "network-acao-legal=True",
+      "filename-star-decoded-cn=True",
+      "no-mojibake=True",
+      "body-nonempty=True",
+      "spec-expose-hidden-from-js=True",
+      "网络层 expose='Content-Disposition' ACAO='http://127.0.0.1:3000'",
+      "原始 CD='attachment; filename=\"report-fallback.md\"; filename*=UTF-8\\'\\'report-%E4%B8%AD%E6%96%87.md'，解析文件名='report-中文.md'（期望 'report-中文.md'）"
+    ],
+    "console_errors": [],
+    "network": []
+  },
+  {
+    "id": "W23-E2E3",
+    "title": "三格式真实下载/文件名解析/ObjectURL 释放/防重复（无 mock）",
+    "status": "PASS",
+    "detail": "三格式真实下载全通过：响应头可读、文件名解析正确、内容有效、ObjectURL 全释放、无重复请求",
+    "evidence": [
+      "markdown: fmt=markdown http-200=True expose-cd=True js-readable-cd=True filename-parsed=True ctype-prefix=True file-nonempty=True content-valid=True ext-ok=True get-request-count=1 CD='attachment; filename=\"report.md\"' 解析='report.md' 字节=257",
+      "csv: fmt=csv http-200=True expose-cd=True js-readable-cd=True filename-parsed=True ctype-prefix=True file-nonempty=True content-valid=True ext-ok=True get-request-count=1 CD='attachment; filename=\"report.csv\"' 解析='report.csv' 字节=227",
+      "json: fmt=json http-200=True expose-cd=True js-readable-cd=True filename-parsed=True ctype-prefix=True file-nonempty=True content-valid=True ext-ok=True get-request-count=1 CD='attachment; filename=\"report.json\"' 解析='report.json' 字节=258",
+      "ObjectURL create=3 revoke=3 anchor+=3 anchor-=3 残留锚点=0（期望 3/3/3/3/0）",
+      "防重复：再次点击新增 GET=1 下载事件=1（期望 1/1）no_dup=True"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "WebSocket connection to 'ws://127.0.0.1:3000/_next/webpack-hmr' failed: Error during WebSocket handshake: net::ERR_INVALID_HTTP_RESPONSE"
+      },
+      {
+        "type": "error",
+        "text": "WebSocket connection to 'ws://127.0.0.1:3000/_next/webpack-hmr' failed: Error during WebSocket handshake: net::ERR_INVALID_HTTP_RESPONSE"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "W23-E2E4-ANON",
+    "title": "匿名导出被拒（401，零下载，无附件头）",
+    "status": "PASS",
+    "detail": "401 拒绝行为校验",
+    "evidence": [
+      "status-ok=True",
+      "json-error-body=True",
+      "no-content-disposition=True",
+      "detail-match=True",
+      "zero-download=True",
+      "no-network-error=True",
+      "status=401(期望401) detail='RBAC_AUTH_REQUIRED' 下载事件=0"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 401 (Unauthorized)"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "W23-E2E4-VIEWER",
+    "title": "无 report.export 权限被拒（403，零下载）",
+    "status": "PASS",
+    "detail": "403 拒绝行为校验",
+    "evidence": [
+      "status-ok=True",
+      "json-error-body=True",
+      "no-content-disposition=True",
+      "detail-match=True",
+      "zero-download=True",
+      "no-network-error=True",
+      "status=403(期望403) detail='report.export' 下载事件=0"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "W23-E2E4-CROSS",
+    "title": "跨租户访问被拒（403 品牌隔离，零下载）",
+    "status": "PASS",
+    "detail": "403 拒绝行为校验",
+    "evidence": [
+      "status-ok=True",
+      "json-error-body=True",
+      "no-content-disposition=True",
+      "detail-match=True",
+      "zero-download=True",
+      "no-network-error=True",
+      "status=403(期望403) detail='RBAC_BRAND_ACCESS_DENIED' 下载事件=0"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "W23-E2E4-ALLOW",
+    "title": "授权用户导出成功（200，可读 Content-Disposition）",
+    "status": "PASS",
+    "detail": "授权用户 200 且可读附件文件名",
+    "evidence": [
+      "status=200 CD='attachment; filename=\"report.json\"' readable=True"
+    ],
+    "console_errors": [],
+    "network": []
+  },
+  {
+    "id": "W23-E2E5",
+    "title": "CORS 安全边界：合法可读、非法源被浏览器拦截、ACAO 绝不为 *（无 mock）",
+    "status": "PASS",
+    "detail": "CORS 边界正确",
+    "evidence": [
+      "合法源: status=200 cd_readable=True jsAcao=None(规范预期null) 网络ACAO='http://127.0.0.1:3000' 网络expose='Content-Disposition' legal_ok=True",
+      "非法源: 浏览器拦截=True detail=TypeError: Failed to fetch 后端对非法源 ACAO=[]（应为空）no_acao=True",
+      "全程观测到的 ACAO 集合=['http://127.0.0.1:3000']，出现 *=False",
+      "legal-origin-readable=True",
+      "illegal-origin-blocked=True",
+      "no-acao-for-illegal=True",
+      "never-wildcard=True"
+    ],
+    "console_errors": [],
+    "network": []
+  }
+]

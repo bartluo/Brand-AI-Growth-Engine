@@ -6,6 +6,7 @@ import Link from "next/link";
 import { apiFetch } from "@/lib/api";
 import { useBrands } from "@/components/use-brands";
 import { EmptyState, ErrorState, LoadingState, MetricCard } from "@/components/states";
+import ProtectedRoute from "@/components/protected-route";
 
 const ReactECharts = dynamic(() => import("echarts-for-react"), { ssr: false });
 
@@ -15,7 +16,7 @@ async function load(id: string) {
   return apiFetch<any>(`/api/v1/dashboard/summary?brand_id=${id}`);
 }
 
-export default function DashboardPage() {
+function DashboardPageContent() {
   const { brands, brandId, setBrandId, loading: brandLoading, error: brandError } = useBrands();
   const [data, setData] = useState<Dashboard | null>(null);
   const [loading, setLoading] = useState(false);
@@ -120,5 +121,14 @@ export default function DashboardPage() {
         </>
       )}
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function DashboardPage() {
+  return (
+    <ProtectedRoute path="/dashboard">
+      <DashboardPageContent />
+    </ProtectedRoute>
   );
 }

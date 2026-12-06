@@ -161,6 +161,21 @@ class ResolvedUser:
     def has_any_permission(self, codes: Iterable[str]) -> bool:
         return any(self.has_permission(c) for c in codes)
 
+    def primary_role(self) -> str | None:
+        """返回当前数据库解析出的唯一主角色（授权上下文 role_code 的权威来源）。
+
+        规则（RISK-BE-1 修复）：
+        - 复用 load() 已查库的 self.roles，不新增任何数据库查询；
+        - 按权威 ROLE_PRIORITY 取最高优先级角色，多角色聚合时结果确定、可复现；
+        - 仅采信已知角色（role_rank > 0）；未知角色 rank=0、空角色集 → 返回 None（fail-closed），
+          绝不回退到 JWT 登录快照，避免降级/异常身份继承高权限。
+        """
+        self.load()
+        known = [code for code in set(self.roles) if role_rank(code) > 0]
+        if not known:
+            return None
+        return max(known, key=role_rank)
+
     def summary(self) -> dict:
         self.load()
         return {

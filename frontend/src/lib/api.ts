@@ -78,6 +78,45 @@ export function parseContentDisposition(disposition: string | null, fallback: st
   return fallback;
 }
 
+// 把任意合法 HeadersInit（普通对象 / Headers 实例 / [key, value][] 数组）归一化为普通对象，
+// 不依赖不安全的 `as Record<string, string>` 假设，避免数组/实例形态被错误展开。
+function normalizeHeaders(input?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!input) return out;
+  if (input instanceof Headers) {
+    input.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(input)) {
+    for (const [key, value] of input) {
+      out[key] = value;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(input)) {
+    out[key] = value;
+  }
+  return out;
+}
+
+// 请求头合并策略（主请求与 401 重试共用）：
+// 1. 非 FormData 请求先放默认 JSON Content-Type（FormData 不设置，boundary 交给浏览器）；
+// 2. 再叠加调用方自定义头（调用方可覆盖默认 Content-Type、保留 X-* 等自定义头）；
+// 3. 最后由内部 JWT Authorization 收口——只要本地存在 token，调用方无法覆盖或冲掉内部 Bearer；
+//    无 token 时不伪造 Authorization，调用方自带的 Authorization 原样保留。
+function buildHeaders(init: RequestInit | undefined, token: string | null): Record<string, string> {
+  const merged: Record<string, string> = {
+    ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+    ...normalizeHeaders(init?.headers),
+  };
+  if (token) {
+    merged.Authorization = `Bearer ${token}`;
+  }
+  return merged;
+}
+
 // 共享认证传输层：JSON 与 Blob 请求复用同一套 JWT 注入 / 主动刷新 / 401 被动刷新重试 / 跳登录。
 // 返回原始 Response（已通过 401 重试且 resp.ok 为真，或 204）；非 2xx 由调用方按内容类型处理。
 async function authedFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -93,15 +132,12 @@ async function authedFetch(path: string, init?: RequestInit): Promise<Response> 
     }
   }
 
-  let token = getAccessToken();
+  const token = getAccessToken();
+  // 经统一合并函数处理 HeadersInit 三种形态；内部 Authorization 优先级由 buildHeaders 收口。
+  const headers = buildHeaders(init, token);
 
-  const headers: Record<string, string> = {
-    ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...((init?.headers || {}) as Record<string, string>),
-  };
-
-  const resp = await fetch(`${BASE}${path}`, { headers, cache: "no-store", ...init });
+  // cache 固定 no-store 且放在最后，防止 init 意外覆盖安全策略；其余 init 字段（method/body/signal 等）照常透传。
+  const resp = await fetch(`${BASE}${path}`, { ...init, headers, cache: "no-store" });
 
   if (resp.status === 401 && !isAuthPath && token) {
     // JWT 过期 → 尝试 refresh 一次
@@ -110,9 +146,9 @@ async function authedFetch(path: string, init?: RequestInit): Promise<Response> 
       try {
         if (!refreshPromise) refreshPromise = doRefresh().finally(() => { refreshPromise = null; });
         const newToken = await refreshPromise;
-        // 重试原请求
-        const retryHeaders: Record<string, string> = { ...headers, Authorization: `Bearer ${newToken}` };
-        const retryResp = await fetch(`${BASE}${path}`, { headers: retryHeaders, cache: "no-store", ...init });
+        // 重试原请求：与主请求完全相同的 headers 合并策略（自定义头保留 + 新 JWT 收口），cache 同样强制 no-store。
+        const retryHeaders = buildHeaders(init, newToken);
+        const retryResp = await fetch(`${BASE}${path}`, { ...init, headers: retryHeaders, cache: "no-store" });
         if (retryResp.ok) {
           return retryResp;
         }

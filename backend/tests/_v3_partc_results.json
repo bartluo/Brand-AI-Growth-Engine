@@ -1,0 +1,27 @@
+[
+  {
+    "name": "C.1 prod + empty → create_app() 被阻断（含 POSTGRES_PASSWORD）",
+    "pass": true,
+    "detail": "RuntimeError: 生产环境配置校验失败，拒绝启动：\n- 生产环境必须设置非空 POSTGRES_PASSWORD\n- 生产环境 CORS 不应包含 localhost\n"
+  },
+  {
+    "name": "C.2 prod + default_dev_password → 被阻断 + 错误不含密码值",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "C.3 dev + default_dev_password → 放行 (returncode=0)",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "C.4 prod + strong → 放行 (returncode=0)",
+    "pass": false,
+    "detail": "tail=Brand AI Growth Engine\\backend\\app\\main.py\", line 49, in create_app\n    raise RuntimeError(\nRuntimeError: 生产环境配置校验失败，拒绝启动：\n- 生产环境 CORS 不应包含 localhost\n"
+  },
+  {
+    "name": "C.5 启动日志不含密码值/连接串",
+    "pass": true,
+    "detail": "泄漏? False"
+  }
+]

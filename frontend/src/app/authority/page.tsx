@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { payloadCanAction, ActionCode } from "@/lib/auth";
+import ProtectedRoute from "@/components/protected-route";
 
 type Brand = { id: string; name: string };
 type Source = {
@@ -38,7 +39,7 @@ const TYPE_LABELS: Record<string, string> = {
   customer_case: "客户案例", partner: "合作伙伴", other: "其他",
 };
 
-export default function AuthorityPage() {
+function AuthorityPageContent() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brandId, setBrandId] = useState("");
   const [sources, setSources] = useState<Source[]>([]);
@@ -158,5 +159,14 @@ export default function AuthorityPage() {
         </div>
       )}
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function AuthorityPage() {
+  return (
+    <ProtectedRoute path="/authority">
+      <AuthorityPageContent />
+    </ProtectedRoute>
   );
 }

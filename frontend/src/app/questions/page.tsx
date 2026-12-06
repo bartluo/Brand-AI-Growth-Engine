@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { payloadCanAction, ActionCode } from "@/lib/auth";
+import ProtectedRoute from "@/components/protected-route";
 
 type Brand = { id: string; name: string };
 type Question = {
@@ -21,7 +22,7 @@ const CATEGORIES: Record<string, string> = {
   user_need: "用户需求", comparison: "对比", recommendation: "推荐", long_tail: "长尾",
 };
 
-export default function QuestionsPage() {
+function QuestionsPageContent() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brandId, setBrandId] = useState("");
   const [questions, setQuestions] = useState<Question[]>([]);
@@ -120,5 +121,14 @@ export default function QuestionsPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function QuestionsPage() {
+  return (
+    <ProtectedRoute path="/questions">
+      <QuestionsPageContent />
+    </ProtectedRoute>
   );
 }

@@ -1,0 +1,73 @@
+# ============================================================================
+# Stage 17 / T4 / P3 / Phase 3D — 独立 E2E 基础设施 Compose（只读测试设施）
+#
+# 隔离原则（与开发 docker-compose.yml 完全独立，禁止互相引用资源）：
+#   - 独立 Compose 项目名：bage-e2e（与开发项目 brandaigrowthengine 不同）。
+#   - 独立 PostgreSQL / Redis 容器、独立数据卷、独立网络，仅绑定本机回环地址。
+#   - 不挂载/不复用开发数据卷与 Redis，不创建 worker（本阶段不启动 worker）。
+#   - 所有密钥仅通过当前 Shell 进程环境变量注入；缺失必填变量立即报错，
+#     不提供任何会静默回退到开发库 bage 的默认密码。
+#
+# 本文件不包含任何真实凭据，可安全提交；真实值见 .env.e2e（已被 .gitignore 忽略）。
+# 端口规划：PostgreSQL 127.0.0.1:5435、Redis 127.0.0.1:6381；
+#           Backend/Frontend 仅预留 8010/3001，本阶段不启动对应服务。
+# ============================================================================
+name: bage-e2e
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: bage-e2e-postgres
+    restart: "no"
+    environment:
+      # 引导超管（仅用于容器首次初始化与角色创建，应用/迁移不使用该账号）
+      POSTGRES_USER: ${E2E_POSTGRES_USER:?E2E_POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${E2E_POSTGRES_PASSWORD:?E2E_POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${E2E_POSTGRES_DB:-bage_e2e}
+      # 迁移 owner 与最小权限应用账号（由 initdb 脚本读取创建，密码不写入本文件）
+      E2E_OWNER_USER: ${E2E_OWNER_USER:-bage_e2e_owner}
+      E2E_OWNER_PASSWORD: ${E2E_OWNER_PASSWORD:?E2E_OWNER_PASSWORD is required}
+      E2E_APP_USER: ${E2E_APP_USER:-bage_e2e_app}
+      E2E_APP_PASSWORD: ${E2E_APP_PASSWORD:?E2E_APP_PASSWORD is required}
+    ports:
+      - "127.0.0.1:5435:5432"
+    volumes:
+      - bage_e2e_pg_data:/var/lib/postgresql/data
+      - ./e2e/infrastructure/postgres-init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - bage_e2e_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${E2E_POSTGRES_USER:-bage_e2e_admin} -d ${E2E_POSTGRES_DB:-bage_e2e}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    container_name: bage-e2e-redis
+    restart: "no"
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${E2E_REDIS_PASSWORD:?E2E_REDIS_PASSWORD is required}"]
+    environment:
+      E2E_REDIS_PASSWORD: ${E2E_REDIS_PASSWORD:?E2E_REDIS_PASSWORD is required}
+    ports:
+      - "127.0.0.1:6381:6379"
+    volumes:
+      - bage_e2e_redis_data:/data
+    networks:
+      - bage_e2e_net
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$E2E_REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+networks:
+  bage_e2e_net:
+    name: bage-e2e_net
+    driver: bridge
+
+volumes:
+  bage_e2e_pg_data:
+    name: bage_e2e_pg_data
+  bage_e2e_redis_data:
+    name: bage_e2e_redis_data

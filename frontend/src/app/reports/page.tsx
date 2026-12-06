@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { apiFetch, apiFetchBlob } from "@/lib/api";
 import { useBrands } from "@/components/use-brands";
 import { EmptyState, ErrorState, LoadingState } from "@/components/states";
+import ProtectedRoute from "@/components/protected-route";
 
 const REPORT_TYPES = [
   { value: "growth", label: "增长报告" },
@@ -37,7 +38,7 @@ function triggerDownload(blob: Blob, filename: string) {
   }
 }
 
-export default function ReportsPage() {
+function ReportsPageContent() {
   const { brands, brandId, setBrandId, loading: bLoading, error: bError } = useBrands();
   const [reportType, setReportType] = useState("growth");
   const [period, setPeriod] = useState("weekly");
@@ -127,5 +128,14 @@ export default function ReportsPage() {
         </div>
       )}
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function ReportsPage() {
+  return (
+    <ProtectedRoute path="/reports">
+      <ReportsPageContent />
+    </ProtectedRoute>
   );
 }

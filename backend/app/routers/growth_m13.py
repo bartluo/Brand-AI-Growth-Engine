@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import require_permission
+from app.auth.context import AuthContext
+from app.auth.dependencies import get_auth_context, require_permission
 from app.auth.resource_guard import require_resource_brand
 from app.core.exceptions import NotFoundError
 from app.db.session import get_db
@@ -124,10 +125,25 @@ def api_run_retest(retest_id: uuid.UUID):
 
 @router.get("/retests",
             dependencies=[Depends(require_permission("growth.view"))])
-def list_retests(brand_id: uuid.UUID | None = None, db: Session = Depends(get_db)):
-    q = select(GrowthRetest)
-    if brand_id:
-        q = q.where(GrowthRetest.brand_id == brand_id)
+def list_retests(brand_id: uuid.UUID, db: Session = Depends(get_db),
+                 ctx: AuthContext = Depends(get_auth_context)):
+    """查询复测列表 — brand_id 必填且必须属于当前用户授权范围。
+
+    安全规则：
+    1. brand_id 缺失 → 422 FastAPI 验证拦截（不再回退全表查询）
+    2. brand_id 存在但无权访问 → 403
+    3. super_admin 自动放行
+    4. 数据库查询强制 WHERE brand_id = :brand_id，永不脱离租户范围
+    """
+    if not ctx.is_authenticated:
+        raise HTTPException(status_code=401, detail="需要认证")
+    if not ctx.is_super_admin and not ctx.can_access_brand(brand_id):
+        raise HTTPException(
+            status_code=403,
+            detail=f"无权限访问品牌 {brand_id}",
+            headers={"X-RBAC-Error": "RBAC_BRAND_ACCESS_DENIED"},
+        )
+    q = select(GrowthRetest).where(GrowthRetest.brand_id == brand_id)
     return db.execute(q.order_by(GrowthRetest.created_at.desc()).limit(100)).scalars().all()
 
 

@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { payloadCanAction, ActionCode } from "@/lib/auth";
+import ProtectedRoute from "@/components/protected-route";
 
 type Brand = { id: string; name: string };
 type Fact = {
@@ -23,7 +24,7 @@ const STATUS_STYLE: Record<string, string> = {
   speculation: "bg-slate-200 text-slate-600",
 };
 
-export default function FactsPage() {
+function FactsPageContent() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brandId, setBrandId] = useState("");
   const [facts, setFacts] = useState<Fact[]>([]);
@@ -166,5 +167,14 @@ export default function FactsPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function FactsPage() {
+  return (
+    <ProtectedRoute path="/facts">
+      <FactsPageContent />
+    </ProtectedRoute>
   );
 }

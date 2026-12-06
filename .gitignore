@@ -25,6 +25,7 @@ storage/
 # ===== Wave 0 基线保护：产物/敏感/临时文件兜底 =====
 .env.*
 !.env.example
+!.env.e2e.example
 *.tsbuildinfo
 *.log
 coverage/

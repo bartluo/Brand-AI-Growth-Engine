@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { payloadCanAction, ActionCode } from "@/lib/auth";
+import ProtectedRoute from "@/components/protected-route";
 
 type Brand = { id: string; name: string };
 type Issue = {
@@ -31,7 +32,7 @@ const SCORE_LABELS: Record<string, string> = {
   structured_data: "结构化数据",
 };
 
-export default function AuditsPage() {
+function AuditsPageContent() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brandId, setBrandId] = useState("");
   const [targetUrl, setTargetUrl] = useState("http://127.0.0.1:8765/index.html");
@@ -169,5 +170,14 @@ export default function AuditsPage() {
         </div>
       )}
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function AuditsPage() {
+  return (
+    <ProtectedRoute path="/audits">
+      <AuditsPageContent />
+    </ProtectedRoute>
   );
 }

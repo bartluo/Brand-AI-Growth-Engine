@@ -79,12 +79,14 @@ def _build_jwt_context(payload: dict) -> AuthContext:
     resolved = ResolvedUser(user_id)
     resolved.load()
     org_id = next(iter(resolved.org_roles), None)
+    # RISK-BE-1：role_code 必须取数据库实时主角色，不再采信 JWT 登录快照，
+    # 使角色降级在下一次请求立即生效；角色缺失/未知/空集时 primary_role() 返回 None（fail-closed）。
     return AuthContext(
         auth_type="jwt",
         user_id=resolved.user_id,
         api_key_id=None,
         org_id=org_id,
-        role_code=payload.get("role_code"),
+        role_code=resolved.primary_role(),
         brand_ids=set(resolved.accessible_brand_ids),
         permission_codes=set(resolved.permission_codes),
         is_super_admin=resolved.is_super_admin,
@@ -114,7 +116,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     ctx = _build_jwt_context(payload)
                     current_user = {
                         "user_id": payload["sub"],
-                        "role_code": payload.get("role_code"),
+                        # RISK-BE-1：与 AuthContext.role_code 同源（Resolver 查库主角色），
+                        # 不再写 JWT 登录快照，避免向后兼容字段保留陈旧高权限角色。
+                        "role_code": ctx.role_code,
                         "brand_ids": [str(b) for b in ctx.brand_ids],
                         "org_id": str(ctx.org_id) if ctx.org_id else None,
                         "is_super_admin": ctx.is_super_admin,

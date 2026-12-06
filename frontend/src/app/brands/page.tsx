@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { payloadCanAction, ActionCode } from "@/lib/auth";
+import ProtectedRoute from "@/components/protected-route";
 
 type Brand = {
   id: string;
@@ -57,7 +58,7 @@ const STATUS_MAP: Record<string, string> = {
   archived: "已归档",
 };
 
-export default function BrandsPage() {
+function BrandsPageContent() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [form, setForm] = useState(EMPTY);
   const [message, setMessage] = useState("");
@@ -129,5 +130,16 @@ export default function BrandsPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫。
+// 业务主体（含全部 useState/useEffect/API/表单逻辑）原样下沉为 BrandsPageContent，
+// 仅在 ProtectedRoute 判定 authorized 后才挂载；无权限时业务组件、请求与轮询均不启动。
+export default function BrandsPage() {
+  return (
+    <ProtectedRoute path="/brands">
+      <BrandsPageContent />
+    </ProtectedRoute>
   );
 }

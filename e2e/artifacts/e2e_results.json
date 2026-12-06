@@ -1,0 +1,313 @@
+{
+  "preflight": {
+    "timestamp": "2026-12-03T04:45:07.322063+00:00",
+    "python": "3.12.7",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "frontend_base": "http://127.0.0.1:3000",
+    "backend_base": "http://127.0.0.1:8000",
+    "frontend_login_status": 200,
+    "backend_ready_status": 200,
+    "playwright_version": "1.60.0",
+    "chromium_version": "148.0.7778.96",
+    "chromium_executable": "D:\\playwright-browsers\\chromium-1223\\chrome-win64\\chrome.exe",
+    "backend_ready_body": "{\"status\":\"ok\",\"checks\":{\"postgres\":\"ok\",\"redis\":\"ok\"}}"
+  },
+  "results": [
+    {
+      "id": "E2E-09-UNIT",
+      "title": "Content-Disposition 文件名解析（单元级，非浏览器）",
+      "status": "PASS",
+      "detail": "12/12 子用例通过",
+      "evidence": [
+        "plain filename: PASS got='report.csv'",
+        "filename* utf8 percent-encoded: PASS got='report test.csv'",
+        "filename* wins over filename: PASS got='new 报告.json'",
+        "chinese utf8 filename*: PASS got='报告导出.md'",
+        "missing header -> fallback: PASS got='report.json'",
+        "empty header -> fallback: PASS got='report.json'",
+        "path traversal stripped: PASS got='passwd.csv'",
+        "deep path traversal stripped: PASS got='app.log'",
+        "backslash path stripped: PASS got='win.ini'",
+        "control chars removed: PASS got='report.csv'",
+        "plain filename fallback when star undecodable path empty: PASS got='data.csv'",
+        "quotes trimmed: PASS got='quoted.md'"
+      ],
+      "level": "unit"
+    },
+    {
+      "id": "E2E-01",
+      "title": "正常登录：空默认值 + JWT Bearer + 无静态 API Key",
+      "status": "PASS",
+      "detail": "登录成功、无默认凭据、业务请求统一 JWT Bearer",
+      "evidence": [
+        "默认用户名输入框值=''，默认密码输入框值=''",
+        "登录后 localStorage 与 bage_access cookie 均已建立（值已脱敏）",
+        "业务请求 1 个；全部 Bearer=True，X-API-Key 命中=False，URL token 命中=False"
+      ],
+      "console_errors": [],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-02",
+      "title": "错误密码登录：失败提示 + 不跳转 + 无敏感泄露",
+      "status": "PASS",
+      "detail": "错误密码被拒、显示提示、未跳转、未建立登录态",
+      "evidence": [
+        "login 响应状态=[401]，停留 URL=/login",
+        "错误提示=账号或密码错误"
+      ],
+      "console_errors": [],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-03",
+      "title": "JWT 主动刷新：短寿命 token 到期前自动 refresh",
+      "status": "PASS",
+      "detail": "临期 token 触发单次主动刷新，业务请求恢复正常",
+      "evidence": [
+        "refresh 请求次数=1",
+        "刷新后品牌接口 200=True，token 已轮换（脱敏），pageerror=0"
+      ],
+      "console_errors": [],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-04",
+      "title": "401 被动刷新：单次重试 + 刷新失败清理登录态",
+      "status": "PASS",
+      "detail": "401 触发单次被动刷新并重试成功；刷新失败清理登录态并跳登录页",
+      "evidence": [
+        "4a refresh 次数=1，brands(无 brand_id) 响应序列=[401, 200]",
+        "4b refresh 401=True，登录态已清=True，跳回登录页=True，pageerror=0"
+      ],
+      "console_errors": [],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-05",
+      "title": "并发 401 共享单次 refresh（singleflight，route 注入可控 401）",
+      "status": "PASS",
+      "detail": "growth 页 Promise.all 的 3 个并发请求同时 401，仅触发 1 次真实 refresh（singleflight），随后 3 请求各重试一次并成功（route 注入 401）",
+      "evidence": [
+        "应用层 refresh 调用次数=1（期望 1）",
+        "growth 端点首调计数={'/api/v1/growth/runs': 2, '/api/v1/growth/tasks': 2, '/api/v1/growth/report': 2}；响应序列=[401, 401, 401, 200, 200, 200]",
+        "3 端点均收到首次 401=True，均重试得到 200=True"
+      ],
+      "console_errors": [],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-11",
+      "title": "viewer 无 report.export：后端 403、浏览器不下载错误响应",
+      "status": "PASS",
+      "detail": "viewer 导出被后端 403 权威拒绝（服务端直连确证）；浏览器零下载、显示错误提示、无未处理异常（浏览器侧因 BUG-1 预检拦截只收到通用 Failed to fetch，未见 403 文案）",
+      "evidence": [
+        "viewer 服务端直连导出端点 HTTP=403（期望 403）",
+        "viewer 报表页 csv 导出按钮可点=True（viewer 可读品牌，强制点在服务端）",
+        "点击导出后错误提示='报告导出失败：Failed to fetch'",
+        "下载事件数=0（期望 0，错误响应不得被当成文件）",
+        "未处理页面异常数=0"
+      ],
+      "console_errors": [],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-12",
+      "title": "ObjectURL 生命周期：create/revoke 配对、临时 <a> 移除（route-mock 下载）",
+      "status": "PASS",
+      "detail": "每次下载 create/revoke 一一配对，临时锚点元素均被移除，无累积泄漏（route-mock）",
+      "evidence": [
+        "createObjectURL 次数=2，revokeObjectURL 次数=2",
+        "临时 <a> append=2 remove=2",
+        "下载文件存在=True/True"
+      ],
+      "console_errors": [],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-06-REAL",
+      "title": "真实后端导出预检（跨域 OPTIONS 被 401，BUG-1）",
+      "status": "FAIL",
+      "detail": "真实后端跨域导出被浏览器拦截（预检 OPTIONS 401、无 CORS 头），无法触发下载；根因 BUG-1（BrandAccess 中间件早于 CORS 拦截无凭证预检）",
+      "evidence": [
+        "浏览器 fetch 结果={'ok': False, 'error': 'TypeError: Failed to fetch'}",
+        "捕获导出响应=[]"
+      ],
+      "console_errors": [
+        {
+          "type": "error",
+          "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=f0dba959-ec2b-4d82-9d5e-d8eb760d7936&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: net::ERR_FAILED"
+        },
+        {
+          "type": "error",
+          "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports/export?brand_id=f0dba959-ec2b-4d82-9d5e-d8eb760d7936&report_type=growth&period=weekly&format=markdown' from origin 'http://127.0.0.1:3000' has "
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: net::ERR_FAILED"
+        }
+      ],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-06",
+      "title": "MARKDOWN 浏览器下载管线（route-mock，T3 前端）",
+      "status": "PASS",
+      "detail": "markdown 浏览器下载管线正确：JWT Bearer、无 X-API-Key、文件名与内容符合预期（route-mock）",
+      "evidence": [
+        "请求 Bearer=True X-API-Key=False URL token=False",
+        "响应 status=200 Content-Disposition='attachment; filename=\"report.md\"'",
+        "建议文件名='report.md'，本地保存=E2E-06_report.md",
+        "文件非空=True，扩展名正确=True，Markdown 可读字符数=37",
+        "下载事件数=1，pageerror=0"
+      ],
+      "console_errors": [
+        {
+          "type": "error",
+          "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=e8dbb974-208c-41d7-b314-296bdfd9633f&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: net::ERR_FAILED"
+        }
+      ],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-07",
+      "title": "CSV 浏览器下载管线（route-mock，T3 前端）",
+      "status": "PASS",
+      "detail": "csv 浏览器下载管线正确：JWT Bearer、无 X-API-Key、文件名与内容符合预期（route-mock）",
+      "evidence": [
+        "请求 Bearer=True X-API-Key=False URL token=False",
+        "响应 status=200 Content-Disposition='attachment; filename=\"report.csv\"'",
+        "建议文件名='report.csv'，本地保存=E2E-07_report.csv",
+        "文件非空=True，扩展名正确=True，UTF-8 BOM=True，非空行数=3，无解码错误、无乱码",
+        "下载事件数=1，pageerror=0"
+      ],
+      "console_errors": [
+        {
+          "type": "error",
+          "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=6135668d-f9c2-4d39-9a10-8cc3895238b0&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: net::ERR_FAILED"
+        }
+      ],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-08",
+      "title": "JSON 浏览器下载管线（route-mock，T3 前端）",
+      "status": "PASS",
+      "detail": "json 浏览器下载管线正确：JWT Bearer、无 X-API-Key、文件名与内容符合预期（route-mock）",
+      "evidence": [
+        "请求 Bearer=True X-API-Key=False URL token=False",
+        "响应 status=200 Content-Disposition='attachment; filename=\"report.json\"'",
+        "建议文件名='report.json'，本地保存=E2E-08_report.json",
+        "文件非空=True，扩展名正确=True，JSON 可解析类型=dict 顶层键数=3 BOM=False",
+        "下载事件数=1，pageerror=0"
+      ],
+      "console_errors": [
+        {
+          "type": "error",
+          "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=f9beaa45-98aa-43f2-8514-a8be6570ea64&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: net::ERR_FAILED"
+        }
+      ],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-09-BROWSER",
+      "title": "下载文件名（Content-Disposition 端到端，route-mock）",
+      "status": "PASS",
+      "detail": "三种格式下载文件名均由 Content-Disposition 解析且扩展名正确（route-mock）",
+      "evidence": [
+        "[{\"format\": \"markdown\", \"suggested\": \"report.md\", \"content_disposition\": \"attachment; filename=\\\"report.md\\\"\", \"ok\": true}, {\"format\": \"csv\", \"suggested\": \"report.csv\", \"content_disposition\": \"attachment; filename=\\\"report.csv\\\"\", \"ok\": true}, {\"format\": \"json\", \"suggested\": \"report.json\", \"content_disposition\": \"attachment; filename=\\\"report.json\\\"\", \"ok\": true}]"
+      ],
+      "console_errors": [],
+      "network": [],
+      "level": "browser"
+    },
+    {
+      "id": "E2E-10",
+      "title": "非 2xx 响应不下载：401/403/404/500 显错且无未处理异常",
+      "status": "PASS",
+      "detail": "401/403/404/500 均未触发下载；403/404/500 显示错误提示，401 按既有认证逻辑refresh 后仍失败则清登录态跳登录页；全程无未处理 Promise/页面异常",
+      "evidence": [
+        "[{\"status\": 401, \"alert_or_redirect\": true, \"note\": \"按认证逻辑跳登录页=True\", \"downloads_so_far\": 0}, {\"status\": 403, \"alert_shown\": true, \"alert_text\": \"报告导出失败：E2E injected 403\", \"downloads_so_far\": 0}, {\"status\": 404, \"alert_shown\": true, \"alert_text\": \"报告导出失败：E2E injected 404\", \"downloads_so_far\": 0}, {\"status\": 500, \"alert_shown\": true, \"alert_text\": \"报告导出失败：E2E injected 500\", \"downloads_so_far\": 0}]",
+        "总下载事件=0（期望 0），pageerror=0"
+      ],
+      "console_errors": [
+        {
+          "type": "error",
+          "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=2a9a6495-e72d-4b9e-a5c2-5b63014685b1&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: net::ERR_FAILED"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: the server responded with a status of 401 (Unauthorized)"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: the server responded with a status of 401 (Unauthorized)"
+        },
+        {
+          "type": "error",
+          "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=2a9a6495-e72d-4b9e-a5c2-5b63014685b1&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: net::ERR_FAILED"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+        },
+        {
+          "type": "error",
+          "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=2a9a6495-e72d-4b9e-a5c2-5b63014685b1&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: net::ERR_FAILED"
+        },
+        {
+          "type": "error",
+          "text": "Failed to load resource: the server responded with a status of 404 (Not Found)"
+        }
+      ],
+      "network": [],
+      "level": "browser"
+    }
+  ],
+  "counts": {
+    "PASS": 13,
+    "FAIL": 1,
+    "BLOCKED": 0,
+    "NOT_VERIFIED": 0,
+    "total": 14
+  }
+}

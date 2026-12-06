@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
+import ProtectedRoute from "@/components/protected-route";
 
 type Brand = { id: string; name: string };
 type Hit = {
@@ -18,7 +19,7 @@ type Hit = {
 };
 type Result = { query: string; provider: string; model: string; total: number; hits: Hit[] };
 
-export default function SearchPage() {
+function SearchPageContent() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brandId, setBrandId] = useState("");
   const [query, setQuery] = useState("");
@@ -96,5 +97,14 @@ export default function SearchPage() {
         </div>
       )}
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function SearchPage() {
+  return (
+    <ProtectedRoute path="/search">
+      <SearchPageContent />
+    </ProtectedRoute>
   );
 }

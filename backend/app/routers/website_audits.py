@@ -7,7 +7,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.audits.ssrf import assert_url_allowed, build_scope
-from app.auth.dependencies import require_permission
+from app.auth.context import AuthContext
+from app.auth.dependencies import get_auth_context, require_permission
 from app.auth.resource_guard import require_resource_brand
 from app.core.exceptions import NotFoundError
 from app.db.session import get_db
@@ -21,7 +22,8 @@ router = APIRouter(prefix="/api/v1/website-audits", tags=["M04 官网技术诊�
 
 @router.post("", response_model=AuditOut, status_code=202,
              dependencies=[Depends(require_permission("website_audit.run"))])
-async def create_audit(payload: AuditCreate, db: Session = Depends(get_db)) -> AuditOut:
+async def create_audit(payload: AuditCreate, db: Session = Depends(get_db),
+                       ctx: AuthContext = Depends(get_auth_context)) -> AuditOut:
     if not db.get(Brand, payload.brand_id):
         raise NotFoundError("品牌", str(payload.brand_id))
     # 创建前即执行 SSRF 与范围校验，非法目标不会落库
@@ -38,7 +40,7 @@ async def create_audit(payload: AuditCreate, db: Session = Depends(get_db)) -> A
     db.add(audit)
     db.commit()
     db.refresh(audit)
-    await enqueue_website_audit(str(audit.id))
+    await enqueue_website_audit(str(audit.id), brand_id=payload.brand_id, ctx=ctx)
     return AuditOut.model_validate(audit)
 
 
@@ -96,7 +98,8 @@ def get_audit_pages(audit_id: uuid.UUID, db: Session = Depends(get_db)) -> list[
 @router.post("/{audit_id}/retry", response_model=AuditOut, status_code=202,
              dependencies=[Depends(require_permission("website_audit.run")),
                            Depends(require_resource_brand(WebsiteAudit, "audit_id"))])
-async def retry_audit(audit_id: uuid.UUID, db: Session = Depends(get_db)) -> AuditOut:
+async def retry_audit(audit_id: uuid.UUID, db: Session = Depends(get_db),
+                      ctx: AuthContext = Depends(get_auth_context)) -> AuditOut:
     audit = db.get(WebsiteAudit, audit_id)
     if not audit:
         raise NotFoundError("审计任务", str(audit_id))
@@ -104,5 +107,5 @@ async def retry_audit(audit_id: uuid.UUID, db: Session = Depends(get_db)) -> Aud
     audit.error_detail = None
     db.commit()
     db.refresh(audit)
-    await enqueue_website_audit(str(audit.id))
+    await enqueue_website_audit(str(audit.id), brand_id=audit.brand_id, ctx=ctx)
     return AuditOut.model_validate(audit)

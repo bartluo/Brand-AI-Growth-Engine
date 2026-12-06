@@ -38,6 +38,7 @@ async def upload_document(
     product_id: uuid.UUID | None = Form(None),
     title: str | None = Form(None),
     db: Session = Depends(get_db),
+    ctx: AuthContext = Depends(get_auth_context),
 ) -> DocumentOut:
     if not db.get(Brand, brand_id):
         raise NotFoundError("品牌", str(brand_id))
@@ -86,7 +87,7 @@ async def upload_document(
     db.commit()
     db.refresh(document)
 
-    await enqueue_document_processing(str(document.id))
+    await enqueue_document_processing(str(document.id), brand_id=brand_id, ctx=ctx)
     return DocumentOut.model_validate(document)
 
 
@@ -135,7 +136,8 @@ def get_document_chunks(document_id: uuid.UUID, db: Session = Depends(get_db)) -
 @router.post("/documents/{document_id}/reprocess", response_model=DocumentOut, status_code=202,
              dependencies=[Depends(require_permission("knowledge.edit")),
                            Depends(require_resource_brand(KnowledgeDocument, "document_id"))])
-async def reprocess_document(document_id: uuid.UUID, db: Session = Depends(get_db)) -> DocumentOut:
+async def reprocess_document(document_id: uuid.UUID, db: Session = Depends(get_db),
+                             ctx: AuthContext = Depends(get_auth_context)) -> DocumentOut:
     document = db.get(KnowledgeDocument, document_id)
     if not document:
         raise NotFoundError("知识文档", str(document_id))
@@ -143,7 +145,7 @@ async def reprocess_document(document_id: uuid.UUID, db: Session = Depends(get_d
     document.error_detail = None
     db.commit()
     db.refresh(document)
-    await enqueue_document_processing(str(document.id))
+    await enqueue_document_processing(str(document.id), brand_id=document.brand_id, ctx=ctx)
     return DocumentOut.model_validate(document)
 
 

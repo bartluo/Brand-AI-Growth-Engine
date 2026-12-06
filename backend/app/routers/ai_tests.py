@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 from app.adapters.ai_platform import get_chat_adapter
 from app.ai_visibility.metrics import compute_brand_trends, compute_run_metrics
 from app.ai_visibility.pipeline import _brand_context, analyze_manual_answer, _persist_result, _store_raw
-from app.auth.dependencies import require_permission
+from app.auth.context import AuthContext
+from app.auth.dependencies import get_auth_context, require_permission
 from app.auth.resource_guard import require_resource_brand
 from app.core.exceptions import NotFoundError, ValidationError
 from app.db.session import get_db
@@ -54,7 +55,8 @@ def list_platforms(db: Session = Depends(get_db)) -> list[PlatformOut]:
 
 @router.post("/runs", response_model=RunOut, status_code=202,
              dependencies=[Depends(require_permission("ai_test.run"))])
-async def create_run(payload: RunCreate, db: Session = Depends(get_db)) -> RunOut:
+async def create_run(payload: RunCreate, db: Session = Depends(get_db),
+                     ctx: AuthContext = Depends(get_auth_context)) -> RunOut:
     brand = db.get(Brand, payload.brand_id)
     if not brand:
         raise NotFoundError("品牌", str(payload.brand_id))
@@ -90,7 +92,7 @@ async def create_run(payload: RunCreate, db: Session = Depends(get_db)) -> RunOu
     db.add(run)
     db.commit()
     db.refresh(run)
-    await enqueue_ai_test(str(run.id))
+    await enqueue_ai_test(str(run.id), brand_id=payload.brand_id, ctx=ctx)
     return RunOut.model_validate(run)
 
 

@@ -6,7 +6,8 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import require_permission
+from app.auth.context import AuthContext
+from app.auth.dependencies import get_auth_context, require_permission
 from app.auth.resource_guard import require_resource_brand
 from app.content_factory.pipeline import evaluate_asset, transition_asset
 from app.content_factory.planning import score_priority
@@ -82,7 +83,8 @@ def create_topic(payload: TopicCreate, db: Session = Depends(get_db)) -> TopicOu
 
 @router.post("/assets/generate", response_model=AssetOut, status_code=202,
              dependencies=[Depends(require_permission("content.edit"))])
-async def generate_asset(payload: GenerateFromTopic, db: Session = Depends(get_db)) -> AssetOut:
+async def generate_asset(payload: GenerateFromTopic, db: Session = Depends(get_db),
+                          ctx: AuthContext = Depends(get_auth_context)) -> AssetOut:
     topic = db.get(ContentTopic, payload.topic_id)
     if not topic:
         raise NotFoundError("内容选题", str(payload.topic_id))
@@ -113,7 +115,7 @@ async def generate_asset(payload: GenerateFromTopic, db: Session = Depends(get_d
     db.refresh(asset)
     topic.status = "generating"
     db.commit()
-    await enqueue_content_generation(str(asset.id))
+    await enqueue_content_generation(str(asset.id), brand_id=asset.brand_id, ctx=ctx)
     return AssetOut.model_validate(asset)
 
 

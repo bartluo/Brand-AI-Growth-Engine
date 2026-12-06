@@ -1,0 +1,47 @@
+[
+  {
+    "name": "1.1 合法用户 + 有权 brand → 入队成功",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "1.2 无权 brand → 拒绝入队 ✅",
+    "pass": true,
+    "detail": "[enqueue_document_processing] 用户无权访问品牌 aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa，拒绝入队"
+  },
+  {
+    "name": "1.3 匿名 ctx → 拒绝 ✅",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "1.4 system source + 显式 brand_id → 入队成功（ctx=None 合法）",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "1.5 system source + 实体不存在 + 无显式 brand_id → 应报错",
+    "pass": false,
+    "detail": ""
+  },
+  {
+    "name": "2.1 真实 Redis 入队",
+    "pass": false,
+    "detail": "TypeError: object of type 'int' has no len()"
+  },
+  {
+    "name": "3.1 代码中 source=system 真实调用点",
+    "pass": false,
+    "detail": "⚠️ 未找到真实 system 调用方"
+  },
+  {
+    "name": "3.2 system source 不做用户授权检查（设计正确：依赖显式 brand_id）",
+    "pass": true,
+    "detail": ""
+  },
+  {
+    "name": "3.3 所有路由层 enqueue 调用未伪造 source='system'",
+    "pass": true,
+    "detail": ""
+  }
+]

@@ -138,12 +138,22 @@ const ROLE_MENUS: Record<RoleCode, string[]> = {
 };
 
 export function canAccess(path: string, role_code?: string, is_super_admin?: boolean): boolean {
+  // super_admin：全路径放行（保持既有语义，不由本阶段改变超管来源）
   if (is_super_admin) return true;
-  if (!role_code) return true; // 未解析到角色时默认放行（开发期）
+
+  // 空角色：null / undefined / 空串 / 纯空白 → fail-closed
+  if (role_code == null || role_code.trim() === "") return false;
+
+  // 未知角色：不是 ROLE_MENUS 自身属性（六种合法角色）→ fail-closed。
+  // 必须用 hasOwnProperty 自身属性检查而非 `in`：普通对象字面量的原型链上存在
+  // toString/constructor/__proto__ 等继承成员，`in` 会将它们误判为合法角色，
+  // 随后对函数类型的继承成员调用 .includes 会抛 TypeError。
+  if (!Object.prototype.hasOwnProperty.call(ROLE_MENUS, role_code)) return false;
+
+  // 合法角色 → 严格按 ROLE_MENUS 白名单匹配
   const allowList = ROLE_MENUS[role_code];
-  if (!allowList) return true;
   const key = path.replace(/^\//, "").split("/")[0]; // "" 表示根页
-  return allowList.includes(key);
+  return allowList.includes(key); // allowList 中找不到的路径 key 天然 false（fail-closed）
 }
 
 export const ROLE_LABELS: Record<string, string> = {

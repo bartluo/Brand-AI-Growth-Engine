@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { payloadCanAction, ActionCode } from "@/lib/auth";
+import ProtectedRoute from "@/components/protected-route";
 
 type Brand = { id: string; name: string };
 type Platform = { code: string; name: string; adapter_key: string; configured: boolean };
@@ -37,7 +38,7 @@ type Result = {
 const LEVEL_COLOR = ["bg-slate-200 text-slate-600", "bg-blue-100 text-blue-700", "bg-blue-200 text-blue-800",
   "bg-cyan-100 text-cyan-700", "bg-amber-100 text-amber-700", "bg-green-100 text-green-700"];
 
-export default function AITestsPage() {
+function AITestsPageContent() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brandId, setBrandId] = useState("");
   const [platforms, setPlatforms] = useState<Platform[]>([]);
@@ -189,5 +190,14 @@ export default function AITestsPage() {
         </div>
       )}
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function AITestsPage() {
+  return (
+    <ProtectedRoute path="/ai-tests">
+      <AITestsPageContent />
+    </ProtectedRoute>
   );
 }

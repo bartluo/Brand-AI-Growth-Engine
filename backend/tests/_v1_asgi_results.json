@@ -1,0 +1,79 @@
+[
+  {
+    "name": "1.1 不传 brand_id → 422（不可空）",
+    "status": 403,
+    "expected": 422,
+    "pass": false,
+    "body": "{\"detail\":\"缺少权限: 需要 ('growth.view',)\"}"
+  },
+  {
+    "name": "1.2 brand_id 为空字符串 → 422（UUID 格式校验）",
+    "status": 403,
+    "expected": 422,
+    "pass": false,
+    "body": "{\"detail\":\"缺少权限: 需要 ('growth.view',)\"}"
+  },
+  {
+    "name": "1.3 brand_id=not-a-uuid → 422",
+    "status": 403,
+    "expected": 422,
+    "pass": false,
+    "body": "{\"detail\":\"缺少权限: 需要 ('growth.view',)\"}"
+  },
+  {
+    "name": "2.1 匿名 + 合法 brand_id → 401",
+    "status": 401,
+    "expected": 401,
+    "pass": true,
+    "body": "{\"detail\":\"需要认证\"}"
+  },
+  {
+    "name": "2.2 显式 anonymous auth_type + brand_id → 401",
+    "status": 401,
+    "expected": 401,
+    "pass": true,
+    "body": "{\"detail\":\"需要认证\"}"
+  },
+  {
+    "name": "3.1 用户授权 brand=aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa，请求 brand=bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb → 403",
+    "status": 403,
+    "expected": 403,
+    "pass": true,
+    "body": "{\"detail\":\"无权限访问品牌 bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb\",\"error\":\"RBAC_BRAND_ACCESS_DENIED\"}"
+  },
+  {
+    "name": "3.2 用户 brand_ids=空集 → 403",
+    "status": 403,
+    "expected": 403,
+    "pass": true,
+    "body": "{\"detail\":\"无权限访问品牌 aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"error\":\"RBAC_BRAND_ACCESS_DENIED\"}"
+  },
+  {
+    "name": "3.3 有品牌权限 + 但缺 growth.view → 403",
+    "status": 403,
+    "expected": 403,
+    "pass": true,
+    "body": "{\"detail\":\"缺少权限: 需要 ('growth.view',)\"}"
+  },
+  {
+    "name": "4.1 super_admin 访问任意 brand → 200（或 500 如果 DB 没表）",
+    "status": 200,
+    "expected": null,
+    "pass": false,
+    "body": "[]"
+  },
+  {
+    "name": "4.2 普通用户 + 有权 brand + growth.view → 执行到 DB 查询",
+    "status": 200,
+    "expected": null,
+    "pass": false,
+    "body": "[]"
+  },
+  {
+    "name": "5.1 路由签名和守卫完整性",
+    "status": "STATIC",
+    "expected": true,
+    "pass": true,
+    "body": ""
+  }
+]

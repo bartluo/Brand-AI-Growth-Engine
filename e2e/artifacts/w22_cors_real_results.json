@@ -1,0 +1,78 @@
+[
+  {
+    "id": "W22-REAL-EXPORT",
+    "title": "真实后端预检 + Markdown/CSV/JSON 下载 + ObjectURL 生命周期（无 mock）",
+    "status": "PASS",
+    "detail": "真实后端：OPTIONS 预检 200 且 CORS 头完整，3 个真实 GET 带 Bearer 全 200 附件，MD/CSV(BOM+中文)/JSON 落盘内容正确，ObjectURL 与临时锚点全量回收，无重复下载/无 CORS 错误",
+    "evidence": [
+      "D1 CDP 捕获预检 OPTIONS type=Other 200（无 Authorization=True）ACRM='GET' ACAO='http://127.0.0.1:3000' ACAM='DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT' ACAH='authorization,content-type' ACAC='true'；CDP 导出请求 OPTIONS=3 GET=3；全部 GET 带 Bearer=True（无 X-API-Key、URL 无 token/api_key）",
+      "D2-D4 markdown: 非空=True 扩展名=True 字节=387，Markdown 标题结构/中文=True",
+      "D2-D4 csv: 非空=True 扩展名=True 字节=340，UTF-8 BOM=True 含中文(CJK)=True 表头=True",
+      "D2-D4 json: 非空=True 扩展名=True 字节=378，JSON 可解析 dict=True 键数=8",
+      "真实 GET 响应 3×200 attachment=True；content-disposition=['attachment; filename=\"report.md\"', 'attachment; filename=\"report.csv\"', 'attachment; filename=\"report.json\"']",
+      "D6 create=3 revoke=3 anchor+=3 anchor-=3 残留锚点=0 click=3（期望 3/3/3/3/0/3）"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "WebSocket connection to 'ws://127.0.0.1:3000/_next/webpack-hmr' failed: Error during WebSocket handshake: net::ERR_INVALID_HTTP_RESPONSE"
+      },
+      {
+        "type": "error",
+        "text": "WebSocket connection to 'ws://127.0.0.1:3000/_next/webpack-hmr' failed: Error during WebSocket handshake: net::ERR_INVALID_HTTP_RESPONSE"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "W22-DENY-ANON",
+    "title": "未登录导出被拒（401，零下载）",
+    "status": "PASS",
+    "detail": "401 被正确拒绝：返回 JSON 错误体、无 Content-Disposition、零下载、无 CORS 拦截",
+    "evidence": [
+      "响应={\"ok\": false, \"status\": 401, \"ctype\": \"application/json\", \"cdisp\": \"\"}",
+      "status=401(期望401) JSON错误体=True 无附件头=True detail匹配=True 下载事件=0 CORS错误=0"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 401 (Unauthorized)"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "W22-DENY-VIEWER",
+    "title": "无 report.export 权限被拒（403，零下载）",
+    "status": "PASS",
+    "detail": "403 被正确拒绝：返回 JSON 错误体、无 Content-Disposition、零下载、无 CORS 拦截",
+    "evidence": [
+      "响应={\"ok\": false, \"status\": 403, \"ctype\": \"application/json\", \"cdisp\": \"\"}",
+      "status=403(期望403) JSON错误体=True 无附件头=True detail匹配=True 下载事件=0 CORS错误=0"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "W22-DENY-CROSS",
+    "title": "跨品牌访问被拒（403 品牌隔离，零下载、不泄漏他牌数据）",
+    "status": "PASS",
+    "detail": "403 被正确拒绝：返回 JSON 错误体、无 Content-Disposition、零下载、无 CORS 拦截",
+    "evidence": [
+      "响应={\"ok\": false, \"status\": 403, \"ctype\": \"application/json\", \"cdisp\": \"\"}",
+      "status=403(期望403) JSON错误体=True 无附件头=True detail匹配=True 下载事件=0 CORS错误=0"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+      }
+    ],
+    "network": []
+  }
+]

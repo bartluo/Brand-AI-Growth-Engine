@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import { apiFetch } from "@/lib/api";
+import ProtectedRoute from "@/components/protected-route";
 
 const ReactECharts = dynamic(() => import("echarts-for-react"), { ssr: false });
 
@@ -32,7 +33,7 @@ const METRICS: { key: string; label: string; percent: boolean }[] = [
   { key: "avg_recommendation_level", label: "平均推荐等级(L0-L5)", percent: false },
 ];
 
-export default function MetricsPage() {
+function MetricsPageContent() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brandId, setBrandId] = useState("");
   const [trends, setTrends] = useState<TrendPoint[]>([]);
@@ -165,5 +166,14 @@ export default function MetricsPage() {
         </>
       )}
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function MetricsPage() {
+  return (
+    <ProtectedRoute path="/ai-metrics">
+      <MetricsPageContent />
+    </ProtectedRoute>
   );
 }

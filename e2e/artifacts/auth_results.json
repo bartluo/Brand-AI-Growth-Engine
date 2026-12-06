@@ -1,0 +1,88 @@
+[
+  {
+    "id": "E2E-01",
+    "title": "正常登录：空默认值 + JWT Bearer + 无静态 API Key",
+    "status": "PASS",
+    "detail": "登录成功、无默认凭据、业务请求统一 JWT Bearer",
+    "evidence": [
+      "默认用户名输入框值=''，默认密码输入框值=''",
+      "登录后 localStorage 与 bage_access cookie 均已建立（值已脱敏）",
+      "业务请求 1 个；全部 Bearer=True，X-API-Key 命中=False，URL token 命中=False"
+    ],
+    "console_errors": [],
+    "network": []
+  },
+  {
+    "id": "E2E-02",
+    "title": "错误密码登录：失败提示 + 不跳转 + 无敏感泄露",
+    "status": "PASS",
+    "detail": "错误密码被拒、显示提示、未跳转、未建立登录态",
+    "evidence": [
+      "login 响应状态=[401]，停留 URL=/login",
+      "错误提示=账号或密码错误"
+    ],
+    "console_errors": [],
+    "network": []
+  },
+  {
+    "id": "E2E-03",
+    "title": "JWT 主动刷新：短寿命 token 到期前自动 refresh",
+    "status": "PASS",
+    "detail": "临期 token 触发单次主动刷新，业务请求恢复正常",
+    "evidence": [
+      "refresh 请求次数=1",
+      "刷新后品牌接口 200=True，token 已轮换（脱敏），pageerror=0"
+    ],
+    "console_errors": [],
+    "network": []
+  },
+  {
+    "id": "E2E-04",
+    "title": "401 被动刷新：单次重试 + 刷新失败清理登录态",
+    "status": "PASS",
+    "detail": "401 触发单次被动刷新并重试成功；刷新失败清理登录态并跳登录页",
+    "evidence": [
+      "4a refresh 次数=1，brands(无 brand_id) 响应序列=[401, 200]",
+      "4b refresh 401=True，登录态已清=True，跳回登录页=True，pageerror=0"
+    ],
+    "console_errors": [],
+    "network": []
+  },
+  {
+    "id": "E2E-05",
+    "title": "并发 401 共享单次 refresh（singleflight，route 注入可控 401）",
+    "status": "PASS",
+    "detail": "growth 页 Promise.all 的 3 个并发请求同时 401，仅触发 1 次真实 refresh（singleflight），随后 3 请求各重试一次并成功（route 注入 401）",
+    "evidence": [
+      "应用层 refresh 调用次数=1（期望 1）",
+      "growth 端点首调计数={'/api/v1/growth/runs': 2, '/api/v1/growth/tasks': 2, '/api/v1/growth/report': 2}；响应序列=[401, 401, 401, 200, 200, 200]",
+      "3 端点均收到首次 401=True，均重试得到 200=True"
+    ],
+    "console_errors": [],
+    "network": []
+  },
+  {
+    "id": "E2E-11",
+    "title": "viewer 无 report.export：后端 403、浏览器不下载错误响应",
+    "status": "FAIL",
+    "detail": "异常: Timeout 15000ms exceeded.\n=========================== logs ===========================\nwaiting for navigation to \"**/\" until 'load'\n============================================================",
+    "evidence": [
+      "viewer 服务端直连导出端点 HTTP=403（期望 403）"
+    ],
+    "console_errors": [],
+    "network": []
+  },
+  {
+    "id": "E2E-12",
+    "title": "ObjectURL 生命周期：create/revoke 配对、临时 <a> 移除（route-mock 下载）",
+    "status": "PASS",
+    "detail": "每次下载 create/revoke 一一配对，临时锚点元素均被移除，无累积泄漏（route-mock）",
+    "evidence": [
+      "createObjectURL 次数=2，revokeObjectURL 次数=2",
+      "临时 <a> append=2 remove=2",
+      "下载文件存在=True/True"
+    ],
+    "console_errors": [],
+    "network": []
+  }
+]

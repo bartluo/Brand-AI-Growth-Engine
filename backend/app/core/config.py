@@ -103,12 +103,25 @@ class Settings(BaseSettings):
         """生产环境启动前校验，返回错误列表（空列表 = 通过）。
 
         fail-closed 原则：任一安全项不满足（含变量缺失导致的默认宽松）都拒绝启动。
+        错误消息故意不输出实际值，避免在日志/响应中泄露敏感信息。
         """
         errors: list[str] = []
         if not self.is_production:
             return errors
+        # 必须：JWT_SECRET 不能用默认值
         if self.jwt_secret == "dev-insecure-jwt-secret-change-me":
             errors.append("生产环境必须设置 JWT_SECRET（不能用默认值）")
+        # 必须：DB 密码不能空、不能用已知开发默认值、不能用弱占位符
+        _WEAK_DB_PASSWORDS = frozenset({
+            "", "bage_dev_password", "password", "changeme", "changeme123",
+            "dev", "development", "test", "testing", "123456", "postgres",
+        })
+        pw = (self.postgres_password or "").strip()
+        if pw == "":
+            errors.append("生产环境必须设置非空 POSTGRES_PASSWORD")
+        elif pw.lower() in _WEAK_DB_PASSWORDS:
+            errors.append("生产环境 POSTGRES_PASSWORD 不能使用已知开发默认值或弱占位符")
+        # 必须：REQUIRE_API_KEY=true
         if not self.require_api_key:
             errors.append("生产环境必须 REQUIRE_API_KEY=true")
         # rbac_strict 为布尔字段：变量缺失时默认 False，这里同时拦截"缺失"与"显式 false"

@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import require_permission
+from app.auth.context import AuthContext
+from app.auth.dependencies import get_auth_context, require_permission
 from app.auth.resource_guard import require_resource_brand
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.db.session import get_db
@@ -39,7 +40,8 @@ def tools() -> list[dict]:
 
 @router.post("/runs", response_model=RunOut, status_code=202,
              dependencies=[Depends(require_permission("growth.run"))])
-async def create_run(payload: AgentRunCreate, db: Session = Depends(get_db)) -> RunOut:
+async def create_run(payload: AgentRunCreate, db: Session = Depends(get_db),
+                     ctx: AuthContext = Depends(get_auth_context)) -> RunOut:
     run = AgentRun(
         brand_id=payload.brand_id,
         mode=payload.mode,
@@ -54,7 +56,7 @@ async def create_run(payload: AgentRunCreate, db: Session = Depends(get_db)) -> 
     db.add(run)
     db.commit()
     db.refresh(run)
-    await enqueue_agent_run(str(run.id))
+    await enqueue_agent_run(str(run.id), brand_id=payload.brand_id, ctx=ctx)
     return RunOut.model_validate(run)
 
 

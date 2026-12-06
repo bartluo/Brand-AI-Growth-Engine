@@ -1,0 +1,123 @@
+[
+  {
+    "id": "E2E-06-REAL",
+    "title": "真实后端导出预检（跨域 OPTIONS 被 401，BUG-1）",
+    "status": "FAIL",
+    "detail": "真实后端跨域导出被浏览器拦截（预检 OPTIONS 401、无 CORS 头），无法触发下载；根因 BUG-1（BrandAccess 中间件早于 CORS 拦截无凭证预检）",
+    "evidence": [
+      "浏览器 fetch 结果={'ok': False, 'error': 'TypeError: Failed to fetch'}",
+      "捕获导出响应=[]"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=f3c23f91-026c-4732-86c0-9358c2cc7f1b&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: net::ERR_FAILED"
+      },
+      {
+        "type": "error",
+        "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports/export?brand_id=f3c23f91-026c-4732-86c0-9358c2cc7f1b&report_type=growth&period=weekly&format=markdown' from origin 'http://127.0.0.1:3000' has "
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: net::ERR_FAILED"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "E2E-06",
+    "title": "MARKDOWN 浏览器下载管线（route-mock，T3 前端）",
+    "status": "PASS",
+    "detail": "markdown 浏览器下载管线正确：JWT Bearer、无 X-API-Key、文件名与内容符合预期（route-mock）",
+    "evidence": [
+      "请求 Bearer=True X-API-Key=False URL token=False",
+      "响应 status=200 Content-Disposition='attachment; filename=\"report.md\"'",
+      "建议文件名='report.md'，本地保存=E2E-06_report.md",
+      "文件非空=True，扩展名正确=True，Markdown 可读字符数=37",
+      "下载事件数=1，pageerror=0"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=34923d59-7849-48e9-a180-65c160c6740c&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: net::ERR_FAILED"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "E2E-07",
+    "title": "CSV 浏览器下载管线（route-mock，T3 前端）",
+    "status": "PASS",
+    "detail": "csv 浏览器下载管线正确：JWT Bearer、无 X-API-Key、文件名与内容符合预期（route-mock）",
+    "evidence": [
+      "请求 Bearer=True X-API-Key=False URL token=False",
+      "响应 status=200 Content-Disposition='attachment; filename=\"report.csv\"'",
+      "建议文件名='report.csv'，本地保存=E2E-07_report.csv",
+      "文件非空=True，扩展名正确=True，UTF-8 BOM=True，非空行数=3，无解码错误、无乱码",
+      "下载事件数=1，pageerror=0"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=058f0296-279b-4186-807c-c0bd00deb7f5&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: net::ERR_FAILED"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "E2E-08",
+    "title": "JSON 浏览器下载管线（route-mock，T3 前端）",
+    "status": "PASS",
+    "detail": "json 浏览器下载管线正确：JWT Bearer、无 X-API-Key、文件名与内容符合预期（route-mock）",
+    "evidence": [
+      "请求 Bearer=True X-API-Key=False URL token=False",
+      "响应 status=200 Content-Disposition='attachment; filename=\"report.json\"'",
+      "建议文件名='report.json'，本地保存=E2E-08_report.json",
+      "文件非空=True，扩展名正确=True，JSON 可解析类型=dict 顶层键数=3 BOM=False",
+      "下载事件数=1，pageerror=0"
+    ],
+    "console_errors": [
+      {
+        "type": "error",
+        "text": "Access to fetch at 'http://127.0.0.1:8000/api/v1/reports?brand_id=ff6456a7-9ffe-4785-8767-48c56725c11a&report_type=growth&period=weekly' from origin 'http://127.0.0.1:3000' has been blocked by CORS po"
+      },
+      {
+        "type": "error",
+        "text": "Failed to load resource: net::ERR_FAILED"
+      }
+    ],
+    "network": []
+  },
+  {
+    "id": "E2E-09-BROWSER",
+    "title": "下载文件名（Content-Disposition 端到端，route-mock）",
+    "status": "PASS",
+    "detail": "三种格式下载文件名均由 Content-Disposition 解析且扩展名正确（route-mock）",
+    "evidence": [
+      "[{\"format\": \"markdown\", \"suggested\": \"report.md\", \"content_disposition\": \"attachment; filename=\\\"report.md\\\"\", \"ok\": true}, {\"format\": \"csv\", \"suggested\": \"report.csv\", \"content_disposition\": \"attachment; filename=\\\"report.csv\\\"\", \"ok\": true}, {\"format\": \"json\", \"suggested\": \"report.json\", \"content_disposition\": \"attachment; filename=\\\"report.json\\\"\", \"ok\": true}]"
+    ],
+    "console_errors": [],
+    "network": []
+  },
+  {
+    "id": "E2E-10",
+    "title": "非 2xx 响应不下载：401/403/404/500 显错且无未处理异常",
+    "status": "FAIL",
+    "detail": "异常: Locator.inner_text: Error: strict mode violation: locator(\"[role=\\\"alert\\\"]\") resolved to 2 elements:\n    1) <div role=\"alert\" class=\"card border border-red-200 bg-red-50 text-sm text-red-700\">报告导出失败：",
+    "evidence": [],
+    "console_errors": [],
+    "network": []
+  }
+]

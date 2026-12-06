@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { payloadCanAction, ActionCode } from "@/lib/auth";
+import ProtectedRoute from "@/components/protected-route";
 
 type Brand = { id: string; name: string };
 type Run = {
@@ -36,7 +37,7 @@ const TASK_STATUS_MAP: Record<string, string> = {
   failed: "失败", blocked: "受阻", cancelled: "已取消", approved: "已审批",
 };
 
-export default function GrowthPage() {
+function GrowthPageContent() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brandId, setBrandId] = useState("");
   const [mode, setMode] = useState("INIT");
@@ -201,5 +202,14 @@ export default function GrowthPage() {
         </div>
       )}
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function GrowthPage() {
+  return (
+    <ProtectedRoute path="/growth">
+      <GrowthPageContent />
+    </ProtectedRoute>
   );
 }

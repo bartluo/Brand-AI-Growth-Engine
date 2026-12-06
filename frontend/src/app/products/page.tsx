@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { payloadCanAction, ActionCode } from "@/lib/auth";
+import ProtectedRoute from "@/components/protected-route";
 
 type Brand = { id: string; name: string };
 type Product = {
@@ -21,7 +22,7 @@ type Product = {
   status: string;
 };
 
-export default function ProductsPage() {
+function ProductsPageContent() {
   const [brands, setBrands] = useState<Brand[]>([]);
   const [brandId, setBrandId] = useState("");
   const [products, setProducts] = useState<Product[]>([]);
@@ -122,5 +123,14 @@ export default function ProductsPage() {
         </div>
       </div>
     </div>
+  );
+}
+
+// Stage 17 / T4 / P3 / Phase 3B — RISK-FE-1：统一页面级访问守卫（path 与路由首段一致）。
+export default function ProductsPage() {
+  return (
+    <ProtectedRoute path="/products">
+      <ProductsPageContent />
+    </ProtectedRoute>
   );
 }
