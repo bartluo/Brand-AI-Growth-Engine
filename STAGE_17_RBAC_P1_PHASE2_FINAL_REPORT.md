@@ -1,8 +1,9 @@
-# Stage 17 / RBAC P1 / Phase 2.5 — Final Report
+# Stage 17 / RBAC P1 / Phase 2.6 — Final Report
 
-**修订前 HEAD**：`01057a3c41c9425301528a38289b60d5a742c75a`
+**修订前 HEAD**：`e7c78d9aab55e1988e81a62ff4566692d70d65da`
 **源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`
 **修订日期**：2026-12-06
+**Phase 2.6 核心新增**：Scope 六类强制声明 + Target Brand Source Matrix + Resource Guard 分离双检查 + Session 生命周期三方案选定 B + 权限子集数学证明（独立于 role_rank）+ require_resource_permission 设计
 
 ---
 

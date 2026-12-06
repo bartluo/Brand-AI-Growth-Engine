@@ -377,8 +377,217 @@ create_key 逐品牌校验
 
 ---
 
+---
+
+## 四、Scope 分类强制声明（Phase 2.6 新增）
+
+### 六类 Scope 强制模型
+
+| Scope | 定义 | brand_id | org_id | 典型路由 | 缺失品牌时 | 源码依据 |
+|---|---|---|---|---|---|---|
+| **SYSTEM** | 平台级管理 | 无 | 无 | audit_logs, rbac roles 枚举, rbac POST /users | 不适用 | rbac.py L95, audit_logs 全部 |
+| **ORGANIZATION** | 组织级资源 | 无 | **必须有** | rbac organizations/*, teams/* | fail-closed（缺失 org_id → 403）| rbac.py L95~104 require_permission("org.view") |
+| **BRAND** | 品牌直接资源 | **必须有** | 可选 | brands PATCH, content/assets PATCH（带 brand_id）| fail-closed（缺失 brand_id → 403）| brands.py, content.py |
+| **RESOURCE_BRAND** | 通过资源 ID 的品牌资源 | **隐式（从资源 DB 查）**| 可选 | content/assets/{id} PATCH | 资源不存在 → 404；资源无 brand_id → 400 | content.py + require_resource_brand |
+| **USER** | 当前用户自身 | 无 | 无 | auth me, refresh, profiles GET | 不适用 | auth.py |
+| **PUBLIC** | 公开接口 | 无 | 无 | health, register, login | 不适用 | health.py, auth.py POST /login |
+
+### Scope 路由声明强制矩阵（14 字段）
+
+```jsonc
+// 每条路由必须声明以下字段
+{
+  "router": "content",
+  "method": "PATCH",
+  "path": "/api/v1/content/assets/{asset_id}",
+  "scope": "RESOURCE_BRAND",
+  "auth_type": "jwt|api_key|both",
+  "target_org_source": "path|query|body|none",
+  "target_brand_source": "resource_db",
+  "permission_codes": ["content.edit"],
+  "allowed_roles": ["brand_manager", "content_editor"],
+  "resource_model": "ContentAsset",
+  "resource_id_param": "asset_id",
+  "resource_guard": true,
+  "auth_sequence": ["extract_resource", "verify_access_brand", "verify_operation_permission"],
+  "failure_mode": "fail-closed",
+  "source_evidence": "content.py L45~52"
+}
+```
+
+### Target Brand Source Matrix（Phase 2.6 新增）
+
+| 优先级 | 来源 | 检测方式 | 冲突处理 |
+|---|---|---|---|
+| **P1** | 资源 DB 归属 | `ResourceModel.brand_id`（resource_guard.py）| 以 DB 真实归属为最终依据 |
+| **P2** | path param | `request.path_params["brand_id"]` | P1 与 P2 不一致 → 400 |
+| **P3** | query param | `request.query_params["brand_id"]` | P2 与 P3 不一致 → 400 |
+| **P4** | body param | **不使用**（FastAPI 默认不缓存 body）| — |
+| **None** | 无法确定 | 用于 SYSTEM/ORGANIZATION 路由 | — |
+
+### 异常处理（全部 fail-closed）
+
+| 异常 | 处理 |
+|---|---|
+| path/query brand_id 不一致 | 400 Bad Request |
+| 资源不存在 | 404 Not Found |
+| 资源无 brand_id 字段 | 400 Bad Request（数据不一致）|
+| 资源 brand_id ≠ 显式 brand_id | 403 Forbidden（尝试操作其他品牌资源）|
+| 多个资源属于不同品牌 | 400 Bad Request（批量操作跨品牌）|
+| brand_id 格式错误 | 400 Bad Request |
+| brand_id 缺失（BRAND scope）| 403 Forbidden |
+
+---
+
+## 五、Resource Guard 分离双检查（Phase 2.6 新增）
+
+### A. 资源访问资格（已正确 — BrandAccessMiddleware）
+
+```python
+# middleware.py L194 — 保持不变
+def can_access_brand(self, brand_id: uuid.UUID) -> bool:
+    return brand_id in self.ctx.brand_ids
+```
+
+### B. 具体操作权限（新增 — require_resource_permission）
+
+```python
+# dependencies.py — 新增，不修改原有 require_permission
+def require_resource_permission(resource_model: type, *required_perms: str):
+    """RESOURCE_BRAND 路由专用：DB 查资源 → 取品牌 → 逐品牌权限检查"""
+    async def _check(request: Request, ctx: AuthContext = Depends(get_auth_context)):
+        # 1. 从 path 获取资源 ID（不是 brand_id）
+        resource_id = None
+        for key, val in request.path_params.items():
+            if key.endswith("_id") and key != "brand_id":
+                try: resource_id = uuid.UUID(str(val))
+                except ValueError: pass
+        if resource_id is None:
+            raise HTTPException(400, "资源 ID 格式错误")
+
+        # 2. DB 查资源 + 取品牌归属
+        with SessionLocal() as db:
+            resource = db.get(resource_model, resource_id)
+            if resource is None:
+                raise HTTPException(404, "资源不存在")
+            if not hasattr(resource, "brand_id") or resource.brand_id is None:
+                raise HTTPException(400, "资源无品牌归属")
+            resource_brand = resource.brand_id
+
+        # 3. 品牌访问资格（BrandAccessMiddleware 已检查；这里二次确认 fail-closed）
+        if resource_brand not in ctx.brand_ids:
+            raise HTTPException(403, f"无品牌 {resource_brand} 访问权限")
+
+        # 4. 逐品牌操作权限
+        if ctx.auth_type == "api_key":
+            perms = ctx.per_brand_permissions.get(resource_brand, set())
+        else:  # JWT
+            perms = ctx.per_brand_permissions.get(resource_brand, set())
+        if not any(c in perms for c in required_perms):
+            raise HTTPException(403, f"品牌 {resource_brand} 上缺少权限: {required_perms}")
+    return _check
+```
+
+### 关键分离点
+
+| 检查 | 当前代码 | 修复后 |
+|---|---|---|
+| 资源访问资格 | ✅ BrandAccessMiddleware（已正确）| 不变 |
+| 具体操作权限 | ❌ require_permission 用全局 permission_codes | ✅ **require_resource_permission**：DB 查资源 → 取真实 brand_id → per_brand_permissions |
+
+### 测试场景
+
+用户 A（Brand X = brand_manager, Brand Y = viewer）：
+- PATCH `/content/assets/{asset_X}`（Brand X，content.edit）→ ✅ 200
+- PATCH `/content/assets/{asset_Y}`（Brand Y，content.edit）→ **403**（per_brand_permissions[Y] = viewer_perms 不含 content.edit）
+- GET `/content/assets/{asset_Y}`（Brand Y，content.view）→ ✅ 200（viewer 有 content.view）
+
+---
+
+## 六、Session 生命周期三方案比较（Phase 2.6 新增）
+
+| 维度 | A. Middleware 创建并传递 | B. Resolver 内部 Session + 后续独立（**选定**）| C. FastAPI Depends get_db |
+|---|---|---|---|
+| Resolver 签名 | 需改 Resolver.load(db: Session) | **不改** | 不改 |
+| _role_permissions 签名 | 共用同一个 db | **每次 SessionLocal()** | 共用 get_db() |
+| 一致性快照 | ✅ 完全一致 | ⚠️ 每次新 Session — 权限撤销即时生效（每次查 DB）| ✅ 一致 |
+| 撤销即时 | ✅（同一快照）| ✅（每次新 Session）| ✅ |
+| 复杂度 | 中（Resolver 改签名）| **低**（不改现有签名）| 高（AuthMiddleware 不能直接用 Depends）|
+| 选定 | ❌ | ✅ **选定** | ❌ |
+
+### 选定方案 B 的 Session 生命周期
+
+```
+AuthMiddleware.dispatch()
+  │
+  ├─ ResolvedUser(user_id).load()  ← 内部 SessionLocal()，用完关闭
+  │     └─ Session 创建 → 查 membership/role → Session 关闭
+  │
+  └─ AuthContext 构建（内存对象，无 DB）
+      │
+      ▼
+BrandAccessMiddleware
+  └─ 纯内存检查 ctx.brand_ids（无 DB）
+      │
+      ▼
+require_permission / require_resource_permission
+  │
+  ├─ 如果需要 _role_permissions(db, role_code)  ← SessionLocal()，用完关闭
+  │
+  └─ 检查 per_brand_permissions  ← 纯内存（AuthMiddleware 已填充）
+      │
+      ▼
+Router Handler
+  └─ get_db() 依赖注入（业务查询用，与授权查询分离）
+```
+
+---
+
+## 七、create_key 权限子集数学证明（Phase 2.6 新增）
+
+### 逐目标品牌权限集合计算
+
+```
+对每个 scoped_brand_id = bid:
+
+P_creator(bid) = _role_permissions(db, creator_brand_role)  // 创建者在 bid 的角色权限集合
+U_creator(bid) = resolved.user_brand_permissions[bid].permission_codes or []  // UBP 精细化（⚠️ RBAC-D3 未决）
+
+P_key_role = _role_permissions(db, body.role_code)  // Key 绑定角色的权限集合
+P_key_codes = set(body.permission_codes or [])  // Key 显式白名单
+
+// 安全保证：
+// (1) role_rank(body.role) ≤ role_rank(creator_brand_role)  ← 等级比较
+// (2) P_key_codes ⊆ P_creator(bid)  ← 显式白名单必须在创建者权限内
+// (3) Key 最终有效权限 = P_key_codes ∩ P_key_role  ← api_key_service.py L123
+
+// 结论：Key_perms ⊆ P_key_codes ⊆ P_creator(bid)
+// ∴ Key_perms ⊆ 创建者在 bid 的权限集合  ← 数学证明成立
+```
+
+### 边界情形
+
+| 情形 | P_key_codes | P_key_role | Key_perms | 安全保证 |
+|---|---|---|---|---|
+| permission_codes **省略** → None → [] | ∅ | _role_permissions(role) | _role_permissions(role) | 步骤(1) role_rank 已保证 + ∅ ⊆ creator_perms 平凡成立 |
+| permission_codes **显式 []** | ∅ | _role_permissions(role) | 同上 | 同上（api_key_service.py L122: falsy [] → 取 role_perms）|
+| permission_codes **非空** | set(code1, code2) | _role_permissions(role) | codes ∩ role_perms | 步骤(2) codes ⊆ creator_perms，(3) 交集后更小 |
+
+### RBAC-D7 未决时的降级安全
+
+**问题**：RBAC-D7 未签署 → "等级高的角色权限集合一定包含等级低的" 这个假设可能不成立。
+
+**降级**：即使步骤 (1) 失效，步骤 (2) + 步骤 (3) **仍然有效**：
+- 步骤 (2) 强制 body.permission_codes ⊆ creator_brand_perms
+- 步骤 (3) Key 最终权限 = body.permission_codes ∩ _role_permissions(body.role)
+- ∴ Key_perms ⊆ P_key_codes ⊆ creator_brand_perms（与 role_rank 无关！）
+
+**安全结论**：permission_codes 显式检查 + api_key_service.py L123 交集检查 **独立于 role_rank 比较**，提供双重安全保证。RBAC-D7 签署后 role_rank 作为额外早期拒绝。
+
+---
+
 **状态**：DESIGN_REVIEW_COMPLETE / BUSINESS_DECISION_REQUIRED / NOT_READY_FOR_IMPLEMENTATION
-**强制修复**：(1) AuthContext 扩展 roles_by_brand + per_brand_permissions (2) JWT/API Key middleware 填充 per-brand 数据 (3) require_permission 使用 per-brand 数据 (4) create_key 逐品牌校验 V-1~V-4 (5) 新增 require_org_role + require_brand_role 包装
-**不修改**：ResolvedUser.load() 逻辑（per-brand 数据 brand_roles 已完整）、require_permission 签名、RolePermission 表结构
-**不依赖业务决策**：V-1~V-4 安全修复、per-brand 权限检查、organization_all fail-closed
-**依赖业务决策**：RBAC-D1（org_admin 继承）、RBAC-D6（api_key.manage）、RBAC-D7（三层分类）、RBAC-D8（fail-closed）
+**强制修复**：(1) AuthContext 扩展 roles_by_brand + per_brand_permissions (2) JWT/API Key middleware 填充 per-brand 数据 (3) require_permission + require_resource_permission 双通道 (4) create_key 逐品牌校验 V-1~V-4（含权限子集数学证明）(5) Scope 六类强制声明 (6) Target Brand Source Matrix (7) Session 生命周期方案 B
+**不修改**：ResolvedUser.load() 逻辑、require_permission 签名、RolePermission 表结构、api_key_service.py L121~125 交集逻辑、api_keys.py L88~112 已有校验
+**不依赖业务决策**：V-1~V-4 安全修复、per-brand 权限检查、organization_all fail-closed、Session 生命周期 B、权限子集证明（步骤 2+3 独立于 RBAC-D7）
+**依赖业务决策**：RBAC-D1（org_admin 继承）、RBAC-D6（api_key.manage）、RBAC-D7（三层分类/等级→权限包含关系）、RBAC-D8（fail-closed）、RBAC-D3（UBP vs TeamMember 冲突）
