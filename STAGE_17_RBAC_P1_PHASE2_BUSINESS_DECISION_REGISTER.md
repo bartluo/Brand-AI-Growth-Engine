@@ -1,94 +1,72 @@
-# Stage 17 / RBAC P1 / Phase 2 — Business Decision Register (v2)
+# Stage 17 / RBAC P1 / Phase 2.2 — Business Decision Register (v3)
 
-**文档提交 HEAD**：`5dbe791872a40df06ad5bf112cfea7cae12a219c`
-**源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`
-**统一编号体系**：RBAC-D* = RBAC 核心规则 | APIKEY-D* = API Key 模型 | 单一权威编号来源
-
----
-
-## 零、v1→v2 修订说明
-
-| 问题 | v2 修复 |
-|---|---|
-| API Key 文档使用 AK-D1~D6 编号 | 统一为 APIKEY-D1~D8 |
-| APIKEY-D1/D2 与 RBAC-D* 编号无关联说明 | 关联矩阵 |
-| 登记册是唯一权威编号源，但之前六份文件引用不一致 | 每份文件必须引用登记册编号 |
+**文档提交 HEAD**：当前待提交（本修订前 HEAD=2885896）
+**源码调查基线**：`3196152`
+**唯一权威编号源**：RBAC-D1~D8 + APIKEY-D1~D10 = 共 14 项
 
 ---
 
-## 统一决策清单（14 项）
+## 一、RBAC-D* 系列（8 项）
 
-### RBAC-D* 系列（8 项）
+| 编号 | 问题 | 选项 | 影响范围 | 关联源码 | 状态 | 前置 |
+|---|---|---|---|---|---|---|
+| **RBAC-D1** | org_admin 是否天然继承组织下全部品牌权限？| A) 是 B) 否 | 所有 org_admin 用户品牌级操作 | resolver.py L79~95 | **UNKNOWN** | — |
+| **RBAC-D2** | TeamMember 角色是否自动传递到 team 下全部品牌？| A) 是 B) 否 | 所有 TeamMember 授权路径 | resolver.py L96~109 | **UNKNOWN** | — |
+| **RBAC-D3** | 同一品牌 UBP vs TeamMember 冲突时角色优先级？| A) 取最高 B) UBP 优先 C) 拒绝冲突 | 混合授权路径 | resolver._set_brand_role() | **UNKNOWN** | — |
+| **RBAC-D4** | Team 是否允许跨组织关联品牌？| A) 不允许 B) 允许 | Team 组织边界 | Team.org_id | **UNKNOWN** | — |
+| **RBAC-D5** | 多组织用户默认 org 选择规则？| A) 全局最高角色 org B) 登录时选 C) 请求头指定 | middleware.py L81 next(iter) bug | middleware.py L81 | **UNKNOWN** | 独立 bug |
+| **RBAC-D6** | **api_key.manage 权限作用域**？| A) SYSTEM（super_admin 独占）B) ORGANIZATION（org_admin 管组织内 Key）C) BRAND（brand_manager 管品牌 Key）| api_keys.py 路由修复方向 | api_keys.py L85~149 | **UNKNOWN（核心）**| — |
+| **RBAC-D7** | **权限码三层最终分类**？| 见 PERMISSION_SCOPE_INVENTORY §二 | 全部权限码 | RolePermission 表 | **UNKNOWN（核心）**| — |
+| **RBAC-D8** | **无 brand_id 的品牌级请求 fail-closed？**| A) 拒绝（推荐）B) 默认品牌 C) 推断 | JWT + API Key 通用 | dependencies.py | **UNKNOWN** | — |
 
-| 编号 | 问题 | 选项 | 影响范围 | 负责角色 | 签署 | 状态 | 关联设计 | 关联测试 |
-|---|---|---|---|---|---|---|---|---|
-| **RBAC-D1** | org_admin 是否天然继承组织下全部品牌权限？| A) 是（保持现状）B) 否（品牌权限单独授予）| 所有 org_admin 用户的品牌级操作 | 产品 + 安全 | 双签署 | **UNKNOWN** | PERM_INVENTORY §二 IH-1 | T3, T8 |
-| **RBAC-D2** | TeamMember 角色如何作用于团队下品牌？| A) 自动传递（现状）B) Team 只组织成员，角色单独授予 | 所有 TeamMember 授权路径 | 产品 | 单签署 | **UNKNOWN** | IH-2 | T7, T8 |
-| **RBAC-D3** | 同一品牌 UBP vs TeamMember 冲突时取哪个角色？| A) 取最高（现状）B) UBP 优先 C) 拒绝冲突 | 混合授权路径 | 产品 + 安全 | 双签署 | **UNKNOWN** | IH-3 | T7 |
-| **RBAC-D4** | 跨组织的 TeamMember 是否允许？| A) 不允许 B) 允许 | Team 组织边界 | 产品 | 单签署 | **UNKNOWN** | IH-4 | — |
-| **RBAC-D5** | 多组织用户的默认 org 选择？| A) 全局最高角色 org B) 登录时用户选 C) 请求头显式指定 | middleware.py L81 bug（next(iter) 不确定）| 产品 + 架构 | 双签署 | **UNKNOWN** | IH-5 | T3 |
-| **RBAC-D6** | **api_key.manage 权限作用域**？| A) SYSTEM（仅 super_admin）B) ORGANIZATION（org_admin 管组织内）**C) BRAND**（brand_manager 管品牌内）| api_keys.py 路由修复方向 | **架构 + 安全 + 产品** | 双签署 | **UNKNOWN**（核心未决）| APIKEY_DESIGN §五, PERM_INVENTORY AK-1~3 | T6, TAK-1 |
-| **RBAC-D7** | 权限码三层最终分类（SYSTEM/ORG/BRAND）| 见 PERM_INVENTORY §二 草案 | 全部权限码 | 架构 + 产品 | 双签署 | **UNKNOWN** | PERM_INVENTORY §二 | T15 |
-| **RBAC-D8** | 无 brand_id 的品牌级资源请求？| A) fail-closed（推荐）B) 用默认品牌 C) 推断 | 所有 body 中无 brand_id 的路由 | 产品 + 安全 | 双签署 | **UNKNOWN** | 修复方案原则 | T11 |
+## 二、APIKEY-D* 系列（6 项）
 
-### APIKEY-D* 系列（6 项）
+| 编号 | 问题 | 选项 | 影响范围 | 关联源码/漏洞 | 状态 |
+|---|---|---|---|---|---|
+| **APIKEY-D1** | 创建者降级后 Key 权限是否跟随收缩？| A) 是（需 creator_role_snapshot）B) 否（Key 独立实体）| 长期 API Key 安全 | api_key_service.py L127~137 | **UNKNOWN** |
+| **APIKEY-D2** | 是否允许 role_code=super_admin 的 System API Key？| A) 需要 B) 不需要（CI/CD 用专用机制）| api_key_service.py L68~69 | api_key_service.py L68~69 | **UNKNOWN** |
+| **APIKEY-D4** | **空白 permission_codes 语义**？| A) None 和 [] 都取角色全部权限（当前）B) []=空权限 C) []=默认基线 | API Key 权限 | api_key_service.py L95 + L122 | **UNKNOWN**（不是安全漏洞）|
+| **APIKEY-D7** | **create_key 是否需要强制创建者权限校验**？| A) 强制（修复 V-1/V-2/V-3）B) 保持现状 | 防止低权限创建高权限 Key | **api_keys.py L87~128 V-1/V-2/V-3 漏洞**| **UNKNOWN（必须明确）**|
+| **APIKEY-D9** | organization_all API Key 无 brand_id 请求？| A) fail-closed B) 仅组织级操作 C) 允许 | API Key 全局作用域 | api_key_service.py L113~116 | **UNKNOWN** |
+| **APIKEY-D10** | 创建者删除后 Key 行为？| A) 自动 revoke B) 保留 created_by=null（当前）C) 保留不变 | ApiKey FK SET NULL | models/api_key.py | **UNKNOWN** |
 
-| 编号 | 问题 | 选项 | 影响范围 | 负责角色 | 签署 | 状态 | 关联设计 | 关联测试 |
-|---|---|---|---|---|---|---|---|---|
-| **APIKEY-D1** | API Key 创建者降级后 Key 是否跟随收缩？| A) 是（需 creator_role_snapshot + 实时校验）B) 否（Key 是独立实体）| creator 权限绑定 | 产品 + 安全 | 双签署 | **UNKNOWN** | APIKEY_DESIGN U-2 | T13, TAK-6 |
-| **APIKEY-D2** | 是否允许 System API Key（super_admin 特权）？| A) 需要 B) 不需要 | api_key_service.py L68~69 | 产品 + 架构 | 双签署 | **UNKNOWN** | APIKEY_DESIGN §四 | — |
-| **APIKEY-D7** | 创建时是否验证创建者在目标 org 和目标品牌上的授权？| A) 是（viewer 不能创建 brand_manager Key）B) 否（Key 独立于创建者）| api_key_service.py L47~104 | 安全 + 产品 | 双签署 | **UNKNOWN**（当前代码**无校验**）| APIKEY_DESIGN U-1/U-7 | TAK-2, TAK-3 |
-| **APIKEY-D8** | 是否需要 User API Key（跟随用户 membership）？| A) 需要 B) 不需要 | 需新字段 + middleware 集成 | 产品 + 架构 | 双签署 | **UNKNOWN** | APIKEY_DESIGN §四 | — |
-| **APIKEY-D9** | organization_all API Key 无 brand_id 请求是否允许？| A) 拒绝（fail-closed）B) 仅组织级操作 C) 允许 | API Key 全局作用域 | 产品 + 安全 | 双签署 | **UNKNOWN** | APIKEY_DESIGN U-5 | TAK-5 |
-| **APIKEY-D10** | API Key 创建者被删除后的 Key 行为？| A) 自动 revoke B) 保留但 created_by=null C) 保留不变 | SET NULL 当前行为 | 安全 | 单签署 | **UNKNOWN** | APIKEY_DESIGN U-3 | TAK-7 |
+## 三、关联矩阵
 
----
-
-## 关联矩阵
-
-| 决策 | 关联决策 | 说明 |
-|---|---|---|
-| **RBAC-D6** | APIKEY-D7, RBAC-D7 | api_key.manage 作用域依赖三层权限分类 + 创建者授权 |
-| **RBAC-D1** | RBAC-D7 | org_admin 是否继承品牌权限依赖三层分类 |
-| **RBAC-D8** | APIKEY-D9 | 无 brand_id fail-closed 同时影响 JWT 和 API Key |
-| **APIKEY-D1** | APIKEY-D7 | 创建者是否被自动降级依赖创建者权限是否被校验 |
-| **RBAC-D7** | RBAC-D1, RBAC-D6 | 三层分类是其他决策的基础 |
+| 决策 | 关联决策 | 关联漏洞 | 关联测试 | 关联源码 |
+|---|---|---|---|---|
+| RBAC-D7 | RBAC-D1, RBAC-D6, RBAC-D8 | KP-1/KP-2 | T1~T11 | resolver.py |
+| RBAC-D6 | APIKEY-D7, RBAC-D7 | KP-5 | T6, TAK-1 | api_keys.py |
+| RBAC-D1 | RBAC-D7 | KP-1 | T3, T8 | resolver.py |
+| RBAC-D8 | APIKEY-D9 | KP-2 | T4, TAK-6 | dependencies.py |
+| APIKEY-D7 | RBAC-D6 | **V-1/V-2/V-3** | **TAK-1, TAK-2** | api_keys.py L87~128 |
+| APIKEY-D4 | — | 语义模糊（非漏洞）| TAK-3, TAK-4 | api_key_service.py L95, L122 |
+| APIKEY-D1 | APIKEY-D10 | — | TAK-8, TAK-9 | ApiKey FK SET NULL |
 
 ---
 
-## 实施前置条件（按优先级）
+## 四、阻塞链（必须先明确）
 
-| # | 决策 | 阻塞什么 |
-|---|---|---|
-| 🔴 **必须先明确** | **RBAC-D7**（三层权限分类）| 所有修复方案的前提 |
-| 🔴 **必须先明确** | **RBAC-D6**（api_key.manage 作用域）| api_keys.py 路由修复方向 |
-| 🔴 **必须先明确** | **RBAC-D1**（org_admin 继承规则）| Resolver 层修复方向 |
-| 🟡 建议先明确 | **APIKEY-D7**（创建者权限校验）| 防止 Key 提权 |
-| 🟡 建议先明确 | **RBAC-D8**（无 brand_id fail-closed）| JWT + API Key 通用安全 |
-
----
-
-## 签署登记表
-
-| 编号 | 问题 | 产品 | 安全 | 架构 | 项目 | 日期 | 文件 |
-|---|---|---|---|---|---|---|---|
-| RBAC-D1 | | | | — | | | |
-| RBAC-D2 | | | — | — | | | |
-| RBAC-D3 | | | | — | | | |
-| RBAC-D4 | | | — | — | | | |
-| RBAC-D5 | | — | | | | | |
-| RBAC-D6 | | | | | | | |
-| RBAC-D7 | | | — | | | | |
-| RBAC-D8 | | | | — | | | |
-| APIKEY-D1 | | | | | | | |
-| APIKEY-D2 | | — | | | | | |
-| APIKEY-D7 | | | | | | | |
-| APIKEY-D8 | | — | | | | | |
-| APIKEY-D9 | | | | — | | | |
-| APIKEY-D10 | | | — | — | | | |
+```
+RBAC-D7 三层权限分类（所有决策的前提）
+  ├─ RBAC-D6 api_key.manage 作用域明确
+  │     └─ APIKEY-D7 create_key 创建者权限校验（V-1/V-2/V-3 漏洞修复条件）
+  ├─ RBAC-D1 org_admin 继承规则
+  └─ RBAC-D8 无 brand_id fail-closed（JWT+API Key 通用安全）
+```
 
 ---
 
-**状态**：全部 14 项 **BUSINESS_DECISION_REQUIRED**
-**统一编号**：RBAC-D1~D8 + APIKEY-D1~D10（共 14 项）
-**阻塞实施**：**RBAC-D7 + RBAC-D6 + RBAC-D1 三项必须明确**
+## 五、独立安全修复（不属于业务决策范畴）
+
+| 漏洞 | 源码 | 修复 | 是否需要业务决策 |
+|---|---|---|---|
+| **V-1** create_key 未调用 _resolve_requester_org | api_keys.py L87~128 vs L154 | 加调用 | **否（标准安全实践）** |
+| **V-2** create_key 无创建者权限校验 | api_keys.py L87~128 | 加校验（角色+品牌）| **否（安全底线）** |
+| **V-3** permission_codes 不校验创建者是否拥有 | api_keys.py L107~112 | 加创建者权限交集校验 | **否（标准安全）** |
+| SF-2 空白 permission_codes 语义模糊 | api_key_service.py L95+L122 | 文档明确 | **是（APIKEY-D4）** |
+
+**原则**：创建者权限校验 V-1/V-2/V-3 是**明确的安全底线缺陷**（viewer 理论上可创建 brand_manager Key 并授权给任意品牌），应**在业务决策之外优先修复**，除非产品明确表示允许该行为。
+
+---
+
+**状态**：14 项全部 BUSINESS_DECISION_REQUIRED + V-1/V-2/V-3 安全底线缺陷建议优先独立修复（不需业务决策）

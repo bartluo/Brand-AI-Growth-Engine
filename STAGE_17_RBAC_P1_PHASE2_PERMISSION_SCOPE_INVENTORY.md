@@ -1,9 +1,10 @@
-# Stage 17 / RBAC P1 / Phase 2 — Permission Scope Inventory (v2)
+# Stage 17 / RBAC P1 / Phase 2.2 — Permission Scope Inventory (v3)
 
-**文档提交 HEAD**：`5dbe791872a40df06ad5bf112cfea7cae12a219c`
-**源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`
+**文档提交 HEAD**：当前待提交（本修订前 HEAD=2885896）
+**源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`（所有 auth 模块最后一次有源码变化）
 **本轮修订日期**：2026-12-06
 **源码文件**：21 router 模块 + 6 auth 模块 + 5 model 模块 + api_key_service.py
+**覆盖统计**：20 个业务 router + health = **~95 条路由逐路由完整清单（PARTIAL=False，0 条未分类）**
 
 ---
 
@@ -260,14 +261,22 @@
 
 **AK-1~AK-3 风险原因**：三个路由**均无 brand_id 参数、无 org_id 参数、无 BrandAccessMiddleware、无 require_resource_brand**。权限检查**完全依赖 require_permission("api_key.manage")**，而 api_key.manage 当前属于**BRAND 级权限码**（暂无 SYSTEM/ORGANIZATION 级替代）。修复后行为取决于 RBAC-D6 决策。
 
-**API Key 安全边界（比 JWT 更安全）**：
-- API Key AuthContext.brand_ids = **严格来自 ApiKey.scoped_brand_ids 或 organization_all**（api_key_service.py L113~118）
-- API Key AuthContext.permission_codes = **ApiKey.permission_codes ∩ _role_permissions(ApiKey.role_code)**（api_key_service.py L121~125）
-- API Key AuthContext.role_code = **固定为 ApiKey.role_code**（不聚合）
-- API Key AuthContext.is_super_admin = **恒为 False**（service 层强制拒绝 super_admin role_code，api_key_service.py L68~69）
+**🔴 独立安全漏洞 V-1/V-2/V-3（CODE_PATH_CONFIRMED）**：
+
+| 漏洞 | 位置 | 说明 |
+|---|---|---|
+| **V-1** | api_keys.py L87~128 create_key 未调用 `_resolve_requester_org`（只有 revoke_key L154 调用）| 任意 JWT 用户可在**任意 org** 创建 API Key |
+| **V-2** | api_keys.py L87~128 create_key 无创建者权限校验 | viewer 可创建 brand_manager Key |
+| **V-3** | api_keys.py L107~112 permission_codes 不校验创建者是否拥有 | 创建者可给自己无权限的品牌创建 Key |
+
+**API Key 安全边界（比 JWT 安全）**：
+- AuthContext.brand_ids = **严格来自 ApiKey.scoped_brand_ids 或 organization_all**（api_key_service.py L113~118）
+- AuthContext.permission_codes = **ApiKey.permission_codes ∩ _role_permissions(ApiKey.role_code)**（api_key_service.py L121~125）— **交集不是并集**
+- AuthContext.role_code = **固定为 ApiKey.role_code**（不聚合）
+- AuthContext.is_super_admin = **恒为 False**（service 层强制拒绝 super_admin role_code，api_key_service.py L68~69）
 - BrandAccessMiddleware 正确用 ctx.brand_ids（API Key 的严格 scoped_brand_ids）检查 membership
 
-**结论**：API Key 路径**本身不存在 KP-1（permission_codes 全品牌并集）漏洞**。API Key 的 permission_codes 已经是交集，brand_ids 严格受限。API Key 存在的问题是：**api_keys.py 路由自身缺少 brand_id/org_id 作用域定义**（AK-1~AK-3 的路由无品牌上下文），而非 API Key 请求本身的跨品牌漏洞。
+**结论**：API Key **不存在 KP-1（permission_codes 全品牌并集）漏洞**。API Key 的 permission_codes 已经是交集，brand_ids 严格受限。API Key 存在的问题是：(a) api_keys.py 路由自身缺少作用域定义（AK-1~AK-3 的路由无品牌上下文），而非 API Key 请求本身的跨品牌漏洞；(b) create_key 创建者权限校验缺失（V-1/V-2/V-3 独立安全漏洞）。
 
 ---
 
