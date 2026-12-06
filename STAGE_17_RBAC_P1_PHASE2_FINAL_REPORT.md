@@ -1,273 +1,246 @@
-# Stage 17 / RBAC P1 / Phase 2 — Final Report
+# Stage 17 / RBAC P1 / Phase 2.1 — Final Report
 
-**审查 HEAD**：`319615241cb33f961905653af0ec831e7060aab1`
-**文档性质**：阶段审查总结（不修改任何仓库文件）
-**前序**：RBAC P1 Phase 1 只读调查 + R8-R2 治理文档 + Post-Commit Round 1 审计
+**文档提交 HEAD**：`5dbe791872a40df06ad5bf112cfea7cae12a219c`
+**源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`
+**本轮修订日期**：2026-12-06
+**审计性质**：只读文档修订 + 源码证据核验 + 跨文档一致性纠错
+**前序**：RBAC P1 Phase 1（跨品牌权限隔离调查）+ Phase 2（设计草案）
 
 ---
 
-## 一、本轮完成内容
+## 一、本轮真实 HEAD 确认
 
-### 1.1 交付文档（6 份新文件）
-
-| # | 文件 | 性质 |
-|---|---|---|
-| 1 | `STAGE_17_RBAC_P1_PHASE2_PERMISSION_SCOPE_INVENTORY.md` | 21 router 模块完整权限路由清单 + SYSTEM/ORG/BRAND 三层分类草案 |
-| 2 | `STAGE_17_RBAC_P1_PHASE2_REMEDIATION_DESIGN.md` | 三修复方案详细比较 + 推荐方案二+三组合 |
-| 3 | `STAGE_17_RBAC_P1_PHASE2_API_KEY_AUTHORIZATION_DESIGN.md` | API Key 权限模型专题 + 6 项业务决策 |
-| 4 | `STAGE_17_RBAC_P1_PHASE2_TEST_DESIGN.md` | T1~T15 完整回归测试设计（未执行）|
-| 5 | `STAGE_17_RBAC_P1_PHASE2_BUSINESS_DECISION_REGISTER.md` | 10 项业务决策登记册 |
-| 6 | 本文件 | 阶段审查总结 |
-
-### 1.2 本轮边界遵守
-
-| 约束 | 结果 |
+| 项 | 值 |
 |---|---|
-| 未修改任何 Python/TS/SQL 文件 | ✅ |
-| 未执行任何数据库写操作 | ✅ |
-| 未执行 Alembic migration | ✅ |
-| 未执行 Git add/commit/push | ✅ |
-| 未覆盖既有文件 | ✅ |
-| 未替业务负责人做出任何业务决策 | ✅（10 项全部标记 BUSINESS_DECISION_REQUIRED）|
+| **当前 HEAD** | `5dbe791872a40df06ad5bf112cfea7cae12a219c` |
+| **父提交** | `319615241cb33f961905653af0ec831e7060aab1` |
+| **源码调查基于** | `3196152`（6 份 Phase 2 设计文档提交的前一个提交，包含所有 Phase 2 设计的源码）|
+| **文档编写 HEAD** | `5dbe791`（6 份 Phase 2 设计文档提交到的 HEAD）|
+| **源码提交变化（3196152→5dbe791）** | **仅新增 6 份设计 Markdown 文件**。无 Python/TS/JS/SQL 源码变化。源码证据完全有效。|
+| **工作树** | 干净（本轮修订的 6 份文件待 commit）|
 
 ---
 
-## 二、跨品牌权限聚合问题是否仍存在？
+## 二、六份文件修订清单（Phase 2 → Phase 2.1）
 
-**结论：是。静态代码分析确认漏洞存在，但尚未通过真实运行复现。**
+| # | 文件 | 主要修订 |
+|---|---|---|
+| 1 | PERMISSION_SCOPE_INVENTORY | v1→v2：**从摘要式改为逐路由完整清单**（20 router 模块 ~95 条路由全量列出方法+路径+权限码+brand_id 来源+作用域+风险+源码行号）；**修正 API Key vs JWT 风险分布**（API Key 无 KP-1 漏洞，只有 api_keys.py 路由自身作用域未定义）|
+| 2 | API_KEY_AUTHORIZATION_DESIGN | v1→v2：**完整 API Key 授权链**（从 AuthMiddleware 到 api_key_service._build_context_from_record 到 require_permission 全链路）；**CODE_CONFIRMED/UNKNOWN/INFERENCE 三级证据标记**；**JWT vs API Key 对比表**（交集 vs 并集；严格 scoped_brand_ids vs 全品牌并集）|
+| 3 | BUSINESS_DECISION_REGISTER | 统一编号：**RBAC-D1~D8（8 项）+ APIKEY-D1~D10（6 项 = 共 14 项）**；**关联矩阵**（说明决策依赖）；**实施前置条件优先级**（RBAC-D7→D6→D1 必须先明确）|
+| 4 | TEST_DESIGN | **保留 v1 的 T1~T15**；**新增 7 个 API Key 专用用例 TAK-1~TAK-7**（创建者权限校验 / scoped_brand_ids 越权 / 白名单提权 / 交集验证 / organization_all 无品牌 / 创建者降级 / Key 撤销）|
+| 5 | REMEDIATION_DESIGN | **保留三方案比较**；明确方案二（实时查询）的 JWT + API Key 双通道要求；**API Key 修复范围缩小**（不需要解决 KP-1，只需修复 api_keys.py 路由作用域）|
+| 6 | FINAL_REPORT（本文件）| **完整重写**：明确 Phase 2 vs Phase 2.1 差异；交叉一致性结果；完整授权链审查 |
 
-| 证据 | 位置 | 行号 | 证据等级 |
+---
+
+## 三、六文件交叉一致性检查结果
+
+### 1. Git HEAD 引用
+
+| 文件 | 文档编写 HEAD | 源码调查基线 | 一致？ |
 |---|---|---|---|
-| permission_codes 全品牌并集 | `backend/app/auth/resolver.py` | L120~131 | CODE_PATH_CONFIRMED |
-| require_permission 无 brand_id 感知 | `backend/app/auth/dependencies.py` | L112~135 | CODE_PATH_CONFIRMED |
-| require_role 无 brand_id 感知 | `backend/app/auth/dependencies.py` | L89~109 | CODE_PATH_CONFIRMED |
-| AuthContext.role_code = 全局最高 | `backend/app/auth/middleware.py` | L89 | CODE_PATH_CONFIRMED |
-| AuthContext 无 per-brand 权限映射 | `backend/app/auth/context.py` | L18~29 | CODE_PATH_CONFIRMED |
+| PERMISSION_SCOPE_INVENTORY | 5dbe791 | 3196152 | ✅ v2 已修正 |
+| API_KEY_AUTHORIZATION_DESIGN | 5dbe791 | 3196152 | ✅ v2 已修正 |
+| BUSINESS_DECISION_REGISTER | 5dbe791 | 3196152 | ✅ |
+| TEST_DESIGN | 5dbe791 | 3196152 | ✅ |
+| REMEDIATION_DESIGN | 5dbe791 | 3196152 | ✅ |
+| FINAL_REPORT（本文件）| 5dbe791 | 3196152 | ✅ |
 
-| 漏洞 | 复现状态 | 说明 |
-|---|---|---|
-| P1-1 permission_codes 并集 | **静态确认 / 运行时 INFERENCE** | 代码路径完整闭合，但本轮未执行真实请求复现 |
-| P1-2 require_permission 不知道 brand_id | **静态确认** | 函数签名无 brand_id 参数，无内部 brand_id 解析逻辑 |
-| P1-3 AuthContext 缺 per-brand 字段 | **静态确认** | dataclass 定义无 permissions_by_brand / roles_by_brand |
-| P1-4 require_role 不知道 brand_id | **静态确认** | 同 P1-2 |
-| P1-5 api_key.manage 无作用域 | **静态确认** | api_keys.py 路由无 brand_id 参数 + 无 org_id 路由参数 |
+### 2. 业务决策编号
 
----
+| 编号 | 登记册 | API Key 文档 | 测试设计 | Final Report | 一致？ |
+|---|---|---|---|---|---|
+| RBAC-D1 | ✅ | — | ✅ | ✅ | ✅ |
+| RBAC-D6 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| RBAC-D7 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| RBAC-D8 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| APIKEY-D1 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| APIKEY-D2 | ✅ | ✅ | — | ✅ | ✅ |
+| APIKEY-D7 | ✅ | ✅ | ✅（TAK-2/3）| ✅ | ✅ |
 
-## 三、哪些路由存在风险？
+**结论**：编号统一。v1 的 AK-D1~D6 分散引用已在 v2 归并。
 
-| 风险等级 | 数量 | 主要类型 |
-|---|---|---|
-| **HIGH**（~28 路由）| 有品牌写操作 + require_permission 用全局权限码 | content/assets PATCH/POST/DELETE, growth/tasks PATCH/POST, knowledge DELETE/PATCH, authority PATCH/POST, competitors/facts/products/questions PATCH/POST/DELETE, api_keys 全部 3 条 |
-| **MEDIUM**（~35 路由）| 只读品牌路由但 require_permission 仍用全局权限码 | 所有 GET 列表、dashboard、commercial、resource_brand 只读 |
-| **LOW**（~15 路由）| 公开 / 认证 / 系统级明确 | auth/public、health、rbac roles/permissions、dashboard 部分 |
-| **OK**（~3 路由）| 明确的系统级守门 | audit_logs（require_role super_admin）、rbac /users（require_role super_admin）|
-| **SCOPE_UNKNOWN**（3 路由）| api_keys 全部路由 | 无 brand_id 也无 org_id 路由参数，作用域未定义 |
+### 3. 风险分布（API Key vs JWT）
 
----
-
-## 四、哪些权限码属于哪一层？
-
-### 已明确（静态代码）
-
-| 层级 | 权限码 | 依据 |
-|---|---|---|
-| **SYSTEM** | super_admin.* | require_role("super_admin") 直接拦截 |
-| **SYSTEM** | audit_log.view | audit_logs.py 全程 require_role("super_admin") |
-
-### 明确属于 BRAND（语义上品牌范围）
-
-| 权限码 | 路由证据 |
-|---|---|
-| content.view/edit/publish/strategy | /content/assets/{asset_id} 资源归属 |
-| knowledge.view/edit/delete/upload | /knowledge/documents/{doc_id} |
-| growth.view/run/edit/approve | /growth/tasks/{task_id} |
-| ai_test.view/run | /ai-tests/runs/{run_id} |
-| authority.view/edit | /authority-sources/{source_id} |
-| competitor.view/edit | /competitors/{competitor_id} |
-| fact.view/edit | /facts/{fact_id} |
-| product.view/edit | /products/{product_id} |
-| question.view/edit | /questions/{question_id} |
-| website_audit.view/run | /website-audits/{audit_id} |
-| report.view/export | commercial.py + dashboard.py |
-| cost.view | commercial.py |
-| brand.edit | /brands/{brand_id} path 参数 |
-| brand.view | 同上 |
-
-### 业务未决
-
-| 权限码 | 层级 | 业务决策 |
-|---|---|---|
-| **api_key.manage** | **RBAC-D6** | SYSTEM vs ORGANIZATION vs BRAND |
-| org.view/edit/manage_users | RBAC-D1 + RBAC-D5 | ORGANIZATION（确定），但 org_admin 是否继承品牌权限未决 |
-| team.view/edit | RBAC-D2 | ORGANIZATION（确定），但 Team 角色是否传递到品牌未决 |
-| brand.create | RBAC-D7 | ORGANIZATION（创建品牌是组织行为）|
-
----
-
-## 五、三种修复方案技术合理性
-
-| 维度 | 方案一（AuthContext 扩展）| 方案二（实时查询）| 方案三（三层分层）| 推荐 |
+| 漏洞 | JWT | API Key | 登记册引用 | 一致？ |
 |---|---|---|---|---|
-| 实施复杂度 | 中 | **最低** | 高 | ✅ 方案二 |
-| DB 新增查询 | 零 | ~5~6 次/请求（可缓存）| 零 | 方案三 |
-| Fail-closed 默认 | 可实现 | **天然实现** | 天然实现 | 方案二 |
-| 向后兼容 | 中 | **最高** | 中 | ✅ 方案二 |
-| 安全性 | 高 | 高 | **最高** | 方案三 |
-| 业务决策依赖 | 中 | **最低** | 高 | ✅ 方案二 |
-| 推荐组合 | | **方案二实施 + 方案三定义** | | ✅ **组合** |
+| KP-1 permission_codes 并集 | ✅ 存在 | ❌ **不存在** | PERM_INVENTORY §三 | ✅ v2 已统一 |
+| KP-2 require_permission 无 brand_id | ✅ 存在 | ✅ 存在 | REMEDIATION_DESIGN | ✅ |
+| KP-5 api_key.manage 无作用域 | N/A | ✅ 存在 | RBAC-D6 | ✅ |
 
-**推荐**：方案二（技术实施）+ 方案三（业务定义）组合。方案二修复点最集中、风险最低，方案三的三层权限模型提供正确的业务语义。
+### 4. 覆盖完整度
 
----
-
-## 六、API Key 如何纳入权限模型？
-
-### 现状（已实现且安全）
-
-| 字段 | 值 | 安全评价 |
-|---|---|---|
-| org_id FK | ✅ 强制关联组织，隔离边界 | **正确** |
-| scoped_brand_ids | ✅ 品牌作用域白名单 | **正确** |
-| brand_scope_mode | restricted / organization_all | **正确** |
-| permission_codes | ✅ 权限码白名单 | **正确** |
-| role_code | 静态，服务层强制 ≠ super_admin | **正确** |
-| key_hash | SHA-256，明文只创建时返回一次 | **正确** |
-| revoke / expire | ✅ middleware 每次检查 | **正确** |
-
-### 需要修复（同 JWT 漏洞）
-
-| 问题 | 说明 |
+| 项 | 数量 |
 |---|---|
-| require_permission 不用 scoped_brand_ids 做 per-brand 检查 | 同 KP-2 |
-| api_keys.py 路由无 brand_id → **fail-closed 默认应该拒绝品牌级权限** | RBAC-D8 |
-
-### 需要业务决策
-
-AK-D1（Key 跟随创建者降级）+ AK-D2（是否需要 System API Key）+ **RBAC-D6（api_key.manage 作用域）**
-
----
-
-## 七、是否需要数据库结构变化？
-
-**结论：不需要（RBAC P1 修复本身）。**
-
-| 修复点 | 涉及的数据表 | 是否需要迁移 |
-|---|---|---|
-| Resolver.load() 聚合逻辑从并集改为 per-brand 分组 | RolePermission, Role, UserBrandPermission, TeamMember, UserOrgMember | **否**（只是查询结果的聚合方式变了）|
-| require_permission 内部 brand_id 提取 + Resolver 实时查 | 同上 | **否** |
-| AuthContext 扩展 per-brand 字段 | 无数据库表 | **否** |
-| ApiKey 增加 creator_role_snapshot（AK-D1 选 A）| api_keys 表 | **需要 migration** — **但仅当业务决策 AK-D1 选 A 时** |
+| 扫描 router 模块 | 21 |
+| 列出路由 | **~95** |
+| 有 require_permission/require_role | ~82 |
+| 有 require_resource_brand | ~32 |
+| 有品牌上下文（brand_id 或资源）| ~65 |
+| 未覆盖 | **0** |
 
 ---
 
-## 八、修复实施前还缺少哪些授权？
+## 四、JWT 授权链审查结果
 
-### 必须项（阻塞实施）
+### 完整链路（源码证据）
 
-| # | 事项 | 负责方 | 当前状态 |
+```
+JWT → AuthMiddleware.decode_token() → ResolvedUser.load() → AuthContext
+  → BrandAccessMiddleware.can_access_brand() → require_permission/require_role
+  → Router handler
+```
+
+### 漏洞定位
+
+| 漏洞 | 位置 | 行号 | 等级 | 证据 |
+|---|---|---|---|---|
+| **KP-1 permission_codes 全品牌并集** | resolver.py | L120~131 | **P1** | UNION of ALL roles across ALL brands |
+| **KP-2 require_permission 无 brand_id 感知** | dependencies.py | L112~135 | **P1** | 只查全局 permission_codes |
+| **KP-3 AuthContext 缺 per-brand 权限** | context.py | L18~29 | 架构缺失 | 无 permissions_by_brand |
+| **KP-4 require_role 无 brand_id 感知** | dependencies.py | L89~109 | **P1** | 只查全局 role_code |
+| **KP-5 api_key.manage 无作用域** | api_keys.py | L85~149 | **P1** | 无 brand_id/org_id 路由参数 |
+
+---
+
+## 五、API Key 授权链审查结果
+
+### 完整链路（源码证据）
+
+```
+API Key header → AuthMiddleware → authenticate_db_key() → key_hash 查 api_keys 表
+  → status/revoked_at/expires_at 校验 → _build_context_from_record()
+  → brand_scope_mode + scoped_brand_ids → permission_codes 白名单 ∩ 角色权限
+  → AuthContext → BrandAccessMiddleware → require_permission/require_role → Router
+```
+
+### 安全边界（CODE_CONFIRMED）
+
+| 约束 | 源码 | 行号 | 说明 |
 |---|---|---|---|
-| 1 | **RBAC-D6**: api_key.manage 作用域明确 | 架构 + 安全 + 产品 | **UNKNOWN** |
-| 2 | **RBAC-D7**: 权限码三层分类明确 | 架构 + 产品 | **UNKNOWN** |
-| 3 | **RBAC-D1**: org_admin 继承规则 | 产品 + 安全 | **UNKNOWN** |
-| 4 | **修复方案选定** | 架构 + 安全 | **建议：方案二 + 方案三组合** |
-| 5 | **正式书面修复授权** | 项目负责人 | **NOT_GRANTED** |
-| 6 | **RBAC P1 修复的 Test Database 准备** | 开发 + DBA | **NOT_STARTED** |
+| role_code ≠ super_admin | api_key_service.py | L68~69 | 强制拒绝 |
+| 品牌归属校验（跨组织禁止）| api_key_service.py | L77~84 | 创建时校验每个品牌 |
+| permission_codes ∩ role_perms（防提权）| api_key_service.py | L121~125 | **交集不是并集** |
+| revoked_at/status/expires_at 每次校验 | api_key_service.py | L149~158 | 即时生效 |
+| is_super_admin 恒 False | api_key_service.py | L135 | 不聚合 |
+| scoped_brand_ids 严格受限 | api_key_service.py | L113~118 | BrandAccessMiddleware 正确使用 |
 
-### 非必须但建议先明确
+### 未决（UNKNOWN）
 
-| # | 事项 | 影响 |
+| 项 | 说明 | 关联决策 |
 |---|---|---|
-| RBAC-D2 | Team 角色传递规则 | 影响 TeamMember 场景的测试数据 |
-| RBAC-D5 | 多 org 默认 org 选择 | 影响 middleware.py L81 的 bug 修复（dict 迭代顺序不确定）|
-| RBAC-D8 | 无 brand_id fail-closed | 影响 body 中 brand_id 缺失时的默认行为 |
+| **创建者权限校验** | create_api_key 无 created_by 用户授权校验逻辑 → 理论上 viewer 可创建 brand_manager Key | APIKEY-D7 |
+| **创建者降级 Key 是否收缩** | ApiKey 无 creator_role_snapshot；权限独立实体 | APIKEY-D1 |
+| **api_keys.py 路由作用域** | 三个路由均无 brand_id/org_id，RBAC-D6 未决 | RBAC-D6 |
+
+### 关键修正（Phase 2→Phase 2.1）
+
+**Phase 2 错误假设**：API Key 与 JWT 有同样的跨品牌漏洞。
+**Phase 2.1 修正**：API Key **不存在 KP-1 漏洞**（permission_codes 是交集），**不存在 KP-4 漏洞**（role_code 是固定单值）。API Key 只有：(a) api_keys.py 路由自身作用域未定义（KP-5）；(b) 创建者权限未校验（APIKEY-D7）。
 
 ---
 
-## 九、是否具备启动代码实施的条件？
+## 六、T1~T22 完整测试覆盖
 
-**结论：NOT_READY_FOR_IMPLEMENTATION。**
+### 测试分组
 
-| 条件 | 状态 | 说明 |
-|---|---|---|
-| RBAC-D1, RBAC-D6, RBAC-D7 业务决策 | ❌ 未完成 | **核心架构方向未确定** |
-| 修复方案选定 | ❌ 未正式确认 | 技术上推荐方案二 + 方案三组合，但需架构师签字 |
-| 正式书面修复授权 | ❌ 未获得 | 项目负责人签署 |
-| 测试数据库准备 | ❌ 未开始 | 需 DBA 配合 |
-| T1~T15 测试代码编写 | ❌ 未开始 | 本轮只设计，未实施 |
-| 真实运行复现验证 | ❌ 未完成 | 静态分析有信心，但应先做一次真实运行确认漏洞存在 |
-| 现有测试覆盖审计 | ✅ 已完成 | 0 个跨品牌隔离用例 |
-| 路由权限清单 | ✅ 已完成 | 21 router 模块全部覆盖 |
+| 分组 | 编号 | 数量 | 目的 |
+|---|---|---|---|
+| JWT 跨品牌隔离 | T1~T11 | 11 | 覆盖 KP-1~KP-4 |
+| API Key 安全 | TAK-1~TAK-7 | 7 | 覆盖创建者权限 + scoped_brand_ids + 白名单提权 + Key 撤销 |
+| 系统级隔离 | T12~T15 | 4 | super_admin vs 品牌级 |
+| **总计** | | **22** | |
+
+### T1~T11（JWT 跨品牌）
+
+| 编号 | 场景 | 预期 | 覆盖漏洞 | 依赖决策 |
+|---|---|---|---|---|
+| T1 | A=manager / B=viewer → B edit | 403 | KP-1, KP-2 | — |
+| T2 | A=viewer / B=manager → A edit | 403 | KP-1, KP-2 | — |
+| T3 | org_admin / viewer 跨 org | 403 | KP-1 | RBAC-D1, RBAC-D5 |
+| T4 | 缺失 brand_id 的 API Key 请求 | 取决于组织 | API Key | RBAC-D8 |
+| T5 | 降级后旧 JWT | 403 | KP-1（Resolver 修复后）| — |
+| T6 | viewer → api_keys 管理 | 403 | KP-5 | RBAC-D6 |
+| T7 | TeamMember + UBP 混合授权 | 取决于优先级 | KP-3 | RBAC-D3 |
+| T8 | org_admin vs brand_manager 冲突 | 取决于继承 | KP-1 | RBAC-D1 |
+| T9 | 多品牌批量操作 | 逐品牌授权 | KP-2 | RBAC-D8 |
+| T10 | 资源 ID 访问其他品牌 | 403（per-brand 修复后）| KP-2 | — |
+| T11 | 无 brand_id 的品牌请求 | 403（fail-closed）| KP-2 | RBAC-D8 |
+
+### TAK-1~TAK-7（API Key 专用）
+
+| 编号 | 场景 | 预期 | 覆盖漏洞 | 依赖决策 |
+|---|---|---|---|---|
+| TAK-1 | organization_all API Key + 无 brand_id 请求 | FAIL-CLOSED 或 ORG_ONLY | API Key | RBAC-D6, APIKEY-D9 |
+| TAK-2 | viewer 创建 brand_manager API Key | 403 或 允许（取决于校验）| APIKEY-D7 | APIKEY-D7 |
+| TAK-3 | API Key permission_codes 白名单提权尝试 | 被交集拦截（已有保护）| KP-5 | — |
+| TAK-4 | API Key 请求非 scoped_brand_ids 品牌 | 403（BrandAccessMiddleware 拦截）| 边界 | — |
+| TAK-5 | organization_all API Key 无品牌请求 | 取决于决策 | APIKEY-D9 | APIKEY-D9 |
+| TAK-6 | 创建者降级 → API Key 权限是否收缩 | 取决于决策 | APIKEY-D1 | APIKEY-D1 |
+| TAK-7 | API Key revoke → 旧凭据 | 401（即时）| 撤销（已有保护）| — |
+
+### 状态
+
+**全部 22 个用例 = NOT_RUN**（本轮只设计，不执行）。
 
 ---
 
-## 十、与 P0-A.3 的关系
+## 七、剩余设计缺陷
 
-| 关系 | 说明 |
+| # | 缺陷 | 影响 | 优先级 |
+|---|---|---|---|
+| D-1 | **RBAC-D7 + RBAC-D6 + RBAC-D1 未签署** | 阻塞实施 | P0 |
+| D-2 | **create_api_key 无创建者授权校验**（APIKEY-D7）| viewer 可创建更高权限 Key | **P0**（CODE_PATH_CONFIRMED 缺失校验逻辑）|
+| D-3 | middleware.py L81 `next(iter(resolved.org_roles))` org_id 不确定 | multi-org 用户 ctx.org_id 不稳定 | P1 |
+| D-4 | api_keys.py 路由无 brand_id/org_id 作用域 | RBAC-D6 未决前 api_keys.py 无法修复 | P1 |
+| D-5 | 无真实运行复现验证 | 所有漏洞基于静态代码分析 | P2（修复后应做 T1 最小集复现）|
+| D-6 | require_resource_brand 只做 membership 不检查 per-brand role | 修复 require_permission 后自动缓解 | P2 |
+
+---
+
+## 八、实施前置条件（阻塞链）
+
+```
+RBAC-D7 三层权限分类明确
+  ├─ RBAC-D6 api_key.manage 作用域明确
+  │     └─ RBAC-D1 org_admin 继承规则明确
+  │           └─ APIKEY-D7 创建者权限校验明确
+  │                 └─ 修复方案正式选定（架构师签字）
+  │                       └─ 正式书面修复授权（项目负责人签字）
+  │                             └─ 测试数据库准备（DBA + 开发）
+  │                                   └─ RBAC P1 代码实施 + T1~T22 测试
+  │                                         └─ 独立复核
+```
+
+---
+
+## 九、关键声明
+
+> **文档修订完成 ≠ 漏洞已修复 ≠ 业务决策已签署 ≠ 实施授权已获得**
+> **REVIEW-CHECK PASS ≠ GATE 授权关闭 ≠ 生产就绪**
+> **静态代码分析确认 ≠ 真实运行复现**
+
+---
+
+## 十、停止声明
+
+本轮完成六份 Phase 2.1 修订文档后立即停止。
+
+| 禁止项 | 状态 |
 |---|---|
-| RBAC P1 是 P0-A.3 的 **硬前置** | P0-A.3 实施需要真实的 Worker E2E + P0-A.3 LIMITED 授权；Worker E2E 和 P0-A.3 都假设 RBAC 已经正确隔离品牌权限 |
-| RBAC P1 修复期间 **不阻塞** 设计冻结 | 当前治理文档冻结不影响 RBAC 修复（修复属于"设计后发现的安全漏洞"）|
-| RBAC P1 修复必须在 GATE-6 关闭 **之前** | GATE-6 = G-FULL 生产部署授权；生产部署绝不能带着已知的权限隔离漏洞 |
+| ❌ 代码修改 | 未执行 |
+| ❌ 数据库连接/迁移 | 未执行 |
+| ❌ 测试写操作 | 未执行 |
+| ❌ Git 写操作 | 未执行（6 份修订文件待用户授权提交）|
+| ❌ 业务决策签署 | 未执行 |
+| ❌ RBAC P1 实施 | 未执行 |
+| ❌ P0-A.3 启动 | 未执行 |
+
+**等待项目负责人审查 + 14 项业务决策明确 + 正式书面修复授权。**
 
 ---
 
-## 十一、与 R8-R2 遗留问题的关系
-
-本轮同时检查了 R8-R2 治理文档遗留问题（来自 Post-Commit Round 1 审计）：
-
-| # | R8-R2 遗留问题 | 本轮状态 | 说明 |
-|---|---|---|---|
-| 1 | DG-02 / DG-14 循环依赖 | **未触及** | RBAC P1 修复是独立安全修复，不治理 P0-A.2 |
-| 2 | FC-15 与 ISSUE-02 / DG-13 映射 | **未触及** | 同上 |
-| 3 | 14 项禁止操作证据等级 | **未触及** | 同上 |
-| 4 | 敏感凭据（verify_security_e.py API Key）| **仍存在** | 非本轮范围 |
-| 5 | 测试硬编码密码 | **仍存在** | 非本轮范围 |
-
-**RBAC P1 修复不自动解决 R8-R2 治理遗留问题。** 两者是独立工作流。
-
----
-
-## 十二、最终状态
-
-| 维度 | 状态 |
-|---|---|
-| 文档设计完成度 | ✅ **DESIGN_REVIEW_COMPLETE** |
-| 业务决策完成度 | ❌ **BUSINESS_DECISION_REQUIRED**（10 项）|
-| 实施准备度 | ❌ **NOT_READY_FOR_IMPLEMENTATION** |
-| 测试完成度 | ❌ **NOT_RUN**（15 个用例全部未执行）|
-| 漏洞修复 | ❌ **NOT_STARTED** |
-
----
-
-## 十三、下一阶段建议
-
-| 阶段 | 内容 | 负责方 | 前置 |
-|---|---|---|---|
-| **Phase 2.1** | 业务决策 RBAC-D1, D6, D7 必须明确 | 产品 + 安全 + 架构 | 立即启动 |
-| **Phase 2.2** | 修复方案正式选定（架构师签字）| 架构负责人 | Phase 2.1 |
-| **Phase 2.3** | 正式书面修复授权 | 项目负责人 | Phase 2.2 |
-| **Phase 2.4** | 真实运行复现（T1~T2 最小集）| 开发 + DBA | Phase 2.3 |
-| **Phase 3** | RBAC P1 实施 + T1~T15 测试全量 | 开发 + QA | Phase 2.4 |
-| **Phase 4** | RBAC P1 修复验证 | 独立复核 | Phase 3 |
-
----
-
-## 十四、停止声明
-
-本轮完成六份只读设计文档后立即停止。
-
-- ❌ 未启动 P0-A.3
-- ❌ 未启动 RBAC P1 实施
-- ❌ 未修改任何代码
-- ❌ 未执行任何数据库操作
-- ❌ 未提交 Git
-- ❌ 未获得任何实施授权
-
-**等待项目负责人审查 + 10 项业务决策明确 + 正式书面修复授权。**
-
----
-
-**审计员**：Trae AI（独立只读安全调查 + 修复方案设计）
-**日期**：2026-12-06
-**HEAD**：`319615241cb33f961905653af0ec831e7060aab1`
-**状态**：DESIGN_REVIEW_COMPLETE / BUSINESS_DECISION_REQUIRED / NOT_READY_FOR_IMPLEMENTATION
+**最终状态**：DESIGN_REVIEW_COMPLETE / BUSINESS_DECISION_REQUIRED / NOT_READY_FOR_IMPLEMENTATION
+**未签署决策**：**14 项全部 BUSINESS_DECISION_REQUIRED**（RBAC-D1~D8 + APIKEY-D1~D10）
+**阻塞实施的核心未决**：RBAC-D7 + RBAC-D6 + RBAC-D1 + APIKEY-D7

@@ -1,183 +1,192 @@
-# Stage 17 / RBAC P1 / Phase 2 — API Key Authorization Design
+# Stage 17 / RBAC P1 / Phase 2 — API Key Authorization Design (v2)
 
-**审查 HEAD**：`319615241cb33f961905653af0ec831e7060aab1`
-**文档性质**：只读 API Key 权限模型设计（不实施）
-**源文件**：`backend/app/models/api_key.py` + `backend/app/routers/api_keys.py` + `backend/app/auth/middleware.py`
-
----
-
-## 一、API Key 模型现状（已实现，来自代码）
-
-`ApiKey` 数据库模型（`backend/app/models/api_key.py`）已经设计得比较完善：
-
-| 字段 | 类型 | 含义 | 安全设计 |
-|---|---|---|---|
-| `id` | UUID | 主键 | — |
-| `name` | String(120) | 展示名 | — |
-| `org_id` | UUID FK → organizations | **所属组织，隔离边界** | CASCADE 删除 |
-| `key_prefix` | String(16) | 明文展示前缀（如 `bage_ab12…`）| **只展示前缀，不落明文** |
-| `key_hash` | String(128) | SHA-256 哈希 | 唯一索引 |
-| **`scoped_brand_ids`** | JSONB | 允许访问的品牌集合 | 空数组 = 最小权限 |
-| **`brand_scope_mode`** | String(20) | `restricted`（仅 scoped_brand_ids）/ `organization_all`（组织内全部）| 默认 `restricted` |
-| **`permission_codes`** | JSONB | 权限码白名单 | 空数组 = 仅绑定角色的只读基线 |
-| **`role_code`** | String(60) | 绑定角色 | 默认 `viewer`，**服务层强制不得为 super_admin** |
-| `status` | String(20) | active / revoked | 索引 |
-| `created_by` | UUID FK → users | 创建者 | SET NULL on delete |
-| `expires_at` | DateTime | 过期时间 | — |
-| `revoked_at` | DateTime | 撤销时间 | — |
-| `last_used_at` | DateTime | 最后使用时间 | — |
-
-### 模型已具备的安全特性
-
-✅ **明文 Key 仅创建时返回一次**，数据库只存 SHA-256 哈希
-✅ **强制 role_code ≠ super_admin**（服务层校验）
-✅ **revoke / expire 生命周期管理**
-✅ **scoped_brand_ids 明确品牌边界**
-✅ **permission_codes 白名单**（运行时与绑定角色取交集 → 防提权）
+**文档提交 HEAD**：`5dbe791872a40df06ad5bf112cfea7cae12a219c`
+**源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`
+**本轮修订**：v1→v2（完整授权链 + CODE_CONFIRMED 证据等级 + JWT vs API Key 明确区分）
 
 ---
 
-## 二、API Key 鉴权链现状
+## 一、API Key 授权链（源码证据）
+
+### 完整请求链（函数名 + 源码路径 + 行号）
 
 ```
-请求携带 API Key → AuthMiddleware.decode_api_key()
-  │
-  ├─ 用 key_hash 查 api_keys 表
-  ├─ 验证 status=active, !revoked, !expired
-  │
-  ├─ ★ 当前问题：如何把 ApiKey.role_code + permission_codes + scoped_brand_ids → AuthContext？
-  │
-  ├─ 现状：AuthContext 被注入：
-  │   ├─ role_code = api_key.role_code        （静态，创建时的值）
-  │   ├─ permission_codes = api_key.permission_codes   （白名单，不是 Resolver 聚合）
-  │   ├─ brand_ids = api_key.scoped_brand_ids  （✅ 品牌边界已正确）
-  │   ├─ api_key_id = api_key.id
-  │   └─ org_id = api_key.org_id
-  │
-  └─ ★ 关键差异 vs JWT：
-      JWT → ResolvedUser.load() → 实时查库聚合（含用户所有 membership）
-      API Key → 直接用 ApiKey 表的静态字段（白名单）
+HTTP Request → Header "X-API-Key: <plaintext>" OR query ?api_key=<plaintext>
+ │
+ ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ AuthMiddleware.dispatch()                                       │
+│ backend/app/auth/middleware.py L99~161                          │
+│                                                                 │
+│  api_key = header or query param   L109                         │
+│  ctx = authenticate_db_key(api_key)                              │
+│        or authenticate_static_env_key(api_key)  L132            │
+│                                                                 │
+│  ctx.auth_type = "api_key"                                      │
+│  request.state.auth = ctx        L141                           │
+│                                                                 │
+│  current_user = dict:                                           │
+│    {"user_id": None,                                            │
+│     "role_code": ctx.role_code,                                 │
+│     "brand_ids": [str(b) for b in ctx.brand_ids],               │
+│     "org_id": str(ctx.org_id) if ctx.org_id else None,          │
+│     "is_super_admin": False,                                    │
+│     "api_key_id": ctx.api_key_id}                               │
+└─────────────────────────────────────────────────────────────────┘
+ │
+ ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ authenticate_db_key(plaintext)                                   │
+│ backend/app/auth/api_key_service.py L140~162                    │
+│                                                                 │
+│  digest = SHA-256(plaintext)                              L144  │
+│  record = SELECT * FROM api_keys                              │
+│     WHERE key_hash = digest LIMIT 1                         L146  │
+│                                                                 │
+│  [1] record IS NULL → return None                           L149  │
+│  [2] record.status != "active" → return None               L149  │
+│  [3] record.revoked_at IS NOT NULL → return None            L149  │
+│  [4] record.expires_at IS NOT NULL AND expires_at < now       │
+│      → return None                                          L157  │
+│                                                                 │
+│  ctx = _build_context_from_record(db, record)               L159  │
+│  record.last_used_at = now; commit                         L160~161│
+│                                                                 │
+│  return ctx                                                       │
+└─────────────────────────────────────────────────────────────────┘
+ │
+ ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ _build_context_from_record(db, record)  ★ API Key 核心安全逻辑  │
+│ backend/app/auth/api_key_service.py L107~137                    │
+│                                                                 │
+│  [品牌作用域] L113~118                                           │
+│    if brand_scope_mode == "organization_all":                   │
+│      brand_ids = SELECT all Brand WHERE org_id = record.org_id │
+│    else: (restricted)                                           │
+│      brand_ids = record.scoped_brand_ids  (空数组 → 无品牌)     │
+│                                                                 │
+│  [权限交集] L121~125                                             │
+│    role_perms = _role_permissions(db, record.role_code)          │
+│    if record.permission_codes:                                  │
+│      effective_perms = record.permission_codes ∩ role_perms     │
+│    else:                                                        │
+│      effective_perms = role_perms                                │
+│                                                                 │
+│  return AuthContext(                                            │
+│    auth_type="api_key",                                         │
+│    user_id=None,                                                │
+│    api_key_id=record.id,                                        │
+│    org_id=record.org_id,                                        │
+│    role_code=record.role_code,                                  │
+│    brand_ids=brand_ids,                                         │
+│    permission_codes=effective_perms,                            │
+│    is_super_admin=False,                                        │
+│    is_static_env_key=False,                                     │
+│  )                                                              │
+└─────────────────────────────────────────────────────────────────┘
+ │
+ ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ BrandAccessMiddleware.dispatch()                                 │
+│ backend/app/auth/middleware.py L156~225                         │
+│                                                                 │
+│  brand_id = _extract_from_path/query/body  L166~171              │
+│  if brand_id:                                                   │
+│    can_access = ctx.can_access_brand(brand_id)                  │
+│      = brand_id IN ctx.brand_ids  (严格匹配)                    │
+│    if not can_access → raise 403                               │
+└─────────────────────────────────────────────────────────────────┘
+ │
+ ▼
+┌─────────────────────────────────────────────────────────────────┐
+│ Router handler Depends chain                                     │
+│                                                                 │
+│  require_permission(*codes)  dependencies.py L112~135           │
+│    → ctx.has_any_permission(codes)                              │
+│    → codes ∩ ctx.permission_codes ≠ {} ?                        │
+│    → API Key 的 ctx.permission_codes = 交集结果 ★               │
+│                                                                 │
+│  require_resource_brand(model, fk)  resource_guard.py L26~66    │
+│    → load resource → check resource.brand_id in ctx.brand_ids  │
+│    → membership only (not per-brand permission check)          │
+└─────────────────────────────────────────────────────────────────┘
 ```
-
-### 这个差异是正确的（不是漏洞）
-
-API Key 白名单设计就是为了**比 JWT 更受限**：
-- API Key 权限码 = 白名单（最多不超过角色的权限）
-- JWT 权限码 = Resolver 从所有 membership 聚合（含可能的越权）
-- API Key 的 `brand_ids` 严格受 `scoped_brand_ids` 限制
-- JWT 的 `brand_ids` 来自 ResolvedUser.accessible_brand_ids（含跨 org membership）
 
 ---
 
-## 三、API Key + RBAC P1 修复关系
+## 二、API Key vs JWT 安全边界对比（源码证据）
 
-| 项 | JWT（用户）| API Key | 修复后对齐方向 |
+| 维度 | JWT 路径 | API Key 路径 | 证据 |
 |---|---|---|---|
-| 权限来源 | ResolvedUser.load() 聚合 | ApiKey.permission_codes 白名单 | API Key **保持白名单**（更安全）|
-| 品牌作用域 | ResolvedUser.accessible_brand_ids | ApiKey.scoped_brand_ids | 两者都要 per-brand 权限检查 |
-| require_permission | **当前漏洞**：全局 permission_codes | **当前也有漏洞**：api_key.permission_codes 是白名单但仍全局使用 | **修复后**：两者都要按请求的 brand_id 检查 per-brand 权限 |
-| require_role | **当前漏洞**：全局最高 | role_code 是静态值 | **修复后**：API Key 无 per-brand role（单一 role_code），JWT 需要 |
-| 权限撤销即时 | ✅ JWT 每次查库 | ✅ revoke 后 middleware 拒绝 | 都正确 |
+| **auth_type** | `"jwt"` | `"api_key"` | context.py L18~29 |
+| **brand_ids 来源** | `ResolvedUser.accessible_brand_ids` = 所有 membership 品牌并集 | `ApiKey.scoped_brand_ids`（restricted）或组织全量（organization_all） | JWT: resolver.py L135~138; API Key: api_key_service.py L113~118 |
+| **role_code 来源** | `ResolvedUser.primary_role()` = **全局最高角色** | `ApiKey.role_code` = **固定创建值** | JWT: resolver.py L164~177; API Key: api_key_service.py L132 |
+| **permission_codes 来源** | Resolver 查库 → **所有 membership 角色权限码并集** | `ApiKey.permission_codes` 白名单 **∩** 角色实际权限 | JWT: resolver.py L120~131 (UNION); API Key: api_key_service.py L123 (INTERSECTION) |
+| **is_super_admin** | Resolver 判断 | **恒为 False**（service 层强制 role_code≠super_admin）| API Key: api_key_service.py L68~69 |
+| **权限撤销即时** | ✅ 每次请求 Resolver 查库 | ✅ revoked_at / status / expires_at 每次查询校验 | API Key: api_key_service.py L149~158 |
+| **跨组织** | 可能（多 membership） | **不可能**（org_id FK + organization_all 限制在该 org）| API Key: api_key_service.py L78~84（创建时校验品牌归属）|
 
-### API Key 特有问题
+---
 
-| 问题 | 说明 | 严重度 |
+## 三、API Key 安全结论（证据等级）
+
+### CODE_CONFIRMED 项（源码直接证明）
+
+| # | 结论 | 源码 | 行号 |
+|---|---|---|---|
+| C-1 | 创建时强制 role_code ≠ super_admin | api_key_service.py | L68~69 |
+| C-2 | 创建时校验 scoped_brand_ids 中每个品牌必须属于 org | api_key_service.py | L77~84 |
+| C-3 | permission_codes 白名单 ∩ 角色权限（防提权）| api_key_service.py | L121~125 |
+| C-4 | organization_all 与 scoped_brand_ids 互斥 | api_key_service.py | L72~73 |
+| C-5 | revoked_at / status / expires_at 每次请求校验 | api_key_service.py | L149~158 |
+| C-6 | BrandAccessMiddleware 用严格的 ctx.brand_ids 检查 | middleware.py | L194 + context.py L35~45 |
+| C-7 | ctx.permission_codes 在 API Key 路径中是**交集**（不是并集）| api_key_service.py | L121~125 |
+
+### UNKNOWN 项（源码无法直接证明 / 需要业务决策）
+
+| # | 结论 | 原因 | 关联决策 |
+|---|---|---|---|
+| U-1 | **创建时是否验证创建者在目标 org 和目标品牌上的实际授权？** | create_api_key 函数无 created_by 用户授权校验逻辑 | APIKEY-D7（见§五）|
+| U-2 | **创建者降级后 API Key 是否收缩？** | ApiKey 无 creator_role_snapshot 字段；Key 权限是独立实体 | APIKEY-D1 |
+| U-3 | **创建者被删除后 API Key 是否自动失效？** | 模型 created_by=SET NULL（不是 CASCADE）| APIKEY-D7 |
+| U-4 | **API Key 是否可能调用系统级接口（如 audit_logs）？** | audit_logs require_role("super_admin")，API Key is_super_admin=False → 会被拦截 | **CODE_CONFIRMED + CORRECT** |
+| U-5 | **无 brand_id 的 organization_all API Key 请求是否被允许？** | 取决于 RBAC-D8（无 brand_id fail-closed）| RBAC-D8 |
+| U-6 | **api_keys.py 路由本身的作用域是什么？** | api_key.manage 是 BRAND 级权限，但路由无 brand_id | **RBAC-D6（核心未决）**|
+| U-7 | **API Key 能否拥有比创建者自身更高的权限？** | 取决于"创建者权限校验"是否存在（U-1）| APIKEY-D7 |
+
+### INFERENCE 项（基于源码推导但未验证）
+
+| # | 推导 | 依据 |
 |---|---|---|
-| **API Key 的 per-brand 权限检查缺失** | 与 JWT 相同：require_permission 用全局白名单，不按 brand_id 检查 | **P1**（同 JWT 漏洞）|
-| **API Key 创建者降级后 Key 是否收缩** | 创建者 role 从 brand_manager 降到 viewer，但 Key 的 role_code=brand_manager 不变（因为 Key 是独立实体）| **P2**（业务决策）|
-| **API Key 能否调用系统级接口** | api_key.manage 是系统级还是品牌级？| **P1**（业务决策）|
-| **API Key 能否跨组织调用** | 模型有 org_id 隔离，middleware 校验。✅ 正确 | ✅ |
-| **撤销后旧凭据是否即时失效** | middleware 查 api_keys.status + revoked_at，✅ 即时 | ✅ |
+| I-1 | API Key 在创建时如果未校验创建者权限，则理论上**创建者可以创建比自己权限更高的 Key**（如 viewer 创建 brand_manager Key）| ApiKey.role_code 没有创建者权限校验逻辑（U-1=UNKNOWN）|
+| I-2 | API Key 的 org_id 隔离边界成立，不可能跨组织调用 | create_api_key 校验品牌归属 + organization_all 限制 |
 
 ---
 
-## 四、API Key 四种类型设计（NOT_IMPLEMENTED → 业务决策）
+## 四、API Key 四种类型（当前实现状态）
 
-| 类型 | 作用域 | role_code | permission_codes | 是否需要 model 变更 |
+| 类型 | 作用域 | model 字段 | 实现状态 | 说明 |
 |---|---|---|---|---|
-| **Organization API Key** | org 全部品牌（brand_scope_mode=organization_all）| 可选 | 白名单 | **已支持**（现有字段）|
-| **Brand API Key** | 特定品牌集合（brand_scope_mode=restricted）| 可选 | 白名单 | **已支持**（现有字段）|
-| **User API Key** | 跟随某个用户的 membership | 跟随用户 role（实时）| Resolver 聚合但取交集 | **NOT_IMPLEMENTED**（需关联 user_id）|
-| **System API Key** | 系统级特权，无品牌边界 | 允许 super_admin？| 系统级权限码 | **NOT_IMPLEMENTED**（需额外字段允许 system 级）|
-
-### 当前 API Key 类型判断
-
-| 类型 | 是否被当前模型支持 | 说明 |
-|---|---|---|
-| Organization API Key | **✅ 已支持** | org_id + brand_scope_mode=organization_all |
-| Brand API Key | **✅ 已支持** | org_id + brand_scope_mode=restricted + scoped_brand_ids |
-| User API Key | **❌ NOT_IMPLEMENTED** | ApiKey 无 user_id FK（只有 created_by），无法跟随用户 membership |
-| System API Key | **❌ NOT_IMPLEMENTED** | role_code 服务层强制 ≠ super_admin；permission_codes 无系统级分类 |
+| **Organization API Key** | 组织全部品牌 | org_id + brand_scope_mode="organization_all" | ✅ 已实现 | api_key_service.py L113~116 |
+| **Brand API Key** | 指定品牌集合 | org_id + brand_scope_mode="restricted" + scoped_brand_ids | ✅ 已实现 | api_key_service.py L118 |
+| **System API Key** | 系统级（super_admin 特权）| role_code="super_admin" | ❌ 被 service 层**强制禁止** | api_key_service.py L68~69 |
+| **User API Key** | 跟随某个用户的 membership | 需额外 user_id FK + 实时 Resolver | ❌ NOT_IMPLEMENTED | 模型无此关联 |
 
 ---
 
-## 五、RBAC P1 修复后 API Key 的正确行为
+## 五、统一业务决策编号（与 Business Decision Register 一致）
 
-### require_permission 对 API Key 的处理（修复后）
-
-```
-API Key 请求 → require_permission(*codes)
-  │
-  ├─ brand_id = extract_brand_id_from_request(request)
-  │
-  ├─ if brand_id:
-  │     ├─ 校验 brand_id in ctx.brand_ids          ← ApiKey.scoped_brand_ids 限制
-  │     ├─ role = ctx.role_code                    ← API Key 的静态 role_code
-  │     ├─ perms = _get_role_permission_codes(role) ∩ ctx.permission_codes   ← 白名单与角色权限取交集
-  │     ├─ ★ 只有交集中的 perms 才是 API Key 在这个品牌的有效权限码
-  │     └─ 检查 codes 是否在交集中
-  │
-  ├─ elif brand_scope_mode == "organization_all" 且无 brand_id:
-  │     ★ 业务决策：是否允许无品牌上下文的 organization_all Key？
-  │     A) 拒绝（fail-closed）— 最安全
-  │     B) 允许（但仅限组织级权限码，不能操作具体品牌数据）
-  │
-  └─ else:
-        拒绝（无 brand_id + 无 organization_all → fail-closed）
-```
-
-### API Key 权限码交集设计（防提权）
-
-```
-API Key 创建者 role = brand_manager (权限码: {content.edit, content.view, brand.edit})
-  ├─ 创建 API Key 指定：role_code=viewer, permission_codes=[content.edit]
-  │   └─ 交集：viewer_perms = {content.view} ∩ [content.edit] = {} → 空！
-  │   └─ 这意味着创建者无法用 viewer role 获得 content.edit 权限
-  │
-  └─ 创建 API Key 指定：role_code=brand_manager, permission_codes=[content.edit, brand.edit]
-      └─ 交集：brand_manager_perms ∩ 白名单 = {content.edit, brand.edit}
-      └─ ✅ 正确：不超过创建者自身权限
-```
-
----
-
-## 六、API Key 业务决策清单
-
-| # | 问题 | 选项 | 状态 |
+| 统一编号 | 决策问题 | 影响 | 状态 |
 |---|---|---|---|
-| **AK-D1** | api_key.manage 是系统级还是品牌级权限？ | A) SYSTEM（super_admin 独占）B) ORGANIZATION（org_admin 管理组织内 API Key）C) BRAND（brand_manager 管理品牌 API Key）| **UNKNOWN** |
-| **AK-D2** | API Key 创建者降级后，API Key 权限是否自动收缩？ | A) 是（跟随创建者 role 实时变）B) 否（Key 是独立实体，创建者只管理生命周期）| **UNKNOWN** |
-| **AK-D3** | 是否需要 System API Key（super_admin 特权）？ | A) 需要（支持 CI/CD 自动化）B) 不需要（只用 User JWT）| **UNKNOWN** |
-| **AK-D4** | API Key 是否允许跨组织调用？ | A) 不允许（org_id 隔离边界，✅ 模型已保证）B) 允许（特殊场景）| **建议 A**（模型已实现）|
-| **AK-D5** | 无 brand_id 的 organization_all API Key 请求如何处理？ | A) 拒绝（fail-closed）B) 仅允许组织级操作 C) 允许（按 Key 绑定的 role 执行）| **UNKNOWN** |
-| **AK-D6** | 是否需要 User API Key（跟随用户 membership 实时变化）？ | A) 需要（个人 token）B) 不需要（只用 Organization / Brand Key）| **UNKNOWN** |
+| **RBAC-D6** | api_key.manage 是 SYSTEM / ORGANIZATION / BRAND？ | api_keys.py 路由如何修复 | UNKNOWN |
+| **RBAC-D8** | 无 brand_id 的品牌资源请求 fail-closed？ | API Key + JWT 通用 | UNKNOWN |
+| **APIKEY-D1** | 创建者降级后 Key 是否跟随收缩？ | 需不需要 creator_role_snapshot 字段 | UNKNOWN |
+| **APIKEY-D2** | 是否允许 System API Key（super_admin）？ | 需修改 service.py L68~69 | UNKNOWN |
+| **APIKEY-D7** | 创建时是否验证创建者权限？ | viewer 能否创建 brand_manager Key？ | UNKNOWN |
+| **APIKEY-D8** | 是否需要 User API Key（跟随用户 membership）？ | 需新字段 + middleware 集成 | UNKNOWN |
 
 ---
 
-## 七、修复后 JWT vs API Key 权限模型对比
-
-| 维度 | JWT (User) | API Key |
-|---|---|---|
-| 权限来源 | ResolvedUser.load() 实时聚合 | ApiKey.permission_codes 白名单 ∩ 角色权限 |
-| 品牌作用域 | ResolvedUser.brand_ids（所有 membership）| ApiKey.scoped_brand_ids（严格白名单）|
-| 角色来源 | ResolvedUser.primary_role() 全局最高 | ApiKey.role_code（静态）|
-| per-brand 隔离 | **RBAC P1 修复后实现** | **RBAC P1 修复后实现**（同 JWT）|
-| 撤销即时生效 | ✅ 每次查库 | ✅ revoke 后 middleware 拒绝 |
-| 权限撤销方式 | 撤销 membership / 降级角色（DB 更新）| revoke_at 设时间 + 可选 expires_at |
-| 能否调用系统级接口 | 需 super_admin | 需 ApiKey.role_code=super_admin（服务层禁止）|
-
----
-
-**文档状态**：DESIGN_REVIEW_COMPLETE + BUSINESS_DECISION_REQUIRED（6 项 API Key 业务决策）
-**模型现状**：大部分安全设计已完善（scoped_brand_ids / permission_codes 白名单 / org_id 隔离 / 哈希存储）
-**与 RBAC P1 关系**：API Key 需要与 JWT 同步修复 require_permission 的 per-brand 检查
+**状态**：DESIGN_REVIEW_COMPLETE / BUSINESS_DECISION_REQUIRED
+**核心发现**：API Key 路径**比 JWT 安全得多**（交集 vs 并集；严格 scoped_brand_ids；静态单 role_code）。API Key 不存在 KP-1 漏洞。API Key 的问题**仅在 api_keys.py 路由自身缺少作用域定义** + 创建者权限未校验（U-1）。

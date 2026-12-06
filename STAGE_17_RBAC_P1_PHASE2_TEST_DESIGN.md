@@ -1,6 +1,7 @@
 # Stage 17 / RBAC P1 / Phase 2 — Test Design
 
-**审查 HEAD**：`319615241cb33f961905653af0ec831e7060aab1`
+**文档提交 HEAD**：`5dbe791872a40df06ad5bf112cfea7cae12a219c`
+**源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`
 **文档性质**：只读回归测试设计（本轮不执行任何测试写操作）
 **前置**：RBAC Cross-Brand Isolation Audit（6 个缺失用例已识别）
 

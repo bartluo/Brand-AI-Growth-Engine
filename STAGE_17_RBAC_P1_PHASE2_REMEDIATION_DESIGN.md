@@ -1,6 +1,7 @@
 # Stage 17 / RBAC P1 / Phase 2 — Remediation Design
 
-**审查 HEAD**：`319615241cb33f961905653af0ec831e7060aab1`
+**文档提交 HEAD**：`5dbe791872a40df06ad5bf112cfea7cae12a219c`
+**源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`
 **文档性质**：只读修复方案设计（不实施任何代码修改）
 **前置**：STAGE_17_RBAC_CROSS_BRAND_ISOLATION_AUDIT.md（5 个 P1 漏洞 CODE_PATH_CONFIRMED）
 

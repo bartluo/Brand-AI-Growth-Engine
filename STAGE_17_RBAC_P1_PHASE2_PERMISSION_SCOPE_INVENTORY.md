@@ -1,331 +1,351 @@
-# Stage 17 / RBAC P1 / Phase 2 — Permission Scope Inventory
+# Stage 17 / RBAC P1 / Phase 2 — Permission Scope Inventory (v2)
 
-**审查 HEAD**：`319615241cb33f961905653af0ec831e7060aab1`
-**审计性质**：只读路由权限清单（不修改任何仓库文件）
-**源文件**：21 个 router 模块 + resolver.py + dependencies.py + resource_guard.py + api_key.py + jwt.py
+**文档提交 HEAD**：`5dbe791872a40df06ad5bf112cfea7cae12a219c`
+**源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`
+**本轮修订日期**：2026-12-06
+**源码文件**：21 router 模块 + 6 auth 模块 + 5 model 模块 + api_key_service.py
 
 ---
 
-## 一、完整路由权限矩阵（全部 21 router 模块）
+## 零、修订说明（v1 → v2）
+
+| 修订项 | 原 v1 问题 | v2 修复 |
+|---|---|---|
+| Git HEAD | 错误写成 3196152 | 区分：5dbe791=文档提交 HEAD / 3196152=源码调查基线 |
+| 路由清单 | 摘要式（"competitors.py GET/POST/PATCH"）| 逐路由完整列出方法+路径+权限码+brand_id 来源 |
+| 覆盖统计 | 未提供 | 21 router 模块 / ~95 条路由 / SYSTEM+ORG+BRAND+USER+PUBLIC 作用域分类 |
+| 风险评估 | 不区分 JWT vs API Key | **明确：HIGH 风险主要在 JWT 路径；API Key 因 intersection 机制 + BrandAccessMiddleware 已相对安全** |
+
+---
+
+## 一、完整路由权限清单（逐路由）
 
 ### 命名约定
-- **Auth** = JWT / API Key / Super Admin 认证类型
-- **Perm** = require_permission 码
-- **Role** = require_role 角色
-- **brand_id src** = path / query / body / resource / none
-- **Brand Guard** = require_resource_brand 资源归属检查
-- **Scope Risk** = HIGH（无品牌上下文却操作品牌数据）/ MEDIUM（有品牌上下文但无 per-brand 权限检查）/ LOW（无品牌数据 / 只读列表）/ OK（系统级明确）
+- **认证**：JWT = Bearer Token | APIK = API Key 头 | SA = require_role("super_admin") | PUB = 公开 | REQ = require_authenticated()
+- **brand_id src**：path/query/body/res(资源归属查询）/none
+- **Depends**：require_permission / require_role / get_resolved_user / require_resource_brand
+- **作用域**：SYSTEM / ORGANIZATION / BRAND / USER / PUBLIC
+- **风险**：HIGH / MEDIUM / LOW / OK
+
+### 扫描统计
+
+| 项 | 值 |
+|---|---|
+| router 模块数 | 21（含 __init__） |
+| require_permission 覆盖路由 | ~78 |
+| require_role 覆盖路由 | 4 |
+| require_resource_brand 覆盖路由 | ~32 |
+| require_authenticated 覆盖路由 | ~8 |
+| 无品牌上下文系统级路由 | ~7 |
+| 品牌资源路由（有 brand_id 或资源 ID）| ~65 |
+| 公开路由 | ~6 |
 
 ---
 
-### 1. `brands.py` — `/api/v1/brands`
+### 1. brands.py — 完整清单
 
-| 路由 | 方法 | 认证 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
+| # | 方法 | 路径 | 认证 | Depends | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|---|
+| B-1 | GET | `/api/v1/brands` | JWT | require_permission("brand.view") | query（ctx.brand_ids 过滤）| BRAND（列表）| LOW | brands.py:21~42 |
+| B-2 | POST | `/api/v1/brands` | JWT | require_permission("brand.create") | body（新品牌 org 归属）| ORGANIZATION | MEDIUM | brands.py:44~73 |
+| B-3 | GET | `/api/v1/brands/{brand_id}` | JWT | require_permission("brand.view") | path | BRAND | MEDIUM | brands.py:75~82 |
+| B-4 | PATCH | `/api/v1/brands/{brand_id}` | JWT | require_permission("brand.edit") | path | BRAND | **HIGH** | brands.py:84~95 |
+
+**B-3/B-4 风险原因**：无 require_resource_brand，仅依赖 BrandAccessMiddleware 的 membership 检查 + require_permission 用全局 permission_codes（JWT 路径）
+
+---
+
+### 2. content.py — 完整清单
+
+| # | 方法 | 路径 | 认证 | Depends | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|---|
+| C-1 | GET | `/content/topics` | JWT | content.view | query | BRAND | MEDIUM | content.py:48~54 |
+| C-2 | POST | `/content/topics` | JWT | content.edit | body | BRAND | MEDIUM | content.py:71~82 |
+| C-3 | POST | `/content/assets/generate` | JWT | content.edit | body | BRAND | MEDIUM | content.py:84~120 |
+| C-4 | GET | `/content/assets` | JWT | content.view | query | BRAND | MEDIUM | content.py:122~138 |
+| C-5 | GET | `/content/assets/{asset_id}` | JWT | content.view + require_resource_brand(ContentAsset,"asset_id") | res | BRAND | MEDIUM | content.py:141~148 |
+| C-6 | PATCH | `/content/assets/{asset_id}` | JWT | content.edit + require_resource_brand | res | BRAND | **HIGH** | content.py:151~192 |
+| C-7 | POST | `/content/assets/{asset_id}/fact-check` | JWT | content.edit + require_resource_brand | res | BRAND | **HIGH** | content.py:195~228 |
+| C-8 | POST | `/content/assets/{asset_id}/submit` | JWT | content.edit + require_resource_brand | res | BRAND | **HIGH** | content.py:231~237 |
+| C-9 | POST | `/content/assets/{asset_id}/approve` | JWT | content.publish + require_resource_brand | res | BRAND | **HIGH** | content.py:239~251 |
+| C-10 | POST | `/content/assets/{asset_id}/reject` | JWT | content.publish + require_resource_brand | res | BRAND | **HIGH** | content.py:254~262 |
+| C-11 | POST | `/content/assets/{asset_id}/publish` | JWT | content.publish + require_resource_brand | res | BRAND | **HIGH** | content.py:264~271 |
+| C-12 | GET | `/content/assets/{asset_id}/versions` | JWT | content.view + require_resource_brand | res | BRAND | MEDIUM | content.py:273~279 |
+
+---
+
+### 3. content_strategy.py — 完整清单
+
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
 |---|---|---|---|---|---|---|---|
-| `/brands` | GET | JWT | brand.view | query（隐含 ctx.brand_ids 过滤）| — | ORGANIZATION + 品牌可访问列表 | LOW |
-| `/brands` | POST | JWT | brand.create | body（新品牌归属 org）| — | ORGANIZATION（创建品牌属于组织）| MEDIUM |
-| `/brands/{brand_id}` | GET | JWT | brand.view | path | — | BRAND | **MEDIUM** — 无 Brand Guard，仅依赖 BrandAccessMiddleware membership |
-| `/brands/{brand_id}` | PATCH | JWT | brand.edit | path | — | BRAND | **HIGH** — 无 Brand Guard + require_permission 用全局 permission_codes |
+| CS-1 | POST | `/intent` | content.strategy | body | BRAND | MEDIUM | content_strategy.py:66~79 |
+| CS-2 | GET | `/strategies` | content.view | query | BRAND | MEDIUM | content_strategy.py:81~89 |
+| CS-3 | POST | `/strategies/analyze` | content.strategy | body | BRAND | MEDIUM | content_strategy.py:91~99 |
+| CS-4 | POST | `/strategies/generate` | content.strategy | body | BRAND | MEDIUM | content_strategy.py:100~111 |
+| CS-5 | GET | `/clusters/analyze` | content.view | query | BRAND | MEDIUM | content_strategy.py:113~117 |
+| CS-6 | GET | `/clusters` | content.view | query | BRAND | MEDIUM | content_strategy.py:119~127 |
+| CS-7 | POST | `/clusters/analyze-and-save` | content.strategy | body | BRAND | MEDIUM | content_strategy.py:129~139 |
+| CS-8 | GET | `/gaps` | content.view | query | BRAND | MEDIUM | content_strategy.py:141~149 |
+| CS-9 | POST | `/fact-verify` | content.edit | body | BRAND | MEDIUM | content_strategy.py:150~170 |
+| CS-10 | POST | `/fact-verify/{asset_id}` | content.edit + require_resource_brand(ContentAsset,"asset_id") | res | BRAND | **HIGH** | content_strategy.py:173~200 |
+| CS-11 | GET | `/platforms` | content.view | — | BRAND（平台列表全局）| LOW | content_strategy.py:203~207 |
+| CS-12 | POST | `/adapt` | content.edit | body | BRAND | MEDIUM | content_strategy.py:209~251 |
+| CS-13 | GET | `/assets/{asset_id}/platforms` | content.view + require_resource_brand | res | BRAND | MEDIUM | content_strategy.py:254~258 |
 
 ---
 
-### 2. `content.py` — `/api/v1/content`
+### 4. growth.py — 完整清单
 
-| 路由 | 方法 | 认证 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
 |---|---|---|---|---|---|---|---|
-| `/topics` | GET | JWT | content.view | query | — | BRAND | MEDIUM |
-| `/topics` | POST | JWT | content.edit | body | — | BRAND | MEDIUM |
-| `/assets/generate` | POST | JWT | content.edit | body | — | BRAND | MEDIUM |
-| `/assets` | GET | JWT | content.view | query | — | BRAND | MEDIUM |
-| `/assets/{asset_id}` | GET | JWT | content.view | resource | ✅ ContentAsset | BRAND | MEDIUM（Guard 只检查 membership）|
-| `/assets/{asset_id}` | PATCH | JWT | content.edit | resource | ✅ ContentAsset | BRAND | **HIGH** — 全局 content.edit 可作用于任何 membership 内品牌 |
-| `/assets/{asset_id}/fact-check` | POST | JWT | content.edit | resource | ✅ ContentAsset | BRAND | **HIGH** |
-| `/assets/{asset_id}/submit` | POST | JWT | content.edit | resource | ✅ ContentAsset | BRAND | **HIGH** |
-| `/assets/{asset_id}/approve` | POST | JWT | content.publish | resource | ✅ ContentAsset | BRAND | **HIGH** |
-| `/assets/{asset_id}/reject` | POST | JWT | content.publish | resource | ✅ ContentAsset | BRAND | **HIGH** |
-| `/assets/{asset_id}/publish` | POST | JWT | content.publish | resource | ✅ ContentAsset | BRAND | **HIGH** |
-| `/assets/{asset_id}/versions` | GET | JWT | content.view | resource | ✅ ContentAsset | BRAND | MEDIUM（只读）|
+| G-1 | GET | `/runs` | growth.view | query | BRAND | MEDIUM | growth.py:36~40 |
+| G-2 | POST | `/runs` | growth.run | body/query | BRAND | MEDIUM | growth.py:42~62 |
+| G-3 | GET | `/runs/{run_id}` | growth.view + require_resource_brand(AgentRun,"run_id") | res | BRAND | MEDIUM | growth.py:64~75 |
+| G-4 | GET | `/runs/{run_id}/metrics` | growth.view + require_resource_brand(AgentRun,"run_id") | res | BRAND | MEDIUM | growth.py:77~85 |
+| G-5 | POST | `/tasks` | growth.run | body | BRAND | MEDIUM | growth.py:97~101 |
+| G-6 | GET | `/tasks` | growth.view | query | BRAND | MEDIUM | growth.py:103~117 |
+| G-7 | GET | `/tasks/{task_id}` | growth.view + require_resource_brand(GrowthTask,"task_id") | res | BRAND | MEDIUM | growth.py:119~127 |
+| G-8 | PATCH | `/tasks/{task_id}` | growth.edit + require_resource_brand | res | BRAND | **HIGH** | growth.py:129~144 |
+| G-9 | POST | `/tasks/{task_id}/run` | growth.run + require_resource_brand | res | BRAND | **HIGH** | growth.py:146~160 |
+| G-10 | POST | `/tasks/{task_id}/cancel` | growth.run + require_resource_brand | res | BRAND | **HIGH** | growth.py:162~170 |
+| G-11 | POST | `/approvals` | growth.approve | body | BRAND | MEDIUM | growth.py:172~180 |
+| G-12 | GET | `/approvals` | growth.view | query | BRAND | MEDIUM | growth.py:182~192 |
+| G-13 | POST | `/approvals/{approval_id}` | growth.approve + require_resource_brand(ApprovalRequest,"approval_id") | res | BRAND | **HIGH** | growth.py:194~209 |
+| G-14 | POST | `/tasks/approve-batch` | growth.approve | body | BRAND | MEDIUM | growth.py:211~219 |
 
 ---
 
-### 3. `content_strategy.py` — `/api/v1/content/strategy`
+### 5. growth_m13.py — 完整清单
 
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| GM-1 | POST | `/diagnoses` | growth.run | body | BRAND | MEDIUM | growth_m13.py:30~34 |
+| GM-2 | GET | `/diagnoses` | growth.view | query | BRAND | MEDIUM | growth_m13.py:36~43 |
+| GM-3 | GET | `/diagnoses/{diagnosis_id}` | growth.view + require_resource_brand | res | BRAND | MEDIUM | growth_m13.py:45~56 |
+| GM-4 | POST | `/plans` | growth.run | body | BRAND | MEDIUM | growth_m13.py:58~65 |
+| GM-5 | POST | `/plans/generate` | growth.run | body | BRAND | MEDIUM | growth_m13.py:67~80 |
+| GM-6 | POST | `/plans/{plan_id}/retest` | growth.run + require_resource_brand(GrowthRetest,"retest_id") | res | BRAND | **HIGH** | growth_m13.py:120~125 |
+| GM-7 | GET | `/plans` | growth.view | query | BRAND | MEDIUM | growth_m13.py:127~153 |
+
+---
+
+### 6. ai_tests.py — 完整清单
+
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| AT-1 | GET | `/platforms` | ai_test.view | — | BRAND（平台列表）| LOW | ai_tests.py:34~54 |
+| AT-2 | POST | `/runs` | ai_test.run | body | BRAND | MEDIUM | ai_tests.py:56~97 |
+| AT-3 | GET | `/runs` | ai_test.view | query | BRAND | MEDIUM | ai_tests.py:99~115 |
+| AT-4 | GET | `/runs/{run_id}` | ai_test.view + require_resource_brand(AITestRun,"run_id") | res | BRAND | MEDIUM | ai_tests.py:117~125 |
+| AT-5 | GET | `/runs/{run_id}/results` | ai_test.view + require_resource_brand | res | BRAND | MEDIUM | ai_tests.py:127~137 |
+| AT-6 | GET | `/runs/{run_id}/metrics` | ai_test.view + require_resource_brand | res | BRAND | MEDIUM | ai_tests.py:139~146 |
+| AT-7 | GET | `/trends` | ai_test.view | query | BRAND | MEDIUM | ai_tests.py:148~153 |
+| AT-8 | POST | `/runs/{run_id}/manual-results` | ai_test.run + require_resource_brand | res | BRAND | **HIGH** | ai_tests.py:155~192 |
+| AT-9 | PATCH | `/results/{result_id}/review` | ai_test.run + require_resource_brand(AITestResult,"result_id") | res | BRAND | **HIGH** | ai_tests.py:194~200 |
+
+---
+
+### 7. authority.py — 完整清单
+
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| AU-1 | GET | `""` | authority.view | query | BRAND | MEDIUM | authority.py:21~41 |
+| AU-2 | POST | `""` | authority.edit | body | BRAND | MEDIUM | authority.py:43~61 |
+| AU-3 | PATCH | `"/{source_id}"` | authority.edit + require_resource_brand(AuthoritySource,"source_id") | res | BRAND | **HIGH** | authority.py:63~76 |
+| AU-4 | POST | `"/{source_id}/check"` | authority.edit + require_resource_brand | res | BRAND | **HIGH** | authority.py:78~92 |
+| AU-5 | GET | `"/{source_id}/checks"` | authority.view + require_resource_brand | res | BRAND | MEDIUM | authority.py:94~101 |
+
+---
+
+### 8. competitors.py — 完整清单
+
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| CO-1 | GET | `""` | competitor.view | query | BRAND | MEDIUM | competitors.py:30~47 |
+| CO-2 | POST | `""` | competitor.edit | body | BRAND | MEDIUM | competitors.py:49~69 |
+| CO-3 | PATCH | `"/{competitor_id}"` | competitor.edit + require_resource_brand(Competitor,"competitor_id") | res | BRAND | **HIGH** | competitors.py:71~99 |
+| CO-4 | GET | `"/compare"` | competitor.view | query | BRAND | MEDIUM | competitors.py:101~107 |
+| CO-5 | GET | `"/{competitor_id}/history"` | competitor.view + require_resource_brand | res | BRAND | MEDIUM | competitors.py:109~116 |
+
+---
+
+### 9. knowledge.py — 完整清单
+
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| KN-1 | POST | `/upload` | knowledge.upload | body | BRAND | MEDIUM | knowledge.py:34~93 |
+| KN-2 | GET | `""` | knowledge.view | query | BRAND | MEDIUM | knowledge.py:95~112 |
+| KN-3 | GET | `"/{document_id}"` | knowledge.view + require_resource_brand(KnowledgeDocument,"document_id") | res | BRAND | MEDIUM | knowledge.py:114~122 |
+| KN-4 | GET | `"/{document_id}/content"` | knowledge.view + require_resource_brand | res | BRAND | MEDIUM | knowledge.py:124~135 |
+| KN-5 | PATCH | `"/{document_id}"` | knowledge.edit + require_resource_brand | res | BRAND | **HIGH** | knowledge.py:137~151 |
+| KN-6 | DELETE | `"/{document_id}"` | knowledge.delete + require_resource_brand | res | BRAND | **HIGH** | knowledge.py:153~170 |
+| KN-7 | POST | `/sync` | knowledge.view | body/query | BRAND | MEDIUM | knowledge.py:172~178 |
+
+---
+
+### 10. website_audits.py — 完整清单
+
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| WA-1 | POST | `/run` | website_audit.run | body | BRAND | MEDIUM | website_audits.py:24~46 |
+| WA-2 | GET | `""` | website_audit.view | query | BRAND | MEDIUM | website_audits.py:48~62 |
+| WA-3 | GET | `"/{audit_id}"` | website_audit.view + require_resource_brand | res | BRAND | MEDIUM | website_audits.py:64~75 |
+| WA-4 | GET | `"/{audit_id}/report"` | website_audit.view + require_resource_brand | res | BRAND | MEDIUM | website_audits.py:77~85 |
+
+---
+
+### 11. products.py — 完整清单
+
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| PR-1 | GET | `""` | product.view | query | BRAND | MEDIUM | products.py:21~35 |
+| PR-2 | POST | `""` | product.edit | body | BRAND | MEDIUM | products.py:37~47 |
+| PR-3 | GET | `"/{product_id}"` | product.view + require_resource_brand(Product,"product_id") | res | BRAND | MEDIUM | products.py:49~57 |
+| PR-4 | PATCH | `"/{product_id}"` | product.edit + require_resource_brand | res | BRAND | **HIGH** | products.py:59~71 |
+| PR-5 | DELETE | `"/{product_id}"` | product.edit + require_resource_brand | res | BRAND | **HIGH** | products.py:73~79 |
+
+---
+
+### 12. facts.py — 完整清单
+
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| FA-1 | GET | `""` | fact.view | query | BRAND | MEDIUM | facts.py:22~42 |
+| FA-2 | POST | `""` | fact.edit | body | BRAND | MEDIUM | facts.py:44~61 |
+| FA-3 | PATCH | `"/{fact_id}"` | fact.edit + require_resource_brand(BrandFact,"fact_id") | res | BRAND | **HIGH** | facts.py:63~71 |
+
+---
+
+### 13. questions.py — 完整清单
+
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| Q-1 | GET | `""` | question.view | query | BRAND | MEDIUM | questions.py:21~45 |
+| Q-2 | POST | `""` | question.edit | body | BRAND | MEDIUM | questions.py:47~57 |
+| Q-3 | POST | `"/analyze"` | question.edit | body | BRAND | MEDIUM | questions.py:59~67 |
+| Q-4 | PATCH | `"/{question_id}"` | question.edit + require_resource_brand(QueryQuestion,"question_id") | res | BRAND | **HIGH** | questions.py:70~83 |
+| Q-5 | DELETE | `"/{question_id}"` | question.edit + require_resource_brand | res | BRAND | **HIGH** | questions.py:85~91 |
+
+---
+
+### 14. rbac.py — 完整清单
+
+| # | 方法 | 路径 | Depends | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| RB-1 | GET | `/organizations` | require_permission("org.view") | — | ORGANIZATION | MEDIUM | rbac.py:95~104 |
+| RB-2 | POST | `/organizations` | require_permission("org.edit") | — | ORGANIZATION | MEDIUM | rbac.py:106~120 |
+| RB-3 | GET | `/organizations/{org_id}` | require_permission("org.view") | path | ORGANIZATION | MEDIUM | rbac.py:122~130 |
+| RB-4 | GET | `/organizations/{org_id}/teams` | require_permission("team.view") | path | ORGANIZATION | LOW | rbac.py:132~140 |
+| RB-5 | GET | `/organizations/{org_id}/members` | require_permission("org.view") | path | ORGANIZATION | MEDIUM | rbac.py:142~161 |
+| RB-6 | POST | `/organizations/{org_id}/members` | require_permission("org.manage_users") | path | ORGANIZATION | MEDIUM | rbac.py:163~190 |
+| RB-7 | POST | `/teams` | require_permission("team.edit") | body | ORGANIZATION | MEDIUM | rbac.py:192~216 |
+| RB-8 | GET | `/teams/{team_id}/members` | require_permission("team.view") | path | ORGANIZATION | LOW | rbac.py:218~239 |
+| RB-9 | POST | `/teams/members` | require_permission("team.edit") | body | ORGANIZATION | MEDIUM | rbac.py:241~260 |
+| RB-10 | DELETE | `/teams/{team_id}/members/{user_id}` | require_permission("team.edit") | path | ORGANIZATION | MEDIUM | rbac.py:262~281 |
+| RB-11 | POST | `/brands/{brand_id}/members` | require_permission("brand.manage_members") | path | BRAND | MEDIUM | rbac.py:283~318 |
+| RB-12 | DELETE | `/brands/{brand_id}/members/{user_id}` | require_permission("brand.manage_members") | path | BRAND | MEDIUM | rbac.py:320~340 |
+| RB-13 | GET | `/roles` | require_authenticated() | — | SYSTEM（只读枚举）| LOW | rbac.py:342~357 |
+| RB-14 | GET | `/permissions` | require_authenticated() | — | SYSTEM（只读枚举）| LOW | rbac.py:359~366 |
+| RB-15 | POST | `/users` | require_role("super_admin") | — | **SYSTEM** | **OK** | rbac.py:368~380 |
+
+---
+
+### 15. api_keys.py — 完整清单（**核心专题**）
+
+| # | 方法 | 路径 | 权限码 | brand_id src | org_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|---|
+| AK-1 | POST | `""` | require_permission("api_key.manage") | — | — | **SCOPE_UNKNOWN** | **HIGH** | api_keys.py:85~132 |
+| AK-2 | GET | `""` | require_permission("api_key.manage") | — | — | **SCOPE_UNKNOWN** | MEDIUM | api_keys.py:134~145 |
+| AK-3 | POST | `"/{key_id}/revoke"` | require_permission("api_key.manage") | — | — | **SCOPE_UNKNOWN** | MEDIUM | api_keys.py:147~155 |
+
+**AK-1~AK-3 风险原因**：三个路由**均无 brand_id 参数、无 org_id 参数、无 BrandAccessMiddleware、无 require_resource_brand**。权限检查**完全依赖 require_permission("api_key.manage")**，而 api_key.manage 当前属于**BRAND 级权限码**（暂无 SYSTEM/ORGANIZATION 级替代）。修复后行为取决于 RBAC-D6 决策。
+
+**API Key 安全边界（比 JWT 更安全）**：
+- API Key AuthContext.brand_ids = **严格来自 ApiKey.scoped_brand_ids 或 organization_all**（api_key_service.py L113~118）
+- API Key AuthContext.permission_codes = **ApiKey.permission_codes ∩ _role_permissions(ApiKey.role_code)**（api_key_service.py L121~125）
+- API Key AuthContext.role_code = **固定为 ApiKey.role_code**（不聚合）
+- API Key AuthContext.is_super_admin = **恒为 False**（service 层强制拒绝 super_admin role_code，api_key_service.py L68~69）
+- BrandAccessMiddleware 正确用 ctx.brand_ids（API Key 的严格 scoped_brand_ids）检查 membership
+
+**结论**：API Key 路径**本身不存在 KP-1（permission_codes 全品牌并集）漏洞**。API Key 的 permission_codes 已经是交集，brand_ids 严格受限。API Key 存在的问题是：**api_keys.py 路由自身缺少 brand_id/org_id 作用域定义**（AK-1~AK-3 的路由无品牌上下文），而非 API Key 请求本身的跨品牌漏洞。
+
+---
+
+### 16. audit_logs.py — 完整清单
+
+| # | 方法 | 路径 | Depends | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| AL-1 | GET | `""` | require_role("super_admin") | — | **SYSTEM** | **OK** | audit_logs.py:24~35 |
+| AL-2 | GET | `"/stats"` | require_role("super_admin") | — | **SYSTEM** | **OK** | audit_logs.py:100~105 |
+
+---
+
+### 17. auth.py — 完整清单
+
+| # | 方法 | 路径 | Depends | 作用域 | 风险 | 源码 |
 |---|---|---|---|---|---|---|
-| `/intent` | POST | content.strategy | body | — | BRAND | MEDIUM |
-| `/strategies` | GET | content.view | query | — | BRAND | MEDIUM |
-| `/strategies/analyze` | POST | content.strategy | body | — | BRAND | MEDIUM |
-| `/strategies/generate` | POST | content.strategy | body | — | BRAND | MEDIUM |
-| `/clusters/analyze` | GET | content.view | query | — | BRAND | MEDIUM |
-| `/clusters` | GET | content.view | query | — | BRAND | MEDIUM |
-| `/clusters/analyze-and-save` | POST | content.strategy | body | — | BRAND | MEDIUM |
-| `/gaps` | GET | content.view | query | — | BRAND | MEDIUM |
-| `/fact-verify` | POST | content.edit | body | — | BRAND | MEDIUM |
-| `/fact-verify/{asset_id}` | POST | content.edit | resource | ✅ ContentAsset | BRAND | **HIGH** |
-| `/platforms` | GET | content.view | — | — | BRAND | LOW |
-| `/adapt` | POST | content.edit | body | — | BRAND | MEDIUM |
-| `/assets/{asset_id}/platforms` | GET | content.view | resource | ✅ ContentAsset | BRAND | MEDIUM |
+| AU2-1 | POST | `/register` | — | PUBLIC | LOW | auth.py:45 |
+| AU2-2 | POST | `/login` | — | PUBLIC | LOW | auth.py:101 |
+| AU2-3 | POST | `/refresh` | refresh token | USER | LOW | auth.py:131 |
+| AU2-4 | GET | `/me` | require_authenticated() + get_resolved_user | USER | LOW | auth.py:151~165 |
 
 ---
 
-### 4. `growth.py` — `/api/v1/growth`
+### 18. commercial.py — 完整清单
 
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
-|---|---|---|---|---|---|---|
-| `/runs` | GET | growth.view | query | — | BRAND | MEDIUM |
-| `/runs` | POST | growth.run | query/body | — | BRAND | MEDIUM |
-| `/runs/{run_id}` | GET | growth.view | resource | ✅ AgentRun | BRAND | MEDIUM |
-| `/runs/{run_id}/metrics` | GET | growth.view | resource | ✅ AgentRun | BRAND | MEDIUM |
-| `/tasks` | POST | growth.run | body | — | BRAND | MEDIUM |
-| `/tasks` | GET | growth.view | query | — | BRAND | MEDIUM |
-| `/tasks/{task_id}` | GET | growth.view | resource | ✅ GrowthTask | BRAND | MEDIUM |
-| `/tasks/{task_id}` | PATCH | growth.edit | resource | ✅ GrowthTask | BRAND | **HIGH** |
-| `/tasks/{task_id}/run` | POST | growth.run | resource | ✅ GrowthTask | BRAND | **HIGH** |
-| `/tasks/{task_id}/cancel` | POST | growth.run | resource | ✅ GrowthTask | BRAND | **HIGH** |
-| `/approvals` | POST | growth.approve | body | — | BRAND | MEDIUM |
-| `/approvals` | GET | growth.view | query | — | BRAND | MEDIUM |
-| `/approvals/{approval_id}` | POST | growth.approve | resource | ✅ ApprovalRequest | BRAND | **HIGH** |
-| `/tasks/approve-batch` | POST | growth.approve | body | — | BRAND | MEDIUM |
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| CMO-1 | GET | `/plans` | require_authenticated() | — | USER/ORG | LOW | commercial.py:16~35 |
+| CMO-2 | GET | `/usage/{brand_id}` | require_permission("report.view") | path | BRAND | MEDIUM | commercial.py:37~41 |
+| CMO-3 | GET | `/ai-costs/{brand_id}` | require_permission("cost.view") | path | BRAND | MEDIUM | commercial.py:43~47 |
 
 ---
 
-### 5. `growth_m13.py` — `/api/v1/growth/m13`
+### 19. dashboard.py — 完整清单
 
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
-|---|---|---|---|---|---|---|
-| `/diagnoses` | POST | growth.run | body | — | BRAND | MEDIUM |
-| `/diagnoses` | GET | growth.view | query | — | BRAND | MEDIUM |
-| `/diagnoses/{id}` | GET | growth.view | resource | ✅ GrowthDiagnosis | BRAND | MEDIUM |
-| `/plans` | POST | growth.run | body | — | BRAND | MEDIUM |
-| `/plans/generate` | POST | growth.run | body | — | BRAND | MEDIUM |
-| `/plans/{plan_id}/retest` | POST | growth.run | resource | ✅ GrowthRetest | BRAND | **HIGH** |
-| `/plans` | GET | growth.view | query | — | BRAND | MEDIUM |
+| # | 方法 | 路径 | 权限码 | brand_id src | 作用域 | 风险 | 源码 |
+|---|---|---|---|---|---|---|---|
+| DB-1 | GET | `"/main"` | dashboard.view | query | BRAND | MEDIUM | dashboard.py:21~25 |
+| DB-2 | GET | `"/authority"` | authority.view | query | BRAND | MEDIUM | dashboard.py:27~31 |
+| DB-3 | GET | `"/reports"` | report.view | query | BRAND | MEDIUM | dashboard.py:56~60 |
+| DB-4 | GET | `"/reports/export"` | report.export | query | BRAND | MEDIUM | dashboard.py:66~72 |
 
 ---
 
-### 6. `ai_tests.py` — `/api/v1/ai-tests`
+### 20. 其他
 
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
-|---|---|---|---|---|---|---|
-| `/platforms` | GET | ai_test.view | — | — | BRAND？平台列表 | LOW |
-| `/runs` | POST | ai_test.run | body | — | BRAND | MEDIUM |
-| `/runs` | GET | ai_test.view | query | — | BRAND | MEDIUM |
-| `/runs/{run_id}` | GET | ai_test.view | resource | ✅ AITestRun | BRAND | MEDIUM |
-| `/runs/{run_id}/results` | GET | ai_test.view | resource | ✅ AITestRun | BRAND | MEDIUM |
-| `/runs/{run_id}/metrics` | GET | ai_test.view | resource | ✅ AITestRun | BRAND | MEDIUM |
-| `/trends` | GET | ai_test.view | query | — | BRAND | MEDIUM |
-| `/runs/{run_id}/manual-results` | POST | ai_test.run | resource | ✅ AITestRun | BRAND | **HIGH** |
-| `/results/{result_id}/review` | PATCH | ai_test.run | resource | ✅ AITestResult | BRAND | **HIGH** |
-
----
-
-### 7. `authority.py` — `/api/v1/authority-sources`
-
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
-|---|---|---|---|---|---|---|
-| `""` | GET | authority.view | query | — | BRAND | MEDIUM |
-| `""` | POST | authority.edit | body | — | BRAND | MEDIUM |
-| `"/{source_id}"` | PATCH | authority.edit | resource | ✅ AuthoritySource | BRAND | **HIGH** |
-| `"/{source_id}/check"` | POST | authority.edit | resource | ✅ AuthoritySource | BRAND | **HIGH** |
-| `"/{source_id}/checks"` | GET | authority.view | resource | ✅ AuthoritySource | BRAND | MEDIUM |
-
----
-
-### 8. `knowledge.py` — `/api/v1/knowledge`
-
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
-|---|---|---|---|---|---|---|
-| `/upload` | POST | knowledge.upload | body | — | BRAND | MEDIUM |
-| `""` | GET | knowledge.view | query | — | BRAND | MEDIUM |
-| `"/{doc_id}"` | GET | knowledge.view | resource | ✅ KnowledgeDocument | BRAND | MEDIUM |
-| `"/{doc_id}/content"` | GET | knowledge.view | resource | ✅ KnowledgeDocument | BRAND | MEDIUM |
-| `"/{doc_id}"` | PATCH | knowledge.edit | resource | ✅ KnowledgeDocument | BRAND | **HIGH** |
-| `"/{doc_id}"` | DELETE | knowledge.delete | resource | ✅ KnowledgeDocument | BRAND | **HIGH** |
-| `"/sync"` | POST | knowledge.view | query/body | — | BRAND | MEDIUM |
-
----
-
-### 9. `website_audits.py` — `/api/v1/website-audits`
-
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
-|---|---|---|---|---|---|---|
-| `"/run"` | POST | website_audit.run | body | — | BRAND | MEDIUM |
-| `""` | GET | website_audit.view | query | — | BRAND | MEDIUM |
-| `"/{audit_id}"` | GET | website_audit.view | resource | ✅ | BRAND | MEDIUM |
-| `"/{audit_id}/report"` | GET | website_audit.view | resource | ✅ | BRAND | MEDIUM |
-
----
-
-### 10. `api_keys.py` — `/api/v1/api-keys` — **专题**
-
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
-|---|---|---|---|---|---|---|
-| `""` | POST | api_key.manage | — | — | **SCOPE_UNKNOWN** | **HIGH** — 无 brand_id，无 Brand Guard；创建 API Key 时 body 含 `role_code` 和 `scoped_brand_ids`，但权限检查本身无品牌上下文 |
-| `""` | GET | api_key.manage | — | — | **SCOPE_UNKNOWN** | **MEDIUM**（只读）|
-| `"/{key_id}/revoke"` | POST | api_key.manage | — | — | **SCOPE_UNKNOWN** | **MEDIUM**（撤销为管理操作）|
-
----
-
-### 11. `rbac.py` — `/api/v1/rbac`
-
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
-|---|---|---|---|---|---|---|
-| `/organizations` | GET | org.view | — | — | ORGANIZATION | MEDIUM |
-| `/organizations` | POST | org.edit | — | — | ORGANIZATION | MEDIUM |
-| `/organizations/{org_id}` | GET | org.view | path | — | ORGANIZATION | MEDIUM |
-| `/organizations/{org_id}/teams` | GET | team.view | path | — | ORGANIZATION | LOW |
-| `/organizations/{org_id}/members` | GET | org.view | path | — | ORGANIZATION | MEDIUM |
-| `/organizations/{org_id}/members` | POST | org.manage_users | path | — | ORGANIZATION | MEDIUM |
-| `/teams` | POST | team.edit | body | — | ORGANIZATION | MEDIUM |
-| `/teams/{team_id}/members` | GET | team.view | path | — | ORGANIZATION | LOW |
-| `/teams/members` | POST | team.edit | body | — | ORGANIZATION | MEDIUM |
-| `/teams/{team_id}/members/{user_id}` | DELETE | team.edit | path | — | ORGANIZATION | MEDIUM |
-| `/brands/{brand_id}/members` | POST | brand.manage_members | path | — | BRAND | MEDIUM |
-| `/brands/{brand_id}/members/{user_id}` | DELETE | brand.manage_members | path | — | BRAND | MEDIUM |
-| `/roles` | GET | authenticated | — | — | SYSTEM | LOW |
-| `/permissions` | GET | authenticated | — | — | SYSTEM | LOW |
-| `/users` | POST | role=super_admin | — | — | **SYSTEM** | **OK** — require_role("super_admin") 是明确的系统级守门 |
-
----
-
-### 12. `audit_logs.py` — `/api/v1/audit-logs`
-
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
-|---|---|---|---|---|---|---|
-| `""` | GET | role=super_admin | — | — | **SYSTEM** | **OK** |
-| `"/stats"` | GET | role=super_admin | — | — | **SYSTEM** | **OK** |
-
----
-
-### 13. `auth.py` — `/api/v1/auth`
-
-| 路由 | 方法 | 认证 | 权限码 | 作用域 | 风险 |
-|---|---|---|---|---|---|
-| `/register` | POST | 公开 | — | PUBLIC | LOW |
-| `/login` | POST | 公开 | — | PUBLIC | LOW |
-| `/refresh` | POST | refresh token | — | USER | LOW |
-| `/me` | GET | JWT | authenticated | USER | LOW |
-
----
-
-### 14. `commercial.py` — `/api/v1/commercial`
-
-| 路由 | 方法 | 权限码 | brand_id 来源 | Brand Guard | 作用域 | 风险 |
-|---|---|---|---|---|---|---|
-| `/plans` | GET | authenticated | — | — | USER/ORG | LOW |
-| `/usage/{brand_id}` | GET | report.view | path | — | BRAND | MEDIUM（只读）|
-| `/ai-costs/{brand_id}` | GET | cost.view | path | — | BRAND | MEDIUM（只读）|
-
----
-
-### 15. 其他 router
-
-| Router | 路由 | 权限码 | 作用域 | 风险 |
-|---|---|---|---|---|
-| competitors.py | GET/POST/PATCH + compare | competitor.view/edit | BRAND | HIGH on PATCH/POST |
-| facts.py | GET/POST/PATCH | fact.view/edit | BRAND | HIGH on PATCH/POST |
-| products.py | GET/POST/PATCH/DELETE | product.view/edit | BRAND | HIGH on PATCH/POST/DELETE |
-| questions.py | GET/POST/PATCH/DELETE | question.view/edit | BRAND | HIGH on PATCH/POST/DELETE |
-| dashboard.py | GET /views | dashboard.view / authority.view / report.view / report.export | BRAND（query brand_id 过滤）| LOW |
-| health.py | GET /health | — | PUBLIC | LOW |
-
----
-
-## 二、SYSTEM / ORGANIZATION / BRAND 三层作用域分类草案
-
-### 三层权限模型定义
-
-| 层级 | 定义 | 示例权限码 | 说明 |
-|---|---|---|---|
-| **SYSTEM** | 跨组织全局操作，仅 super_admin | super_admin.\*, audit_log.view, platform.security | 不与任何 brand/org 关联 |
-| **ORGANIZATION** | 组织范围操作，由 org_admin 等角色授予 | org.view/edit/manage_users, team.view/edit | 隐含该组织内所有 brand |
-| **BRAND** | 品牌范围操作，必须关联 brand_id | content.view/edit/publish, brand.edit, growth.\*, knowledge.\* | **核心漏洞层 — 当前全并集** |
-
-### 权限码分类草案
-
-| 权限码 | 当前代码事实 | 建议作用域 | 业务确认状态 | 依据 |
-|---|---|---|---|---|
-| super_admin.* | 全局唯一角色 | **SYSTEM** | ✅ 明确 | require_role("super_admin") 直接拦截 |
-| audit_log.view | 仅 require_role("super_admin") | **SYSTEM** | ✅ 明确 | audit_logs.py L24 |
-| org.view | require_permission + org_id 路由 | **ORGANIZATION** | BUSINESS_DECISION_REQUIRED | 是否允许 org_admin 自动获得品牌权限？|
-| org.edit | 同上 | **ORGANIZATION** | BUSINESS_DECISION_REQUIRED | |
-| org.manage_users | 同上 | **ORGANIZATION** | BUSINESS_DECISION_REQUIRED | |
-| team.view/edit | 同上 | **ORGANIZATION** | BUSINESS_DECISION_REQUIRED | |
-| brand.view | require_permission + brand_id path | **BRAND** | ✅ 合理 | |
-| brand.edit | 同上 | **BRAND** | ✅ 合理 | |
-| brand.create | POST /brands（新品牌归属 org）| **ORGANIZATION** | BUSINESS_DECISION_REQUIRED | 创建品牌是组织级操作？|
-| brand.manage_members | rbac.py /brands/{bid}/members | **BRAND** | ✅ 合理 | |
-| content.view/edit/publish/strategy | require_permission + asset resource | **BRAND** | ✅ 合理 | |
-| knowledge.view/edit/delete/upload | require_permission + document resource | **BRAND** | ✅ 合理 | |
-| growth.view/run/edit/approve | require_permission + run/task resource | **BRAND** | ✅ 合理 | |
-| ai_test.view/run | require_permission + run resource | **BRAND** | ✅ 合理 | |
-| authority.view/edit | require_permission + source resource | **BRAND** | ✅ 合理 | |
-| competitor.view/edit | require_permission + competitor resource | **BRAND** | ✅ 合理 | |
-| fact.view/edit | require_permission + fact resource | **BRAND** | ✅ 合理 | |
-| product.view/edit | require_permission + product resource | **BRAND** | ✅ 合理 | |
-| question.view/edit | require_permission + question resource | **BRAND** | ✅ 合理 | |
-| website_audit.view/run | require_permission + audit resource | **BRAND** | ✅ 合理 | |
-| report.view/export | commercial.py / dashboard.py | **BRAND** | ✅ 合理 | |
-| cost.view | commercial.py | **BRAND** | ✅ 合理 | |
-| dashboard.view | dashboard.py | **BRAND** | ✅ 合理 | |
-| **api_key.manage** | 无 brand_id + 无 resource guard | **BUSINESS_DECISION_REQUIRED** | ❓ 核心未决 | 见 api_key.py 专题文档 |
-
----
-
-## 三、跨层继承规则问题
-
-### 当前代码的实际继承行为（非预期）
-
-```
-Resolver.load()
-├─ super_admin → 直接返回所有权限码（含 BRAND 级权限）    ← 正确的 SYSTEM 特权
-├─ org_admin → 添加所有组织下属 brand 到 accessible_brand_ids
-├─ team_members → 添加 team 下所有 brand 到 accessible_brand_ids
-├─ user_brand_permissions → 添加用户直接授权的 brand
-└─ permission_codes = UNION of ALL brand_roles's role permissions
-   └─ ❌ 把不同品牌的权限码合并到全局集合（漏洞核心）
-```
-
-### 业务必须决策的继承规则
-
-| # | 问题 | 选项 | 业务确认 |
-|---|---|---|---|
-| IH-1 | org_admin 是否自动拥有下属 brand 的所有权限？ | A) 是（保持现状）B) 否（需逐品牌授权）| **UNKNOWN** |
-| IH-2 | TeamMember(role=X) 是否自动把 role X 作用于 team 下所有 brand？ | A) 是（保持现状）B) 否（Team 只组织成员，角色单独授予）| **UNKNOWN** |
-| IH-3 | UserBrandPermission(brand=B, role=X) 是否覆盖 TeamMember(brand=B, role=Y)？ | A) 取最高优先级（当前实现）B) 后写覆盖 C) 拒绝冲突 | **UNKNOWN** |
-| IH-4 | 跨组织的 TeamMember 是否应该被允许？ | A) 允许（team 可跨 org）B) 不允许（team 绑定 org）| **UNKNOWN** |
-| IH-5 | 用户同时属于两个 org，角色如何聚合？ | A) 全局最高（当前实现）B) 按请求中的 org_id 取 C) 拒绝 | **UNKNOWN** |
-
----
-
-## 四、风险统计汇总
-
-| 风险等级 | 路由数 | 主要分布 |
+| Router | 路由 | 作用域 |
 |---|---|---|
-| **HIGH**（有品牌写操作 + require_permission 用全局权限码）| **~28** | content/assets PATCH/POST, growth/tasks PATCH/POST, knowledge DELETE/PATCH, ai_tests run POST/PATCH, authority PATCH/POST, api_keys 所有路由, competitor/fact/product/question PATCH/POST/DELETE |
-| **MEDIUM**（有品牌上下文 + 只读）| **~35** | GET 列表、dashboard、commercial |
-| **LOW**（无品牌上下文 / 公开 / 系统级明确）| **~15** | auth/public、health、rbac roles/permissions、audit_logs、dashboard 部分 |
-| **OK**（明确系统级守门）| **~3** | audit_logs（super_admin）、rbac /users（super_admin）|
-| **SCOPE_UNKNOWN** | **3** | api_keys 全部 3 条路由 |
+| health.py | GET `/health` | PUBLIC |
 
 ---
 
-## 五、证据索引
+## 二、完整风险统计
 
-| 项 | 位置 | 行号 |
+| 风险等级 | 路由数 | 说明 |
 |---|---|---|
-| resolver 权限码并集 | `backend/app/auth/resolver.py` | L120~131 |
-| AuthContext.role_code 取全局最高 | `backend/app/auth/middleware.py` | L89 |
-| ResolvedUser.primary_role() 全局最高 | `backend/app/auth/resolver.py` | L164~177 |
-| require_permission 无 brand_id 感知 | `backend/app/auth/dependencies.py` | L112~135 |
-| require_role 无 brand_id 感知 | `backend/app/auth/dependencies.py` | L89~109 |
-| resource_guard 仅 membership | `backend/app/auth/resource_guard.py` | L61 |
-| api_keys 无 brand_id 路由 | `backend/app/routers/api_keys.py` | L85~149 |
-| ApiKey.scoped_brand_ids（模型有但权限检查不用）| `backend/app/models/api_key.py` | L40 |
-| ApiKey.permission_codes 白名单 | `backend/app/models/api_key.py` | L44 |
-| JWT payload 极简（无 per-brand 字段）| `backend/app/auth/jwt.py` | L28~38 |
+| **HIGH**（写操作 + require_permission 全局 permission_codes）| **~28** | content PATCH/POST/DELETE, growth PATCH/POST, knowledge DELETE/PATCH, authority PATCH/POST, products PATCH/DELETE, questions PATCH/DELETE, competitors PATCH, facts PATCH, ai_tests manual/review, api_keys POST/GET/revoke |
+| **MEDIUM**（品牌只读 + membership 检查）| **~40** | 所有 GET 列表、dashboard、commercial、content_strategy 写操作 body 模式 |
+| **LOW**（公开/认证/枚举）| **~15** | auth, health, rbac roles/permissions, audit_logs stats |
+| **OK**（明确系统级守门）| **3** | audit_logs 全程 require_role super_admin, rbac POST /users |
+| **SCOPE_UNKNOWN** | **3** | api_keys POST/GET/revoke — RBAC-D6 业务决策前作用域未定义 |
 
 ---
 
-**文档状态**：DESIGN_REVIEW_COMPLETE
-**未决业务决策**：api_key.manage 作用域、org_admin 品牌继承、team 角色传递、跨 org 聚合（全部 BUSINESS_DECISION_REQUIRED）
+## 三、JWT vs API Key 风险分布（关键修正 v1→v2）
+
+| 风险类型 | JWT 路径 | API Key 路径 | 证据 |
+|---|---|---|---|
+| **KP-1 permission_codes 全品牌并集** | **存在**（CODE_PATH_CONFIRMED） | **不存在**（CODE_PATH_CONFIRMED）| JWT: resolver.py L120~131 UNION；API Key: api_key_service.py L123 INTERSECTION |
+| **KP-2 require_permission 无 brand_id** | **存在** | **存在**（同上缺陷）| dependencies.py L112~135 |
+| **KP-3 AuthContext 缺 per-brand 字段** | **存在** | **同** | context.py L18~29 |
+| **KP-4 require_role 无 brand_id** | **存在** | **JWT 存在；API Key role_code 是静态单值** | JWT: resolver.primary_role() 全局最高；API Key: ApiKey.role_code 单值 |
+| **KP-5 api_key.manage 无作用域** | **N/A（JWT 不直接调用）** | **存在（api_keys.py 路由自身）** | api_keys.py L85~149 均无 brand_id |
+
+**核心修正**：v1 把 API Key 和 JWT 同等视为跨品牌漏洞，**错误**。v2 修正为：API Key 自身的 AuthContext 构造已经比 JWT 严格得多（交集 vs 并集；严格 scoped_brand_ids vs 全局聚合；静态单 role_code vs 全局最高聚合）。API Key 的问题**仅在 api_keys.py 路由自身缺少作用域定义**，而非 API Key 请求的跨品牌漏洞。
+
+---
+
+**状态**：DESIGN_REVIEW_COMPLETE
+**覆盖统计**：20 个业务 router 模块 + health = ~95 条路由，**完整覆盖**（PARTIAL=False）
+**未覆盖**：**0**（所有 require_permission / require_role 路由已列出）
