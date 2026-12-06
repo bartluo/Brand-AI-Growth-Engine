@@ -1,10 +1,21 @@
-# Stage 17 / RBAC P1 / Phase 2.3 — Business Decision Register (v4)
+# Stage 17 / RBAC P1 / Phase 2.4 — Business Decision Register (v5)
 
-**文档提交 HEAD**：当前待提交（本修订前 HEAD=8a984fd）
+**修订前 HEAD**：`6249fc97b8f1d932880a32f75aa42b38e3a85d5a`
 **源码调查基线**：`3196152`
-**本轮修订日期**：2026-12-06
+**修订日期**：2026-12-06
 **唯一权威编号源**：RBAC-D1~D8（8 项）+ APIKEY-D1/D2/D4/D7/D9/D10（6 项）= **共 14 项**
-**废弃编号**：APIKEY-D3/D5/D6/D8（不存在，已废弃）
+**强制安全不变量（不进入本 Register）**：见 §零
+**废弃编号**：APIKEY-D3/D5/D6/D8（不存在）
+
+---
+
+## 零、强制安全不变量（不交由业务决策）
+
+| # | 不变量 | 强制执行 |
+|---|---|---|
+| I-1 | API Key 的有效权限不得超过创建者在目标组织、目标品牌和授权委托范围内有权授予的权限 | ✅ create_key 逐品牌校验 V-1~V-4 |
+| I-2 | organization_all Key 在 RBAC-D1 未决前 fail-closed | ✅ 禁止创建（raise 403）|
+| I-3 | JWT 请求时必须按目标品牌检查权限 | ✅ require_permission + require_role 双通道修复 |
 
 ---
 
@@ -28,7 +39,7 @@
 | **APIKEY-D1** | 创建者降级后 Key 权限是否跟随收缩？| A) 是（需 creator_role_snapshot）B) 否（Key 独立实体）| 长期 API Key 安全 | api_key_service.py L127~137 | **UNKNOWN** |
 | **APIKEY-D2** | 是否允许 role_code=super_admin 的 System API Key？| A) 需要 B) 不需要（CI/CD 用专用机制）| api_key_service.py L68~69 | api_key_service.py L68~69 | **UNKNOWN** |
 | **APIKEY-D4** | **空白 permission_codes 语义**？| A) None 和 [] 都取角色全部权限（当前）B) []=空权限 C) []=默认基线 | API Key 权限 | api_key_service.py L95 + L122 | **UNKNOWN**（不是安全漏洞）|
-| **APIKEY-D7** | **create_key 是否需要强制创建者权限校验**？| A) 强制（修复 V-1/V-2/V-3）B) 保持现状 | 防止低权限创建高权限 Key | **api_keys.py L87~128 V-1/V-2/V-3 漏洞**| **UNKNOWN（必须明确）**|
+| **APIKEY-D7（重定义）**| **是否允许独立的"委托授权"机制**（创建者签署委托书 + Key 带委托审计记录）？| A) 不允许（严格逐品牌校验）B) 允许但需独立审计机制 | 强制基础校验已执行（I-1），此项讨论委托场景 | api_keys.py | **UNKNOWN** |
 | **APIKEY-D9** | organization_all API Key 无 brand_id 请求？| A) fail-closed B) 仅组织级操作 C) 允许 | API Key 全局作用域 | api_key_service.py L113~116 | **UNKNOWN** |
 | **APIKEY-D10** | 创建者删除后 Key 行为？| A) 自动 revoke B) 保留 created_by=null（当前）C) 保留不变 | ApiKey FK SET NULL | models/api_key.py | **UNKNOWN** |
 
@@ -40,7 +51,7 @@
 | RBAC-D6 | APIKEY-D7, RBAC-D7 | KP-5 | T6, TAK-1 | api_keys.py |
 | RBAC-D1 | RBAC-D7 | KP-1 | T3, T8 | resolver.py |
 | RBAC-D8 | APIKEY-D9 | KP-2 | T4, TAK-6 | dependencies.py |
-| APIKEY-D7 | RBAC-D6 | **V-1/V-2/V-3** | **TAK-1, TAK-2** | api_keys.py L87~128 |
+| APIKEY-D7 | RBAC-D6 | —（基础校验 I-1 已强制执行）| — | api_keys.py L87~128 |
 | APIKEY-D4 | — | 语义模糊（非漏洞）| TAK-3, TAK-4 | api_key_service.py L95, L122 |
 | APIKEY-D1 | APIKEY-D10 | — | TAK-8, TAK-9 | ApiKey FK SET NULL |
 

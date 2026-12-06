@@ -1,10 +1,10 @@
-# Stage 17 / RBAC P1 / Phase 2.3 — Permission Scope Inventory (v4)
+# Stage 17 / RBAC P1 / Phase 2.4 — Permission Scope Inventory (v5)
 
-**文档提交 HEAD**：当前待提交（本修订前 HEAD=8a984fd）
-**源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`（所有 auth 模块最后一次有源码变化）
-**本轮修订日期**：2026-12-06
+**修订前 HEAD**：`6249fc97b8f1d932880a32f75aa42b38e3a85d5a`
+**源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`（auth 模块最后一次源码变化）
+**修订日期**：2026-12-06
 **源码文件**：21 router 模块 + 6 auth 模块 + 5 model 模块 + api_key_service.py
-**覆盖统计**：20 个业务 router + health = **~95 条路由逐路由完整清单（PARTIAL=False，0 条未分类）**
+**覆盖统计**：20 个业务 router + health = **~95 条路由（PARTIAL=True，无自动注册表统计）**
 
 ---
 
