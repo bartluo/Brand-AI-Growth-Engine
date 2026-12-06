@@ -1,6 +1,6 @@
-# Stage 17 / RBAC P1 / Phase 2.2 — Permission Scope Inventory (v3)
+# Stage 17 / RBAC P1 / Phase 2.3 — Permission Scope Inventory (v4)
 
-**文档提交 HEAD**：当前待提交（本修订前 HEAD=2885896）
+**文档提交 HEAD**：当前待提交（本修订前 HEAD=8a984fd）
 **源码调查基线**：`319615241cb33f961905653af0ec831e7060aab1`（所有 auth 模块最后一次有源码变化）
 **本轮修订日期**：2026-12-06
 **源码文件**：21 router 模块 + 6 auth 模块 + 5 model 模块 + api_key_service.py

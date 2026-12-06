@@ -1,8 +1,10 @@
-# Stage 17 / RBAC P1 / Phase 2.2 — Test Design (v3)
+# Stage 17 / RBAC P1 / Phase 2.3 — Test Design (v4)
 
-**文档提交 HEAD**：当前待提交（本修订前 HEAD=2885896）
+**文档提交 HEAD**：当前待提交（本修订前 HEAD=8a984fd）
 **源码调查基线**：`3196152`（所有 auth 模块最后一次有源码变化）
+**本轮修订日期**：2026-12-06
 **文档性质**：只读测试设计（本轮不执行任何测试）
+**测试矩阵**：T1~T15（JWT）+ TAK-1~TAK-15（API Key）= **30 项全部 NOT_RUN**
 
 ---
 
@@ -176,201 +178,209 @@ INSERT INTO users (id, email, is_super_admin) VALUES
 | **请求 1** | GET `/api/v1/audit-logs`（require_role super_admin）|
 | **预期 1** | user_c → 200；user_a → 403 |
 | **请求 2** | PATCH `/api/v1/brands/{11111111...}`（require_permission brand.edit）|
-| **预期 2** | user_c → 200（系统特权）；user_a 在 X 上 → 200；user_a 在 Y 上 → 403（修复后）|
+| **预期 2** | user_c → 200（系统特权）；user_a 在 X 上 → 200；user_a 在 Y 上 → 403（修复后 per-brand）|
+| **执行状态** | NOT_RUN |
+
+### T12: 缺失 org_id 的组织级请求
+
+| 项 | 值 |
+|---|---|
+| **前置数据** | user_a 属于 Org A + Org B 多组织 |
+| **请求** | GET `/api/v1/rbac/organizations` list（无 org_id filter）|
+| **源码** | rbac.py L95~104 require_permission("org.view") |
+| **当前行为** | 返回 ctx.org 可见的组织 |
+| **修复后** | 保持现状（组织级列表不需要 per-brand）|
+| **关联决策** | —（组织级本身不是品牌级）|
+| **执行状态** | NOT_RUN |
+
+### T13: 多组织用户 ctx.org_id 确定性
+
+| 项 | 值 |
+|---|---|
+| **前置数据** | user_a 属于 Org A（org_admin）+ Org B（viewer）|
+| **源码** | middleware.py L81 `next(iter(resolved.org_roles))` → **不确定** |
+| **请求** | POST `/api/v1/api-keys` body=Org A restricted Key |
+| **风险** | ctx.org_id 可能是 Org B → create_key restricted 类型无 org 校验 → 可能成功创建 Key |
+| **关联决策** | RBAC-D5 |
+| **执行状态** | NOT_RUN |
+
+### T14: 品牌转移组织后旧授权
+
+| 项 | 值 |
+|---|---|
+| **前置数据** | user_a 在 Brand X 上是 brand_manager，Brand X 属于 Org A |
+| **操作** | Brand X 的 org_id 改为 Org B |
+| **后续请求** | PATCH `/api/v1/brands/{11111111...}` |
+| **修复后预期** | Resolver 实时查 membership → Brand X 归属 Org B，user_a 在 Org B 无 Brand X 角色 → **403**（membership 失效 → brand_roles[X]=None）|
+| **执行状态** | NOT_RUN |
+
+### T15: 系统级权限 vs 品牌级权限隔离
+
+| 项 | 值 |
+|---|---|
+| **前置数据** | brand_manager user_a（在 X 上）+ viewer user_b（在 Y 上）|
+| **请求 1** | GET `/api/v1/audit-logs`（require_role super_admin）|
+| **预期 1** | user_a → 403；user_b → 403（brand_manager/viewer 都不能访问系统级）|
+| **请求 2** | GET `/api/v1/rbac/roles`（require_authenticated）|
+| **预期 2** | user_a → 200；user_b → 200（公开枚举）|
+| **关联决策** | RBAC-D7（三层权限分类）|
 | **执行状态** | NOT_RUN |
 
 ---
 
-## 二、API Key 专项测试（TAK-1~TAK-15）
+## 二、API Key 创建者权限漏洞专项（V-1~V-4，A~E 五类）
 
-### TAK-1: 创建者权限检查（V-1/V-2 漏洞验证）
+### ✅ 已有的正确校验（保留不删）
 
-| 项 | 值 |
-|---|---|
-| **前置数据** | viewer user_b（无 api_key.manage、无 org_admin、无 brand_manager）|
-| **请求** | POST `/api/v1/api-keys` body=`{name: "test", org_id: ...Org A, role_code: "brand_manager", scoped_brand_ids: [Brand X]}` |
-| **源码** | api_keys.py L87~128 create_key |
-| **预期修复后** | **403** — viewer 无权创建 brand_manager Key |
-| **当前漏洞行为** | **201 成功**（create_key 无任何创建者权限校验）|
-| **覆盖漏洞** | **V-1（未调用 _resolve_requester_org）, V-2（无创建者权限校验）**|
-| **关联决策** | APIKEY-D7 |
-| **执行状态** | NOT_RUN |
+| 校验 | 位置 | 说明 |
+|---|---|---|
+| role_code ≠ super_admin | L88~89 | ✅ 拒绝 API Key 绑定 super_admin |
+| organization_all → org_admin + ctx.org_id==body.org_id | L92~97 | ✅ 但**只覆盖 organization_all 类型** |
+| 角色存在于 Role 表 | L100~104 | ✅ |
+| permission_codes 存在于 Permission 表 | L107~112 | ✅ 存在性校验 |
+| service 层双保险 role_code≠super_admin | api_key_service.py L68~69 | ✅ |
 
-### TAK-2: 跨组织 API Key 创建
+### ❌ 缺失校验（V-1~V-4）
 
-| 项 | 值 |
-|---|---|
-| **前置数据** | user_a 只属于 Org A（ctx.org_id=Org A），无 super_admin |
-| **请求** | POST `/api/v1/api-keys` body=`{org_id: ...Org B, role_code: "viewer"}` |
-| **源码** | api_keys.py L87~128 create_key |
-| **预期修复后** | **403** — user_a 无权管理 Org B 的 Key |
-| **当前漏洞行为** | **201**（create_key 未调用 _resolve_requester_org）|
-| **覆盖漏洞** | **V-1** |
-| **执行状态** | NOT_RUN |
-
-### TAK-3: 空白 permission_codes（省略字段）
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | viewer user_a（无创建者权限，假设绕过创建者校验）|
-| **请求** | POST `/api/v1/api-keys` body=`{role_code: "brand_manager", **省略 permission_codes**}` |
-| **行为** | Pydantic default_factory=[] → service 层 list(None or [])=[] → `if []:` 是 falsy → effective = role_perms（brand_manager 全部权限）|
-| **预期** | Key 获得 **brand_manager 全部权限码**（不是空集）|
-| **关联决策** | APIKEY-D4（当前行为已明确，不是安全漏洞）|
-| **执行状态** | NOT_RUN |
-
-### TAK-4: 空数组 vs None permission_codes
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | 同一 role_code |
-| **测试 A** | permission_codes **省略** → service=None → DB=[] → effective=role_perms |
-| **测试 B** | permission_codes **显式 []** → service=[] → DB=[] → effective=role_perms |
-| **预期** | **两者行为完全相同**（都取角色全部权限）|
-| **关联决策** | APIKEY-D4 |
-| **执行状态** | NOT_RUN |
-
-### TAK-5: scoped_brand_ids 越权
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | 创建 Key 时 scoped_brand_ids=[Brand X]（Org A）|
-| **请求** | 用该 Key 调 PATCH `/api/v1/brands/{22222222...}`（Brand Y，同 Org A）|
-| **源码** | api_key_service.py L113~118 + context.py.can_access_brand |
-| **预期** | **403** — BrandAccessMiddleware: Brand Y not in Key.brand_ids |
-| **当前行为** | ✅ **正确拦截**（API Key 比 JWT 安全）|
-| **覆盖边界** | C-6（严格 scoped_brand_ids）|
-| **执行状态** | NOT_RUN |
-
-### TAK-6: organization_all Key + 无 brand_id 请求
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | org_admin 创建 organization_all Key（覆盖 Org A 全部品牌）|
-| **请求** | POST `/api/v1/api-keys` body=创建 Key |
-| **问题** | API Key 无 brand_id 且无 org_id（api_keys.py 路由）|
-| **预期** | 取决于 RBAC-D6 + RBAC-D8 |
-| **关联决策** | **RBAC-D6, APIKEY-D9** |
-| **执行状态** | NOT_RUN |
-
-### TAK-7: organization_all 跨组织访问
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | organization_all Key (Org A) |
-| **请求** | PATCH `/api/v1/brands/{33333333...}`（Brand Z，Org B）|
-| **源码** | api_key_service.py L113~116（SELECT Brand WHERE org_id=record.org_id）|
-| **预期** | **403** — Brand Z not in Key.brand_ids |
-| **当前行为** | ✅ **正确拦截** |
-| **覆盖边界** | C-2（品牌归属校验）|
-| **执行状态** | NOT_RUN |
-
-### TAK-8: 创建者降级 + API Key 权限
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | (1) org_admin 创建 Key（role_code=brand_manager, scoped_brand_ids=[Brand X]）(2) 创建者降级为 viewer |
-| **请求** | 用该 Key 调 PATCH `/api/v1/brands/{11111111...}` |
-| **源码** | api_key_service.py L127~137（AuthContext 从 Key 记录构造，**不**查创建者）|
-| **预期** | **Key 权限保持不变**（Key 是独立实体）|
-| **当前行为** | ✅ 创建者降级**不影响** Key 权限 |
-| **关联决策** | APIKEY-D1（是否需要 Key 跟随创建者）|
-| **执行状态** | NOT_RUN |
-
-### TAK-9: 创建者删除 + API Key 行为
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | 创建者 user 删除（ApiKey.created_by SET NULL）|
-| **源码** | models/api_key.py FK SET NULL（不是 CASCADE）|
-| **预期** | Key **保留**，created_by=null |
-| **关联决策** | APIKEY-D10 |
-| **执行状态** | NOT_RUN |
-
-### TAK-10: revoke 后旧凭据
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | Key revoke（status=revoked, revoked_at=now）|
-| **请求** | 用旧 API Key |
-| **源码** | api_key_service.py L149（record.status != "active" → None → 401）|
-| **预期** | **401/403** — 即时失效 |
-| **当前行为** | ✅ **正确拦截** |
-| **覆盖边界** | C-5 |
-| **执行状态** | NOT_RUN |
-
-### TAK-11: expires_at 边界
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | Key expires_at = now - 1 second（已过期）|
-| **请求** | 用该 Key |
-| **源码** | api_key_service.py L151~158（expires_at < now → None）|
-| **预期** | **401/403** |
-| **当前行为** | ✅ **正确拦截** |
-| **执行状态** | NOT_RUN |
-
-### TAK-12: RolePermission 修改后的旧 Key
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | Key（role_code=viewer, permission_codes=[]（→ viewer 全部权限））|
-| **操作** | **删除** viewer 角色的 `brand.view` 权限码（RolePermission 表）|
-| **后续请求** | 用该 Key 调 GET `/api/v1/brands/{11111111...}` |
-| **源码** | api_key_service.py L121~125 每次调用 `_role_permissions` 查 DB |
-| **预期** | effective_perms = viewer_perms - brand.view → **Key 自动失去 brand.view 权限** |
-| **当前行为** | ✅ **自动反映**（因为每次 authenticate_db_key 都查 RolePermission）|
-| **执行状态** | NOT_RUN |
-
-### TAK-13: JWT 与 API Key 同品牌权限差异
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | 同一 user_a：(a) JWT（brand_manager in X, viewer in Y → 全局并集含 brand.edit）(b) API Key（role_code=viewer, scoped_brand_ids=[Y], permission_codes=[]（→ viewer_perms））|
-| **请求** | PATCH `/api/v1/brands/{22222222...}`（Brand Y）|
-| **预期修复后** | JWT → **403**（per-brand 修复后，user_a 在 Y 上是 viewer）；API Key → **403**（viewer 无 brand.edit）|
-| **目的** | 验证修复后 JWT 和 API Key 在同品牌上行为一致 |
-| **执行状态** | NOT_RUN |
-
-### TAK-14: API Key 多品牌请求
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | Key（role_code=brand_manager, scoped_brand_ids=[Brand X, Brand Y], permission_codes=["content.edit"]）|
-| **请求** | (a) PATCH `/content/assets/{asset_X}` (b) PATCH `/content/assets/{asset_Y}` |
-| **预期** | (a) 200（X 在 scoped_brand_ids）；(b) 200（Y 在 scoped_brand_ids）|
-| **执行状态** | NOT_RUN |
-
-### TAK-15: API Key 系统级接口访问
-
-| 项 | 值 |
-|---|---|
-| **前置数据** | 任何非 super_admin API Key |
-| **请求** | GET `/api/v1/audit-logs`（require_role super_admin）|
-| **源码** | api_key_service.py L135（is_super_admin=False 恒为 False）|
-| **预期** | **403** |
-| **当前行为** | ✅ **正确拦截** |
-| **覆盖边界** | C-6 |
-| **执行状态** | NOT_RUN |
-
----
-
-## 三、测试覆盖矩阵
-
-| 漏洞 | JWT 测试 | API Key 测试 | 源码位置 |
+| 漏洞 | 类型 | 缺失校验 | 影响范围 |
 |---|---|---|---|
-| KP-1 permission_codes 并集 | T1, T2, T3 | —（API Key 无此漏洞）| resolver.py L120~131 |
-| KP-2 require_permission 无 brand_id | T1, T2, T3, T4, T10 | —（API Key 无此漏洞）| dependencies.py L112~135 |
-| V-1 create_key 未调用 _resolve_requester_org | — | **TAK-1, TAK-2** | api_keys.py L87~128 vs L154 |
-| V-2 无创建者权限校验 | — | **TAK-1** | api_keys.py L87~128 |
-| 空白 permission_codes | — | **TAK-3, TAK-4** | api_key_service.py L95, L122 |
-| scoped_brand_ids 严格性 | — | **TAK-5** | api_key_service.py L113~118 |
-| revoke/expires_at 即时 | — | **TAK-10, TAK-11** | api_key_service.py L149~158 |
-| 创建者降级/删除 | — | **TAK-8, TAK-9** | ApiKey FK SET NULL |
-| RolePermission 联动 | — | **TAK-12** | api_key_service.py L121 |
-| JWT vs API Key 同品牌一致 | — | **TAK-13** | 综合 |
+| **V-1** | restricted 类型无 org 归属校验 | create_key **从未调用** `_resolve_requester_org`（revoke_key L154 调用）| 任意 JWT 用户可在**任意 org** 创建 restricted Key |
+| **V-2** | restricted 类型无品牌归属校验 | 无代码检查 scoped_brand_ids 中品牌是否属于 body.org_id，也不检查创建者是否有目标品牌 membership | 可给自己无权限的品牌创建 Key |
+| **V-3** | 无角色上限校验 | 无代码检查 role_rank(body.role_code) ≤ role_rank(creator_role) | viewer 理论上可创建 brand_manager Key |
+| **V-4** | 无权限码交集校验 | L107~112 只校验码存在，不校验创建者是否拥有 | 可授予创建者不拥有的权限码 |
+
+### 测试设计（A~E 五类 + 空白语义 + 边界 + 生命周期）
 
 ---
 
-**状态**：DESIGN_REVIEW_COMPLETE / NOT_RUN（全部 26 个测试 NOT_RUN）
-**关键新发现**：API Key **不存在** KP-1/KP-2 漏洞（比 JWT 安全得多），但存在**独立漏洞 V-1/V-2/V-3**（创建时权限校验缺失）。修复 API Key 需要**独立创建者权限校验修复**（SF-1），不属于 per-brand 隔离范畴。
+#### A 类：有 API Key 管理入口但无目标组织授权（V-1）
+
+**测试前置**：org_admin user_a 在 Org A（ctx.org_id=Org A）；无 super_admin
+
+| # | 场景 | 请求 | 预期修复后 | 当前行为 | 执行状态 |
+|---|---|---|---|---|---|
+| **TAK-1** | restricted 类型跨 org 创建 | POST create_key body.org_id=**Org B**（ctx.org_id=Org A）| **403** — V-1 修复后调 _resolve_requester_org → ctx.org_id≠requested → 拒绝 | **201**（V-1 漏洞）| NOT_RUN |
+| **TAK-2** | restricted 类型跨 org + 越权角色 | body.org_id=Org B + role_code="brand_manager" | **403** — org 归属校验先拦截 | **201** | NOT_RUN |
+
+#### B 类：有目标组织授权但无目标品牌管理权限（V-2）
+
+**测试前置**：org_admin user_a 在 Org A（ctx.org_id=Org A）；Brand Y 也属于 Org A 但 user_a 在 Y 上**无 membership**
+
+| # | 场景 | 请求 | 预期修复后 | 当前行为 | 执行状态 |
+|---|---|---|---|---|---|
+| **TAK-3** | scoped_brand_ids 包含创建者无权限的品牌 | create_key scoped_brand_ids=[Brand Y]（user_a 在 Y 无 membership）| **403** — V-2 修复后检查每个品牌 membership | **201** | NOT_RUN |
+| **TAK-4** | scoped_brand_ids 包含跨组织品牌 | scoped_brand_ids=[Brand Z]（Brand Z 属于 Org B）| **403** — V-2 修复后检查品牌归属 org_id | **201** | NOT_RUN |
+
+#### C 类：有品牌管理权限但试图创建高于自身上限的 Key（V-3）
+
+**测试前置**：brand_manager user_a 在 Brand X（resolver.brand_role(X)=brand_manager）
+
+| # | 场景 | 请求 | 预期修复后 | 当前行为 | 执行状态 |
+|---|---|---|---|---|---|
+| **TAK-5** | 创建高于品牌角色的 Key（brand_manager 试图创建 org_admin Key）| role_code="org_admin" | **403** — V-3 修复后检查 role_rank(Key) ≤ role_rank(brand_role) | **201** | NOT_RUN |
+| **TAK-6** | 创建高于全局角色的 Key（brand_manager 试图创建 super_admin Key）| role_code="super_admin" | **400** — 已被 L88~89 拒绝 | **400**（已正确拒绝）| NOT_RUN |
+
+#### D 类：试图在 permission_codes 中授予创建者不拥有的权限（V-4）
+
+**测试前置**：viewer user_a（permission_codes=["content.view", "knowledge.view"] 无 "brand.edit"）
+
+| # | 场景 | 请求 | 预期修复后 | 当前行为 | 执行状态 |
+|---|---|---|---|---|---|
+| **TAK-7** | 授予不存在的权限码 | permission_codes=["brand.hack"] | **400** — 已被 L107~112 拒绝 | **400** | NOT_RUN |
+| **TAK-8** | 授予创建者不拥有的权限码 | role_code="viewer" + permission_codes=["brand.edit"]（白名单交集：brand.edit ∩ viewer_perms = empty）| **403** — V-4 修复后检查创建者权限交集 | **201**（空交集 Key 权限为空）| NOT_RUN |
+
+#### E 类：正常授权情况下创建成功
+
+**测试前置**：org_admin user_a（在 Org A 有权限，在 Brand X 有 brand_manager membership）
+
+| # | 场景 | 请求 | 预期 | 执行状态 |
+|---|---|---|---|---|
+| **TAK-9** | restricted 创建成功 | scoped_brand_ids=[X], role_code="brand_manager" | 201 | NOT_RUN |
+| **TAK-10** | organization_all 创建成功 | ctx.org_id=Org A, role_code="viewer" | 201 | NOT_RUN |
+| **TAK-11** | restricted + 显式白名单交集 | permission_codes=["content.edit"]（brand_manager 拥有）| 201，Key 获得 content.edit | NOT_RUN |
+
+#### F 类：空白 permission_codes 语义（非安全漏洞，语义模糊）
+
+| # | 场景 | 输入 | service 层 | DB 存储 | `if record.permission_codes` | effective | 预期 | 执行状态 |
+|---|---|---|---|---|---|---|---|---|
+| **TAK-12** | 省略字段（Pydantic default_factory）| permission_codes **省略** | None | `[]` | **False（falsy）**| role_perms（全部角色权限）| 角色全部权限 | NOT_RUN |
+| **TAK-13** | 显式空数组 | permission_codes=[] | [] | `[]` | **False（falsy）**| role_perms | 角色全部权限 | NOT_RUN |
+| **TAK-14** | 显式白名单 | permission_codes=["content.edit"] | ["content.edit"] | ["content.edit"] | **True** | ["content.edit"] ∩ role_perms | 交集（防提权）| NOT_RUN |
+
+#### G 类：创建前已正确的安全边界（继续保持）
+
+| # | 场景 | 当前行为 | 验证方式 | 执行状态 |
+|---|---|---|---|---|
+| **TAK-15** | revoke 后旧凭据 → 401 | ✅ 正确（api_key_service.py L149 status != active）| 直接读 DB 验证 | NOT_RUN |
+| **TAK-16** | expires_at 边界 | ✅ 正确（api_key_service.py L151~158）| 直接读 DB 验证 | NOT_RUN |
+| **TAK-17** | scoped_brand_ids 越权其他同 org 品牌 | ✅ 正确（BrandAccessMiddleware 严格匹配）| Brand Y not in ctx.brand_ids → 403 | NOT_RUN |
+| **TAK-18** | organization_all 跨组织访问 | ✅ 正确（api_key_service.py L113~116 限制在 record.org_id）| Brand Z not in ctx.brand_ids → 403 | NOT_RUN |
+| **TAK-19** | RolePermission 修改后旧 Key effective_perms 自动变化 | ✅ 正确（每次 authenticate_db_key 查 _role_permissions）| 删 brand.view → 旧 Key 失去 brand.view | NOT_RUN |
+| **TAK-20** | API Key 系统级接口访问 | ✅ 正确（is_super_admin=False 恒为 False）| audit_logs require_role super_admin → 403 | NOT_RUN |
+
+#### H 类：创建后生命周期（业务决策）
+
+| # | 场景 | 当前行为 | 关联决策 | 执行状态 |
+|---|---|---|---|---|
+| **TAK-21** | 创建者降级后 Key 权限 | Key 保持不变（Key 是独立实体）| APIKEY-D1 | NOT_RUN |
+| **TAK-22** | 创建者删除后 Key 行为 | Key 保留（created_by SET NULL）| APIKEY-D10 | NOT_RUN |
+
+#### I 类：JWT vs API Key 同品牌一致性（修复后统一）
+
+| # | 场景 | 前置 | 修复后预期 | 执行状态 |
+|---|---|---|---|---|
+| **TAK-23** | JWT brand_manager(X)/viewer(Y) vs API Key viewer(Y) 同时请求 Y 写接口 | JWT 全局并集有 brand.edit；API Key 是 viewer_perms | JWT → **403**（per-brand 修复后 Y 是 viewer）；API Key → **403**（viewer 无 brand.edit）| NOT_RUN |
+
+#### J 类：API Key 多品牌操作
+
+| # | 场景 | 预期 | 执行状态 |
+|---|---|---|---|
+| **TAK-24** | Key（scoped_brand_ids=[X,Y], permission_codes=["content.edit"]）同时操作两个品牌 | X → 200；Y → 200（都在 scoped_brand_ids）| NOT_RUN |
+| **TAK-25** | Key（scoped_brand_ids=[X]）批量操作 X+Y | X → 200；Y → 403（BrandAccessMiddleware）| NOT_RUN |
+
+#### K 类：无 brand_id 上下文（API Key）
+
+| # | 场景 | 前置 | 预期 | 关联决策 | 执行状态 |
+|---|---|---|---|---|---|
+| **TAK-26** | organization_all Key（无 brand_id 品牌请求）| org_admin 创建 organization_all Key | fail-closed 或 org-only（取决于决策）| RBAC-D6 + APIKEY-D9 | NOT_RUN |
+| **TAK-27** | restricted Key（无 brand_id 品牌请求）| scoped_brand_ids=[X] | **403 fail-closed**（没有 brand_id 无法确定访问目标）| RBAC-D8 | NOT_RUN |
+
+---
+
+## 三、最终测试矩阵统计
+
+| 分组 | 范围 | 数量 | 全部 NOT_RUN |
+|---|---|---|---|
+| JWT 跨品牌隔离 | T1~T15 | **15** | ✅ |
+| API Key 创建者漏洞（V-1~V-4）| TAK-1~TAK-8 | 8 | ✅ |
+| API Key 创建成功（E 类）| TAK-9~TAK-11 | 3 | ✅ |
+| 空白 permission_codes（F 类）| TAK-12~TAK-14 | 3 | ✅ |
+| 已正确边界（G 类）| TAK-15~TAK-20 | 6 | ✅ |
+| 生命周期（H 类）| TAK-21~TAK-22 | 2 | ✅ |
+| JWT vs API Key 一致（I 类）| TAK-23 | 1 | ✅ |
+| 多品牌（J 类）| TAK-24~TAK-25 | 2 | ✅ |
+| 无 brand_id 上下文（K 类）| TAK-26~TAK-27 | 2 | ✅ |
+| **总计** | | **42** | ✅ 全部 NOT_RUN |
+
+---
+
+## 四、漏洞覆盖矩阵
+
+| 漏洞 | 代码位置 | 修复类型 | 测试覆盖 | 强制执行 |
+|---|---|---|---|---|
+| KP-1 permission_codes 并集 | resolver.py L120~131 | JWT per-brand 修复（require_permission）| T1, T2, T3 | 是 |
+| KP-2 require_permission 无 brand_id | dependencies.py L112~135 | require_permission 双通道 + brand_id 提取 | T1, T2, T3, T4, T10 | 是 |
+| **V-1** restricted 无 org 归属 | api_keys.py create_key vs revoke_key | create_key 加 _resolve_requester_org | **TAK-1, TAK-2** | **是（安全底线）**|
+| **V-2** 无品牌归属校验 | api_keys.py create_key | 加 scoped_brand_ids 品牌归属 + 创建者 membership | **TAK-3, TAK-4** | **是（安全底线）**|
+| **V-3** 无角色上限 | api_keys.py create_key | 加 role_rank(body.role_code) ≤ role_rank(creator_role) | **TAK-5, TAK-6** | **是（安全底线）**|
+| **V-4** 无权限码交集 | api_keys.py create_key | 加 body.permission_codes ⊆ creator_perms | **TAK-7, TAK-8** | **是（安全底线）**|
+| 空白 permission_codes 语义 | api_key_service.py L95+L122 | 文档明确（不是安全漏洞）| TAK-12~TAK-14 | —（业务语义）|
+
+---
+
+**状态**：DESIGN_REVIEW_COMPLETE / NOT_RUN（全部 42 个测试 NOT_RUN）
+**强制安全修复**：
+1. **JWT per-brand 修复**（require_permission + resolver.brand_role 已存在）
+2. **create_key 创建者权限校验**（V-1~V-4）
+
+两项修复**不依赖任何业务决策**（RBAC-D1~D8 + APIKEY-D7 等业务决策只影响"委托场景是否允许"，不影响基础校验机制）。

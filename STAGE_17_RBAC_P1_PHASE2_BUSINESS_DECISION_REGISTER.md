@@ -1,8 +1,10 @@
-# Stage 17 / RBAC P1 / Phase 2.2 — Business Decision Register (v3)
+# Stage 17 / RBAC P1 / Phase 2.3 — Business Decision Register (v4)
 
-**文档提交 HEAD**：当前待提交（本修订前 HEAD=2885896）
+**文档提交 HEAD**：当前待提交（本修订前 HEAD=8a984fd）
 **源码调查基线**：`3196152`
-**唯一权威编号源**：RBAC-D1~D8 + APIKEY-D1~D10 = 共 14 项
+**本轮修订日期**：2026-12-06
+**唯一权威编号源**：RBAC-D1~D8（8 项）+ APIKEY-D1/D2/D4/D7/D9/D10（6 项）= **共 14 项**
+**废弃编号**：APIKEY-D3/D5/D6/D8（不存在，已废弃）
 
 ---
 

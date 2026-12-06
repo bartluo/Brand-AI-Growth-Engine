@@ -1,8 +1,8 @@
-# Stage 17 / RBAC P1 / Phase 2.2 — API Key Authorization Design (v3)
+# Stage 17 / RBAC P1 / Phase 2.3 — API Key Authorization Design (v4)
 
-**文档提交 HEAD**：当前待提交（本修订前 HEAD=2885896）
+**文档提交 HEAD**：当前待提交（本修订前 HEAD=8a984fd）
 **源码调查基线**：`3196152`（所有 auth 模块最后一次有源码变化）
-**本轮修订**：v2→v3（完整安全边界 + 创建者权限漏洞 + 空白 permission_codes 语义 + CODE_CONFIRMED 证据）
+**本轮修订日期**：2026-12-06
 
 ---
 
