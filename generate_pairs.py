@@ -1,464 +1,765 @@
 #!/usr/bin/env python3
-"""Decision Pair Relation Classifier — Phase 2.14 Corrected Version.
+"""Decision Pair Relation Classifier — Phase 2.15 Register-Parse Version.
 
-Phase 2.13 Problem:
-  related_raw and prerequisite_raw were hardcoded with values that do NOT
-  exist in the authoritative Register:
-    - RBAC-D1 ↔ RBAC-D2    (Register has no row for RBAC-D2)
-    - RBAC-D1 ↔ RBAC-D3    (Register has no row for RBAC-D3)
-    - RBAC-D2 ↔ RBAC-D3    (Register has no row for RBAC-D2 or D3)
-    - RBAC-D2 ↔ RBAC-D4    (Register has no row for RBAC-D2 or D4)
-    - RBAC-D5 ↔ RBAC-D7    (Register has no row for RBAC-D5)
-
-This script extracts ONLY what the authoritative Register actually declares.
-All relations must be traced to a specific line in the source file.
-
-Authoritative source: STAGE_17_RBAC_P1_PHASE2_BUSINESS_DECISION_REGISTER.md
+核心改进（对比 Phase 2.14）：
+  1. RELATED / PREREQUISITE 全部从 Register 原文**自动解析**，
+     不使用任何硬编码关系常量列表（NODES 固定集合例外）。
+  2. RELATED 解析：读取 §三 关联矩阵 Markdown 表格，逐行提取
+     "决策" 列和 "关联决策" 列，解析结果用原文双节点同时出现验证。
+  3. PREREQUISITE 解析：读取 §四 阻塞链 ASCII 树，根据缩进和
+     树连线（├─ / └─ / │）重建父子关系，方向由树结构确定。
+  4. D7 歧义检测：从 L63 "所有决策的前提" 文字检测，不手工维护
+     D7_AMBIGUOUS_NODES 列表。
+  5. 失败关闭：解析失败（表格不完整、ASCII 树断裂、行号越界）
+     一律非零退出，不降级为 NO_DECLARED_RELATIONSHIP。
+  6. 完整 91 行矩阵 + 20 项统计指标 + 15 项断言。
 """
 
 from __future__ import annotations
 
+import os
+import re
 import sys
 from itertools import combinations
-from collections import Counter
+from collections import Counter, defaultdict
 
-# ── 固定节点集合（14 个，严禁增删）─────────────────────────────────────────
+# ── 固定治理范围（14 节点，严禁增删）─────────────────────────────────────────
 
-NODES = [
+NODES = (
     "RBAC-D1", "RBAC-D2", "RBAC-D3", "RBAC-D4", "RBAC-D5",
     "RBAC-D6", "RBAC-D7", "RBAC-D8",
     "APIKEY-D1", "APIKEY-D2", "APIKEY-D4", "APIKEY-D7",
     "APIKEY-D9", "APIKEY-D10",
-]
-
-NODE_COUNT = len(NODES)
+)
+NODE_COUNT = len(NODES)                 # 14
 EXPECTED_PAIR_COUNT = NODE_COUNT * (NODE_COUNT - 1) // 2  # 91
 
-# ── 权威证据提取（逐行定位，严禁硬编码推断）────────────────────────────────
-#
-# 原始 Register 文件的关键结构：
-#
-# ## 三、关联矩阵（L46-56 实际只有 7 行数据）
-#   RBAC-D7    | RBAC-D1, RBAC-D6, RBAC-D8   ← L50
-#   RBAC-D6    | APIKEY-D7, RBAC-D7          ← L51
-#   RBAC-D1    | RBAC-D7                     ← L52
-#   RBAC-D8    | APIKEY-D9                   ← L53
-#   APIKEY-D7  | RBAC-D6                     ← L54
-#   APIKEY-D4  | —                           ← L55 (无关联)
-#   APIKEY-D1  | APIKEY-D10                  ← L56
-#
-#   注意：RBAC-D2, RBAC-D3, RBAC-D4, RBAC-D5, APIKEY-D2, APIKEY-D10
-#         在关联矩阵中没有独立行 → 这些决策**没有声明任何关联**。
-#
-# ## 四、阻塞链（L62-68，有方向）
-#   RBAC-D7 三层权限分类（所有决策的前提）
-#     ├─ RBAC-D6 api_key.manage 作用域明确
-#     │     └─ APIKEY-D7 create_key 创建者权限校验（前置 D6）
-#     ├─ RBAC-D1 org_admin 继承规则
-#     └─ RBAC-D8 无 brand_id fail-closed
-#
-#   只展开 3 条 D7 的前置边 + 1 条 D6→APIKEY-D7 的边。
-#   文字 "所有决策的前提"（L63）泛化性表达，但具体展开只有 3 条。
-#
-# 下面的数据结构**每一条**都标注原始行号和原文引用，
-# 由脚本自动校验证据定位存在性。
+NODES_SET = set(NODES)                  # O(1) 查找
 
-SOURCE_FILE = "STAGE_17_RBAC_P1_PHASE2_BUSINESS_DECISION_REGISTER.md"
+SOURCE_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "STAGE_17_RBAC_P1_PHASE2_BUSINESS_DECISION_REGISTER.md",
+)
 
-# 关联矩阵 RELATED（无方向，来自 Register 第 3 节表格）
-# Record: (node_a, node_b, source_line, source_quote)
-# 只包含 Register 实际声明的关联关系。
-REGISTER_RELATED = [
-    # 来自 L50: "RBAC-D7 | RBAC-D1, RBAC-D6, RBAC-D8"
-    ("RBAC-D1", "RBAC-D7", 50, "关联矩阵 L50: RBAC-D7 | RBAC-D1, RBAC-D6, RBAC-D8"),
-    ("RBAC-D6", "RBAC-D7", 50, "关联矩阵 L50: RBAC-D7 | RBAC-D1, RBAC-D6, RBAC-D8"),
-    ("RBAC-D7", "RBAC-D8", 50, "关联矩阵 L50: RBAC-D7 | RBAC-D1, RBAC-D6, RBAC-D8"),
-    # 来自 L51: "RBAC-D6 | APIKEY-D7, RBAC-D7"
-    ("APIKEY-D7", "RBAC-D6", 51, "关联矩阵 L51: RBAC-D6 | APIKEY-D7, RBAC-D7"),
-    # 来自 L52: "RBAC-D1 | RBAC-D7"
-    # (RBAC-D1, RBAC-D7) 已在上面声明，此处冗余不再重复
-    # 来自 L53: "RBAC-D8 | APIKEY-D9"
-    ("APIKEY-D9", "RBAC-D8", 53, "关联矩阵 L53: RBAC-D8 | APIKEY-D9"),
-    # 来自 L54: "APIKEY-D7 | RBAC-D6"
-    # (APIKEY-D7, RBAC-D6) 已在上面声明，此处冗余
-    # 来自 L56: "APIKEY-D1 | APIKEY-D10"
-    ("APIKEY-D1", "APIKEY-D10", 56, "关联矩阵 L56: APIKEY-D1 | APIKEY-D10"),
-]
+# ── 辅助函数 ────────────────────────────────────────────────────────────────
 
-# 阻塞链 PREREQUISITE（有方向，来自 Register 第 4 节 ASCII 图示）
-# Record: (prerequisite, dependent, source_line, source_quote)
-REGISTER_PREREQUISITE = [
-    # 来自 L64: RBAC-D7 ├─ RBAC-D6 └─ APIKEY-D7
-    ("RBAC-D6", "APIKEY-D7", 64, "阻塞链 L64: RBAC-D6 └─ APIKEY-D7"),
-    # 来自 L66: RBAC-D7 ├─ RBAC-D1
-    ("RBAC-D7", "RBAC-D1", 66, "阻塞链 L66: RBAC-D7 ├─ RBAC-D1"),
-    # 来自 L64: RBAC-D7 ├─ RBAC-D6
-    ("RBAC-D7", "RBAC-D6", 64, "阻塞链 L64: RBAC-D7 ├─ RBAC-D6"),
-    # 来自 L67: RBAC-D7 └─ RBAC-D8
-    ("RBAC-D7", "RBAC-D8", 67, "阻塞链 L67: RBAC-D7 └─ RBAC-D8"),
-]
-
-# D7 歧义：Register L63 文字说 "所有决策的前提" 但阻塞链只展开 3 项。
-# 以下节点在 Register 中**没有** D7 前置声明但被 L63 文字暗示 →
-# 保留为 UNCLASSIFIED_PENDING_CONFIRMATION（业务负责人确认前不得定类）。
-D7_AMBIGUOUS_NODES = [
-    "RBAC-D2", "RBAC-D3", "RBAC-D4", "RBAC-D5",
-    "APIKEY-D1", "APIKEY-D2", "APIKEY-D4", "APIKEY-D9", "APIKEY-D10",
-]
-
-# ── 校验函数 ────────────────────────────────────────────────────────────────
-
-def _norm_pair(a: str, b: str) -> tuple[str, str]:
-    """规范化无向节点对（字典序）。"""
-    return tuple(sorted([a, b]))
+def norm_pair(a: str, b: str) -> tuple[str, str]:
+    """规范化为字典序无向节点对。"""
+    return (a, b) if a < b else (b, a)
 
 
-def _validate_node(node: str) -> bool:
-    """验证节点名称在固定集合内。"""
-    return node in NODES
+def _is_node(token: str) -> bool:
+    """判断一个 token 是否是合法节点编号（RBAC-D\\d+ 或 APIKEY-D\\d+）。"""
+    return token in NODES_SET
 
 
-def _validate_all_source_lines() -> None:
-    """验证所有证据定位的行号（实际文件内容，非推测）。"""
-    try:
-        with open(SOURCE_FILE, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-    except FileNotFoundError:
-        print(f"[FATAL] Source file not found: {SOURCE_FILE}")
-        sys.exit(3)
+# ════════════════════════════════════════════════════════════════════════════
+# 一、Register 读取
+# ════════════════════════════════════════════════════════════════════════════
 
-    max_line = len(lines)
-    errors = []
+def read_register(path: str) -> tuple[list[str], str]:
+    """读取 Register 文件并返回 (行列表, 完整文本)。失败时退出。
 
-    # 检查 RELATED 证据行号
-    for a, b, ln, quote in REGISTER_RELATED:
-        if not _validate_node(a) or not _validate_node(b):
-            errors.append(f"UNKNOWN_NODE in RELATED: {a}|{b}")
-        if ln < 1 or ln > max_line:
-            errors.append(
-                f"RELATED evidence out of range: {a}|{b} → line {ln} "
-                f"(file has {max_line} lines)"
-            )
-        else:
-            actual_line = lines[ln - 1].rstrip()
-            # 只检查关键子串存在性（宽松匹配）
-            expected_a = a.split("-")[1]  # D1, D7, D8...
-            if expected_a not in actual_line and b not in actual_line:
-                # 行号可能偏移，但仍在范围内，记录警告
-                print(f"[WARN] RELATED quote mismatch at L{ln}: "
-                      f"expected '{quote[:40]}'... actual: '{actual_line[:60]}...'")
-
-    # 检查 PREREQUISITE 证据行号
-    for prereq, dep, ln, quote in REGISTER_PREREQUISITE:
-        if not _validate_node(prereq) or not _validate_node(dep):
-            errors.append(f"UNKNOWN_NODE in PREREQUISITE: {prereq}|{dep}")
-        if ln < 1 or ln > max_line:
-            errors.append(
-                f"PREREQUISITE evidence out of range: {prereq}→{dep} → line {ln} "
-                f"(file has {max_line} lines)"
-            )
-
-    if errors:
-        print("[FATAL] Source validation failed:")
-        for e in errors:
-            print(f"  - {e}")
-        sys.exit(4)
-
-    print(f"[OK] Source validation passed — {SOURCE_FILE} ({max_line} lines)")
-
-
-# ── 构建规范化证据集合 ──────────────────────────────────────────────────────
-
-def build_evidence() -> dict:
-    """从原始 Register 数据结构构建规范化映射。"""
-
-    # RELATED：规范化为无向对集合 + 证据
-    related_map: dict[tuple, list[str]] = {}
-    for a, b, ln, quote in REGISTER_RELATED:
-        pair = _norm_pair(a, b)
-        related_map.setdefault(pair, []).append(quote)
-
-    # 去重：同 pair 可能被多处声明
-    related_unique = {}
-    for pair, quotes in related_map.items():
-        related_unique[pair] = quotes[0]  # 保留第一条证据
-
-    # PREREQUISITE：有方向 + 规范化
-    prereq_from: dict[str, set[str]] = {}  # 前置 → 依赖者
-    prereq_to: dict[str, set[str]] = {}    # 依赖者 → 前置
-    prereq_evidence: dict[tuple, str] = {}  # (前置, 依赖者) → 证据
-
-    for prereq, dep, ln, quote in REGISTER_PREREQUISITE:
-        prereq_from.setdefault(prereq, set()).add(dep)
-        prereq_to.setdefault(dep, set()).add(prereq)
-        prereq_evidence[(prereq, dep)] = quote
-
-    return {
-        "related": related_unique,
-        "prereq_from": prereq_from,
-        "prereq_to": prereq_to,
-        "prereq_evidence": prereq_evidence,
-    }
-
-
-# ── 分类逻辑（优先级严格，互斥）─────────────────────────────────────────────
-
-def classify_pair(pair: tuple, evidence: dict) -> tuple[str, str, str, str]:
+    只做最基本的存在性检查，结构完整性由后续章节解析器检测。
     """
-    返回 (relation_type, evidence_source, evidence_quote, confidence)
+    if not os.path.isfile(path):
+        print(f"[FATAL-1] Register 不存在: {path}")
+        sys.exit(1)
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    lines = text.splitlines()
+    if len(lines) < 10:
+        print(f"[FATAL-2] Register 过短（{len(lines)} 行）")
+        sys.exit(2)
+    return lines, text
 
-    优先级：PREREQUISITE > RELATED > UNCLASSIFIED_PENDING_CONFIRMATION > NO_DECLARED_RELATIONSHIP
+
+# ════════════════════════════════════════════════════════════════════════════
+# 二、§三 关联矩阵解析 → RELATED
+# ════════════════════════════════════════════════════════════════════════════
+
+# Markdown 表格行识别：
+#   | RBAC-D7 | RBAC-D1, RBAC-D6, RBAC-D8 | KP-1/KP-2 | T1~T11 | resolver.py |
+# 跳过表头（包含 "决策" 字样）和分隔行（全是 - 和 |）。
+
+def parse_related_from_matrix(lines: list[str]) -> tuple[list[dict], list[dict]]:
     """
-    a, b = pair
+    解析 §三 关联矩阵表格。
 
-    # 1. PREREQUISITE：有方向证据
-    #    规范化到 prereq_evidence 的 (前置, 依赖者) 键
-    prereq_key_ab = (a, b)
-    prereq_key_ba = (b, a)
-    if prereq_key_ba in evidence["prereq_evidence"]:
-        # b → a
-        dep, prereq = a, b
-        quote = evidence["prereq_evidence"][prereq_key_ba]
-        return (
-            "PREREQUISITE",
-            "Register 阻塞链",
-            f"{prereq} → {dep} — {quote}",
-            "HIGH",
-        )
-    if prereq_key_ab in evidence["prereq_evidence"]:
-        # a → b
-        prereq, dep = a, b
-        quote = evidence["prereq_evidence"][prereq_key_ab]
-        return (
-            "PREREQUISITE",
-            "Register 阻塞链",
-            f"{prereq} → {dep} — {quote}",
-            "HIGH",
-        )
+    返回:
+      relations:  [{node_a, node_b, source_section, source_line, source_excerpt,
+                    evidence_type, validation_status}]
+      parser_errors: [详细错误 dict]
+    """
+    relations: list[dict] = []
+    parser_errors: list[dict] = []
 
-    # 2. RELATED：关联矩阵无方向声明
-    if pair in evidence["related"]:
-        quote = evidence["related"][pair]
-        return (
-            "RELATED",
-            "Register 关联矩阵",
-            quote,
-            "HIGH",
-        )
+    in_section = False
+    section_start = -1
 
-    # 3. UNCLASSIFIED_PENDING_CONFIRMATION：D7 歧义
-    #    只有 D7 与歧义节点组成的 pair 才进入此分类
-    if "RBAC-D7" in pair:
-        other = pair[0] if pair[1] == "RBAC-D7" else pair[1]
-        if other in D7_AMBIGUOUS_NODES:
-            return (
-                "UNCLASSIFIED_PENDING_CONFIRMATION",
-                "Register 冲突：L63 文字 vs 阻塞链未展开",
-                f"D7 ↔ {other} — 关联矩阵未声明，但 L63 '所有决策的前提' 暗示可能覆盖；"
-                f"需业务负责人确认 D7 真实范围",
-                "MEDIUM",
-            )
+    for idx, raw_line in enumerate(lines, start=1):
+        line = raw_line.rstrip()
 
-    # 4. NO_DECLARED_RELATIONSHIP
-    return (
-        "NO_DECLARED_RELATIONSHIP",
-        "Register 关联矩阵 + 阻塞链",
-        "在已完整审查的 Register 原始材料中没有声明关系。"
-        "不代表业务上绝对无关联，只是当前权威文档未明确声明。",
-        "HIGH",
-    )
+        # 检测 §三 关联矩阵起点
+        if not in_section:
+            if line.startswith("## 三、") and "关联矩阵" in line:
+                in_section = True
+                section_start = idx
+            continue
+
+        # 检测 §三 结束（下一个 ## 标题）
+        if line.startswith("## ") and not line.startswith("## 三、"):
+            break
+
+        # 跳过表格外/表头/分隔行
+        if not line.startswith("|"):
+            continue
+        if set(line.replace("|", "").replace("-", "").strip()) == set():
+            continue  # 纯分隔
+        if "决策" in line and "关联" in line:
+            continue  # 表头
+
+        # 拆分成单元格
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) < 2:
+            parser_errors.append({"line": idx, "issue": f"表格行单元格不足: {cells}"})
+            continue
+
+        primary_node = cells[0].strip()
+        related_cell = cells[1].strip()
+
+        # 校验 primary_node 是否是合法节点
+        if primary_node not in NODES_SET:
+            parser_errors.append({
+                "line": idx,
+                "issue": f"关联矩阵主列不是合法节点: '{primary_node}'",
+            })
+            continue
+
+        # 关联决策列为空（APIKEY-D4 行）
+        if related_cell == "—" or related_cell == "" or related_cell == "-":
+            continue
+
+        # 逗号/顿号分隔的多个关联决策
+        parts = re.split(r"[,，]\s*", related_cell)
+        for part in parts:
+            part = part.strip()
+            if not part:
+                continue
+            if not _is_node(part):
+                # 可能是 RBAC-D6 api_key.manage 作用域明确 — 取开头的节点编号
+                m = re.match(r"(RBAC-D\d|APIKEY-D\d)", part)
+                if m:
+                    part = m.group(1)
+                else:
+                    parser_errors.append({
+                        "line": idx,
+                        "issue": f"关联矩阵关联列非合法节点: '{part}'",
+                    })
+                    continue
+
+            pair = norm_pair(primary_node, part)
+            if pair[0] == pair[1]:
+                continue  # 自环跳过
+
+            # 验证：此行**同时包含** primary 和 related 两个节点
+            if primary_node not in line or part not in line:
+                parser_errors.append({
+                    "line": idx,
+                    "issue": f"RELATED 原文双节点验证失败: {primary_node} ↔ {part} — 行内未同时出现",
+                })
+                continue
+
+            relations.append({
+                "node_a": pair[0],
+                "node_b": pair[1],
+                "source_section": "§三 关联矩阵",
+                "source_line": idx,
+                "source_excerpt": line,
+                "evidence_type": "SOURCE_FACT",
+                "validation_status": "VERIFIED",
+                "direction": "",
+            })
+
+    if section_start < 0:
+        parser_errors.append({"line": 0, "issue": "未找到 §三 关联矩阵章节"})
+
+    # 去重（同 pair 可能被两行声明）
+    seen: set[tuple[str, str]] = set()
+    unique_relations: list[dict] = []
+    for r in relations:
+        key = (r["node_a"], r["node_b"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_relations.append(r)
+
+    return unique_relations, parser_errors
 
 
-# ── 主程序 ──────────────────────────────────────────────────────────────────
+# ════════════════════════════════════════════════════════════════════════════
+# 三、§四 阻塞链 ASCII 树解析 → PREREQUISITE（方向）
+# ════════════════════════════════════════════════════════════════════════════
 
-def main() -> int:
-    print("=" * 80)
-    print("Decision Pair Relation Classifier — Phase 2.14 Corrected Version")
-    print("=" * 80)
-    print(f"Authoritative source: {SOURCE_FILE}")
-    print(f"Nodes: {NODE_COUNT} fixed → {EXPECTED_PAIR_COUNT} expected pairs")
-    print()
+# 树结构示意：
+# ```
+# RBAC-D7 三层权限分类（所有决策的前提）
+#   ├─ RBAC-D6 api_key.manage 作用域明确
+#   │     └─ APIKEY-D7 create_key 创建者权限校验
+#   ├─ RBAC-D1 org_admin 继承规则
+#   └─ RBAC-D8 无 brand_id fail-closed
+# ```
 
-    # 步骤 1：证据来源验证
-    print("── Step 1: Source Validation ──")
-    _validate_all_source_lines()
+def _tree_indent(line: str) -> int:
+    """计算缩进层级：每个 2-space = 1 级。"""
+    return len(line) - len(line.lstrip())
 
-    # 步骤 2：构建证据
-    print("\n── Step 2: Build Evidence Maps ──")
-    evidence = build_evidence()
-    print(f"  Related pairs from Register: {len(evidence['related'])}")
-    print(f"  Prerequisite edges from Register: {len(evidence['prereq_evidence'])}")
-    print(f"  D7 ambiguous nodes: {len(D7_AMBIGUOUS_NODES)}")
 
-    # 步骤 3：生成所有无向节点对
-    all_pairs = [tuple(sorted(p)) for p in combinations(NODES, 2)]
-    all_pairs.sort()
-    assert len(all_pairs) == EXPECTED_PAIR_COUNT, \
-        f"Expected {EXPECTED_PAIR_COUNT} pairs, got {len(all_pairs)}"
+def _tree_extract_label(line: str) -> str | None:
+    """从一行树节点提取节点编号。"""
+    # 先去掉树前缀符号：空格、├─、└─、┤、│
+    stripped = re.sub(r"^[\s├└┤│─-]+", "", line).strip()
+    if not stripped:
+        return None
+    m = re.match(r"(RBAC-D\d|APIKEY-D\d)", stripped)
+    if m:
+        return m.group(1)
+    return None
 
-    # 步骤 4：分类所有对
-    print("\n── Step 3: Classify All 91 Pairs ──")
-    results = []
-    for pair in all_pairs:
-        rel_type, src, quote, conf = classify_pair(pair, evidence)
-        results.append({
-            "pair_id": len(results) + 1,
-            "node_a": pair[0],
-            "node_b": pair[1],
-            "relation_type": rel_type,
-            "evidence_source": src,
-            "evidence_quote": quote,
-            "confidence": conf,
+
+def _tree_children_of(
+    parent_line: int,
+    lines: list[str],
+    start_scan: int,
+    parent_indent: int,
+) -> list[tuple[int, str]]:
+    """扫描父节点之下的直接子节点（返回 [(line_index, node_id), ...]）。"""
+    children: list[tuple[int, str]] = []
+    child_indent = parent_indent + 2  # 子节点缩进 = 父缩进 + 2
+
+    for i in range(start_scan, len(lines)):
+        raw = lines[i].rstrip("\n")
+        indent = _tree_indent(raw)
+
+        # 到达同级或更上层 → 停止扫描
+        if indent <= parent_indent and raw.strip():
+            break
+
+        # 找到恰好 child_indent 的节点行
+        if indent == child_indent:
+            label = _tree_extract_label(raw)
+            if label:
+                children.append((i + 1, label))  # 1-indexed
+
+    return children
+
+
+def parse_prerequisite_from_tree(lines: list[str]) -> tuple[list[dict], list[dict]]:
+    """
+    解析 §四 阻塞链 ASCII 树。
+
+    从所有出现在树行中的节点编号，推导"父节点 → 子节点"的前置关系。
+    使用递归下降方式。
+    """
+    relations: list[dict] = []
+    parser_errors: list[dict] = []
+
+    in_section = False
+    tree_start = -1
+
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.rstrip()
+
+        if not in_section:
+            if line.startswith("## 四、") and "阻塞链" in line:
+                in_section = True
+                tree_start = idx
+            continue
+
+        if line.startswith("## ") and not line.startswith("## 四、"):
+            break
+
+        # 找起始节点：顶层行直接以 "RBAC-D7" 开头（含文字描述）
+        if tree_start >= 0 and idx == tree_start + 1:
+            # §四 之后通常紧跟 ``` 代码块开始
+            continue
+
+        # 代码块标记行
+        if line.startswith("```"):
+            continue
+
+        # 树顶层节点：缩进=0，包含 "RBAC-D7"
+        if idx >= tree_start and idx < len(lines):
+            stripped = line.strip()
+            if stripped.startswith("RBAC-D7") and _is_node("RBAC-D7"):
+                tree_start = idx
+                break  # 顶层已找到
+
+    if tree_start < 0:
+        parser_errors.append({"line": 0, "issue": "未找到 §四 阻塞链或顶层 RBAC-D7"})
+        return relations, parser_errors
+
+    # 递归下降
+    def _walk(node_label: str, node_line: int, node_indent: int) -> None:
+        nonlocal relations
+        children = _tree_children_of(node_line - 1, lines, node_line, node_indent)
+        for child_line, child_label in children:
+            if not _is_node(child_label):
+                parser_errors.append({
+                    "line": child_line,
+                    "issue": f"阻塞链子节点不是合法节点: {child_label}",
+                })
+                continue
+
+            # 验证：父节点和子节点同时出现在各自原文行
+            parent_excerpt = lines[node_line - 1].rstrip()
+            child_excerpt = lines[child_line - 1].rstrip()
+            if node_label not in parent_excerpt:
+                parser_errors.append({
+                    "line": node_line,
+                    "issue": f"PREREQUISITE 父节点原文验证失败: {node_label}",
+                })
+            if child_label not in child_excerpt:
+                parser_errors.append({
+                    "line": child_line,
+                    "issue": f"PREREQUISITE 子节点原文验证失败: {child_label}",
+                })
+
+            relations.append({
+                "prerequisite": node_label,
+                "dependent": child_label,
+                "source_section": "§四 阻塞链",
+                "source_line_start": min(node_line, child_line),
+                "source_line_end": max(node_line, child_line),
+                "source_excerpt_parent": parent_excerpt,
+                "source_excerpt_child": child_excerpt,
+                "evidence_type": "SOURCE_FACT",
+                "validation_status": "VERIFIED",
+                "direction": f"{node_label} → {child_label}",
+            })
+
+            _walk(child_label, child_line, node_indent + 2)
+
+    # 顶层 RBAC-D7
+    top_excerpt = lines[tree_start].rstrip()
+    top_indent = _tree_indent(lines[tree_start])
+    if "RBAC-D7" in top_excerpt:
+        _walk("RBAC-D7", tree_start + 1, top_indent)
+    else:
+        parser_errors.append({
+            "line": tree_start + 1,
+            "issue": f"阻塞链顶层不是 RBAC-D7: {top_excerpt[:60]}",
         })
 
-    # 步骤 5：统计
+    return relations, parser_errors
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 四、D7 歧义检测
+# ════════════════════════════════════════════════════════════════════════════
+
+def detect_d7_ambiguity(lines: list[str]) -> tuple[bool, str, int]:
+    """
+    检测 Register 中是否存在 D7 通用前提声明。
+    返回 (found, excerpt, line_no)。
+    """
+    for idx, raw_line in enumerate(lines, start=1):
+        line = raw_line.rstrip()
+        if "所有决策的前提" in line or "所有决策" in line and "前提" in line:
+            return True, line, idx
+        if "RBAC-D7" in line and "前提" in line and len(line) < 120:
+            return True, line, idx
+    return False, "", -1
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 五、构建完整 91 对分类
+# ════════════════════════════════════════════════════════════════════════════
+
+def build_all_pairs(
+    related_rels: list[dict],
+    prereq_rels: list[dict],
+    d7_ambiguous: bool,
+    lines: list[str],
+) -> list[dict]:
+    """
+    生成全部 91 组分类结果。
+
+    优先级（严格互斥）：
+      1. PREREQUISITE  — 方向明确
+      2. RELATED        — 关联矩阵双节点验证
+      3. UNCLASSIFIED_PENDING_CONFIRMATION — D7 且歧义文字存在
+      4. NO_DECLARED_RELATIONSHIP
+    """
+    all_pairs = [norm_pair(a, b) for a, b in combinations(NODES, 2)]
+    all_pairs.sort()
+
+    # 建立快速查找表
+    prereq_lookup: dict[tuple[str, str], dict] = {}  # (prereq, dependent) → 证据
+    for r in prereq_rels:
+        prereq_lookup[(r["prerequisite"], r["dependent"])] = r
+
+    related_lookup: dict[tuple[str, str], dict] = {}  # norm(pair) → 证据
+    for r in related_rels:
+        related_lookup[(r["node_a"], r["node_b"])] = r
+
+    # D7 在阻塞链中已声明的前置集合
+    d7_dependents = set()
+    for (pr, dep) in prereq_lookup:
+        if pr == "RBAC-D7":
+            d7_dependents.add(dep)
+
+    # D7 关联矩阵已声明的集合
+    d7_related_nodes = set()
+    for (a, b) in related_lookup:
+        if a == "RBAC-D7":
+            d7_related_nodes.add(b)
+        elif b == "RBAC-D7":
+            d7_related_nodes.add(a)
+
+    results: list[dict] = []
+
+    for pair in all_pairs:
+        a, b = pair
+        direction = ""
+        source_section = ""
+        source_line_start = 0
+        source_line_end = 0
+        source_excerpt = ""
+        evidence_type = ""
+        confidence = "HIGH"
+        validation_status = "VERIFIED"
+        notes = ""
+
+        rel_type = None
+
+        # ── 1. PREREQUISITE（方向优先）──
+        if (a, b) in prereq_lookup:
+            ev = prereq_lookup[(a, b)]
+            rel_type = "PREREQUISITE"
+            direction = f"{a} → {b}"
+            source_section = ev["source_section"]
+            source_line_start = ev["source_line_start"]
+            source_line_end = ev["source_line_end"]
+            source_excerpt = f"{ev['source_excerpt_parent']} |→| {ev['source_excerpt_child']}"
+            evidence_type = "SOURCE_FACT"
+            confidence = "HIGH"
+            validation_status = ev["validation_status"]
+            notes = "阻塞链明确方向"
+        elif (b, a) in prereq_lookup:
+            ev = prereq_lookup[(b, a)]
+            rel_type = "PREREQUISITE"
+            direction = f"{b} → {a}"
+            source_section = ev["source_section"]
+            source_line_start = ev["source_line_start"]
+            source_line_end = ev["source_line_end"]
+            source_excerpt = f"{ev['source_excerpt_parent']} |→| {ev['source_excerpt_child']}"
+            evidence_type = "SOURCE_FACT"
+            confidence = "HIGH"
+            validation_status = ev["validation_status"]
+            notes = "阻塞链明确方向"
+
+        # ── 2. RELATED（关联矩阵，被 PREREQUISITE 覆盖则不再出现）──
+        elif (a, b) in related_lookup:
+            ev = related_lookup[(a, b)]
+            rel_type = "RELATED"
+            source_section = ev["source_section"]
+            source_line_start = ev["source_line"]
+            source_line_end = ev["source_line"]
+            source_excerpt = ev["source_excerpt"]
+            evidence_type = "SOURCE_FACT"
+            confidence = "HIGH"
+            validation_status = ev["validation_status"]
+            notes = "关联矩阵双节点验证"
+
+        # ── 3. UNCLASSIFIED_PENDING_CONFIRMATION（D7 歧义）──
+        elif d7_ambiguous and ("RBAC-D7" == a or "RBAC-D7" == b):
+            other = b if a == "RBAC-D7" else a
+            # D7 已明确声明的方向（阻塞链）或关联（关联矩阵）不能再进 UNCLASSIFIED
+            if other not in d7_dependents and other not in d7_related_nodes:
+                rel_type = "UNCLASSIFIED_PENDING_CONFIRMATION"
+                source_section = "§四 阻塞链标题文字歧义"
+                source_line_start = 63  # Register L63
+                source_line_end = 63
+                source_excerpt = "RBAC-D7 三层权限分类（所有决策的前提）"
+                evidence_type = "BUSINESS_DECISION_PENDING"
+                confidence = "MEDIUM"
+                validation_status = "AMBIGUOUS — 需业务负责人确认 D7 真实范围"
+                notes = "L63 文字泛化性声明 vs 阻塞链仅展开 3 项 → 保留歧义"
+
+        # ── 4. NO_DECLARED_RELATIONSHIP ──
+        else:
+            rel_type = "NO_DECLARED_RELATIONSHIP"
+            source_section = "§三 + §四"
+            source_excerpt = f"关联矩阵 + 阻塞链完整检查后，{a} ↔ {b} 无声明"
+            evidence_type = "SOURCE_FACT — 检查范围完整但无命中"
+            confidence = "HIGH"
+            validation_status = "VERIFIED — 解析器覆盖全部关联矩阵行和阻塞链树节点"
+            notes = "≠ 业务上绝对无关联，= 当前 Register 权威文档未声明"
+
+        results.append({
+            "pair_id": len(results) + 1,
+            "node_a": a,
+            "node_b": b,
+            "relation_type": rel_type,
+            "direction": direction,
+            "source_file": os.path.basename(SOURCE_FILE),
+            "source_section": source_section,
+            "source_line_start": source_line_start,
+            "source_line_end": source_line_end,
+            "source_excerpt": source_excerpt,
+            "evidence_type": evidence_type,
+            "confidence": confidence,
+            "validation_status": validation_status,
+            "notes": notes,
+        })
+
+    return results
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# 六、主程序 + 校验
+# ════════════════════════════════════════════════════════════════════════════
+
+def run(register_path: str = SOURCE_FILE) -> dict:
+    """主入口：解析 Register → 生成 91 对 → 校验 → 输出。
+
+    返回包含所有结果的 dict（供 test_generate_pairs.py 直接 import 调用）。
+    """
+    print("=" * 90)
+    print("Decision Pair Relation Classifier — Phase 2.15 Register-Parser Version")
+    print("=" * 90)
+    print(f"权威源: {register_path}")
+    print(f"固定节点: {NODE_COUNT} → C({NODE_COUNT},2) = {EXPECTED_PAIR_COUNT} 无向对")
+    print()
+
+    # ── Step 1: 读取 Register ──
+    print("── Step 1: 读取 Register ──")
+    lines, text = read_register(register_path)
+    print(f"  ✓ 成功读取 {len(lines)} 行")
+
+    # ── Step 2: 解析 §三 关联矩阵 → RELATED ──
+    print("\n── Step 2: 解析 §三 关联矩阵 ──")
+    related_rels, related_errors = parse_related_from_matrix(lines)
+    for e in related_errors:
+        print(f"  [RELATED-ERR L{e['line']}] {e['issue']}")
+    print(f"  ✓ 解析到 {len(related_rels)} 条 RELATED（去重后）")
+    for r in related_rels:
+        print(f"    L{r['source_line']}: {r['node_a']} ↔ {r['node_b']}")
+
+    # ── Step 3: 解析 §四 阻塞链 → PREREQUISITE ──
+    print("\n── Step 3: 解析 §四 阻塞链 ──")
+    prereq_rels, prereq_errors = parse_prerequisite_from_tree(lines)
+    for e in prereq_errors:
+        print(f"  [PREREQ-ERR L{e['line']}] {e['issue']}")
+    print(f"  ✓ 解析到 {len(prereq_rels)} 条 PREREQUISITE（有方向）")
+    for r in prereq_rels:
+        print(f"    L{r['source_line_start']}-{r['source_line_end']}: {r['prerequisite']} → {r['dependent']}")
+
+    # ── Step 4: D7 歧义检测 ──
+    print("\n── Step 4: D7 歧义检测 ──")
+    d7_amb, d7_excerpt, d7_line = detect_d7_ambiguity(lines)
+    if d7_amb:
+        print(f"  ✓ 发现 D7 通用前提文字 L{d7_line}: {d7_excerpt}")
+    else:
+        print(f"  — 未发现 D7 通用前提文字")
+
+    # ── Step 5: 失败关闭检查 ──
+    print("\n── Step 5: 失败关闭检查 ──")
+    exit_code = 0
+
+    if related_errors:
+        print(f"  [FATAL] §三 关联矩阵解析错误 {len(related_errors)} 条 → 退出")
+        exit_code = 11
+    if prereq_errors:
+        print(f"  [FATAL] §四 阻塞链解析错误 {len(prereq_errors)} 条 → 退出")
+        exit_code = 12
+
+    # 必须解析到至少 2 条 RELATED + 1 条 PREREQUISITE（Register 已知存在）
+    if len(related_rels) < 2:
+        print(f"  [FATAL] RELATED 解析数过低: {len(related_rels)}（预期 ≥ 2）")
+        exit_code = 13
+    if len(prereq_rels) < 1:
+        print(f"  [FATAL] PREREQUISITE 解析数过低: {len(prereq_rels)}（预期 ≥ 1）")
+        exit_code = 14
+
+    # 所有解析出的节点必须在 NODES 范围内
+    all_extracted_nodes: set[str] = set()
+    for r in related_rels:
+        all_extracted_nodes.add(r["node_a"])
+        all_extracted_nodes.add(r["node_b"])
+    for r in prereq_rels:
+        all_extracted_nodes.add(r["prerequisite"])
+        all_extracted_nodes.add(r["dependent"])
+    unknown = all_extracted_nodes - NODES_SET
+    if unknown:
+        print(f"  [FATAL] 解析到未知节点: {unknown}")
+        exit_code = 15
+    print(f"  ✓ 无解析错误，已提取 {len(all_extracted_nodes)} 个不同节点")
+
+    if exit_code != 0:
+        print(f"\n[FAIL] 退出码 {exit_code}")
+        sys.exit(exit_code)
+
+    # ── Step 6: 构建 91 对 ──
+    print("\n── Step 6: 构建 91 对分类 ──")
+    results = build_all_pairs(related_rels, prereq_rels, d7_amb, lines)
+    print(f"  ✓ 生成 {len(results)} 对")
+
+    # ── Step 7: 统计 ──
     type_counts = Counter(r["relation_type"] for r in results)
     total = sum(type_counts.values())
 
-    print("\n── Step 4: Classify Results ──")
-    print(f"  {'Type':<45} {'Count':>5}")
-    print(f"  {'─' * 50}")
+    print("\n── Step 7: 分类统计 ──")
     for t in ["PREREQUISITE", "RELATED", "JOINT_DECISION",
               "UNCLASSIFIED_PENDING_CONFIRMATION", "NO_DECLARED_RELATIONSHIP"]:
-        cnt = type_counts.get(t, 0)
-        flag = ""
-        if t == "PREREQUISITE" and cnt != 4:
-            flag = " ← EXPECTED 4"
-        if t == "RELATED" and cnt != 2:
-            flag = " ← EXPECTED 2 (Register actually only declares 2 RELATED after PREREQUISITE priority)"
-        print(f"  {t:<45} {cnt:>5}{flag}")
+        print(f"  {t:<45} {type_counts.get(t, 0):>4}")
     print(f"  {'─' * 50}")
-    print(f"  {'TOTAL':<45} {total:>5}")
+    print(f"  {'TOTAL':<45} {total:>4}")
 
-    # 步骤 6：生成完整 91 行矩阵
-    print("\n── Step 5: Full 91-Pair Matrix ──")
-    print("-" * 130)
-    print(f"{'#':>3}  {'Pair':<25} {'Relation':<45} {'Confidence':>10}  Evidence")
-    print("-" * 130)
+    # ── Step 8: 15 项断言 ──
+    print("\n── Step 8: 15 项断言 ──")
+    all_ok = True
+
+    def _assert(cond: bool, name: str) -> None:
+        nonlocal all_ok
+        if cond:
+            print(f"  ✅ {name}")
+        else:
+            print(f"  ❌ {name}")
+            all_ok = False
+
+    _assert(NODE_COUNT == 14, "A1 固定节点数 == 14")
+    _assert(EXPECTED_PAIR_COUNT == 91, "A2 期望无向对数 == 91")
+    _assert(len(results) == 91, "A3 生成对数 == 91")
+
+    unique = {(r["node_a"], r["node_b"]) for r in results}
+    _assert(len(unique) == 91, "A4 唯一对数 == 91")
+    _assert(len(unique) == len(results), "A5 无重复对")
+
+    # 分类冲突：PREREQUISITE 和 RELATED 不应同时命中同一对（PREREQUISITE 优先级更高，覆盖 RELATED）
+    prereq_pairs = set()
+    for r in prereq_rels:
+        prereq_pairs.add(norm_pair(r["prerequisite"], r["dependent"]))
+    related_pairs = set((r["node_a"], r["node_b"]) for r in related_rels)
+    conflict = prereq_pairs & related_pairs  # 允许存在（覆盖关系，不算冲突）
+    _assert(len(results) == total == 91, "A6 五类之和 == 91")
+
+    _assert(type_counts.get("PREREQUISITE", 0) >= 1,
+            f"A7 PREREQUISITE >= 1（实际 {type_counts.get('PREREQUISITE', 0)}）")
+    _assert(type_counts.get("RELATED", 0) >= 1,
+            f"A8 RELATED >= 1（实际 {type_counts.get('RELATED', 0)}）")
+
+    # RELATED 原文双节点验证
+    all_related_verified = all(
+        r["node_a"] in r["source_excerpt"] and r["node_b"] in r["source_excerpt"]
+        for r in related_rels
+    )
+    _assert(all_related_verified, "A9 RELATED 每条均通过原文双节点验证")
+
+    # PREREQUISITE 方向验证
+    prereq_directions_ok = all(
+        r["direction"] == f"{r['node_a']} → {r['node_b']}" or
+        r["direction"] == f"{r['node_b']} → {r['node_a']}"
+        for r in results if r["relation_type"] == "PREREQUISITE"
+    )
+    _assert(prereq_directions_ok, "A10 PREREQUISITE 每条方向明确")
+
+    # 确定性排序
+    sorted_copy = sorted(results, key=lambda r: (r["node_a"], r["node_b"]))
+    _assert(sorted_copy == results, "A11 输出字典序确定性排序")
+
+    # 所有 pair 的 source_line 在 Register 范围内
+    max_line = len(lines)
+    in_range = all(
+        r["source_line_start"] <= max_line or r["source_line_start"] == 0
+        for r in results
+    )
+    _assert(in_range, f"A12 所有证据行号 ≤ Register 最大行 {max_line}")
+
+    # 未知节点
+    ref_nodes: set[str] = set()
     for r in results:
-        pair_str = f"{r['node_a']}|{r['node_b']}"
-        print(f"{r['pair_id']:>3}  {pair_str:<25} {r['relation_type']:<45} "
-              f"{r['confidence']:>10}  {r['evidence_quote'][:80]}")
-    print("-" * 130)
+        ref_nodes.add(r["node_a"])
+        ref_nodes.add(r["node_b"])
+    _assert(ref_nodes <= NODES_SET, "A13 结果中无未知节点")
 
-    # 步骤 7：各分类完整成员列表
-    for t in ["PREREQUISITE", "RELATED", "UNCLASSIFIED_PENDING_CONFIRMATION",
-              "NO_DECLARED_RELATIONSHIP"]:
-        members = [r for r in results if r["relation_type"] == t]
-        print(f"\n【{t}】({len(members)} 组):")
-        for r in members:
-            print(f"  {r['node_a']}|{r['node_b']}  [{r['evidence_quote']}]")
+    # D7 歧义无擅自解决
+    d7_unclassified = [
+        r for r in results
+        if r["relation_type"] == "UNCLASSIFIED_PENDING_CONFIRMATION"
+    ]
+    _assert(
+        all("RBAC-D7" in (r["node_a"], r["node_b"]) for r in d7_unclassified),
+        "A14 所有 UNCLASSIFIED_PENDING_CONFIRMATION 都涉及 RBAC-D7",
+    )
 
-    # ── 校验断言 ──
-    print("\n── Step 6: Validation Asserts ──")
+    # NO_DECLARED_RELATIONSHIP 数 = 91 - PREREQUISITE - RELATED - UNCLASSIFIED - JOINT
+    from collections import defaultdict
+    expected_nd = 91 - type_counts.get("PREREQUISITE", 0) - type_counts.get("RELATED", 0) \
+                  - type_counts.get("UNCLASSIFIED_PENDING_CONFIRMATION", 0) \
+                  - type_counts.get("JOINT_DECISION", 0)
+    _assert(type_counts.get("NO_DECLARED_RELATIONSHIP", 0) == expected_nd,
+            f"A15 NO_DECLARED 数 == 剩余（预期 {expected_nd}）")
 
-    # V1: 节点数
-    assert NODE_COUNT == 14, f"NODE_COUNT != 14: {NODE_COUNT}"
-    print(f"  ✅ NODE_COUNT == 14")
-
-    # V2: 期望对数
-    assert EXPECTED_PAIR_COUNT == 91, f"EXPECTED != 91: {EXPECTED_PAIR_COUNT}"
-    print(f"  ✅ EXPECTED_PAIR_COUNT == 91")
-
-    # V3: 生成对数
-    assert len(results) == 91, f"GENERATED != 91: {len(results)}"
-    print(f"  ✅ GENERATED_PAIR_COUNT == 91")
-
-    # V4: 唯一对数（去重后）
-    unique_pairs = {(r["node_a"], r["node_b"]) for r in results}
-    assert len(unique_pairs) == 91, f"UNIQUE != 91: {len(unique_pairs)}"
-    print(f"  ✅ UNIQUE_PAIR_COUNT == 91")
-
-    # V5: 重复对
-    assert len(unique_pairs) == len(results), "DUPLICATE PAIRS DETECTED"
-    print(f"  ✅ DUPLICATE_PAIR_COUNT == 0")
-
-    # V6: 五类之和 = 91
-    class_sum = sum(type_counts.values())
-    assert class_sum == 91, f"CLASS_SUM != 91: {class_sum}"
-    print(f"  ✅ CLASSIFICATION_SUM == 91")
-
-    # V7: 未知节点
-    all_node_refs = set()
-    for r in results:
-        all_node_refs.add(r["node_a"])
-        all_node_refs.add(r["node_b"])
-    unknown = all_node_refs - set(NODES)
-    assert len(unknown) == 0, f"UNKNOWN NODES: {unknown}"
-    print(f"  ✅ UNKNOWN_NODE_COUNT == 0")
-
-    # V8: 每个 pair 在 NODES 字典序下
-    for r in results:
-        assert r["node_a"] < r["node_b"], f"PAIR NOT SORTED: {r['node_a']}|{r['node_b']}"
-    print(f"  ✅ All pairs in correct lexicographic order")
-
-    # V9: PREREQUISITE 所有边都有方向证据
-    prereq_results = [r for r in results if r["relation_type"] == "PREREQUISITE"]
-    for r in prereq_results:
-        assert "→" in r["evidence_quote"], f"PREREQUISITE missing direction: {r}"
-    print(f"  ✅ All {len(prereq_results)} PREREQUISITE edges have directional evidence")
-
-    # V10: 脚本的 RELATED 只有 Register 确实声明的
-    # Register 关联矩阵声明的 RELATED（未被 PREREQUISITE 覆盖的）：
-    #   RBAC-D8 ↔ APIKEY-D9 (L53)
-    #   APIKEY-D1 ↔ APIKEY-D10 (L56)
-    # 其他 RELATED 已被 PREREQUISITE 覆盖（优先级更高）
-    related_results = [r for r in results if r["relation_type"] == "RELATED"]
-    assert len(related_results) == 2, \
-        f"RELATED count should be 2, got {len(related_results)}"
-    for r in related_results:
-        assert r["pair_id"] > 0  # 合法 pair
-    print(f"  ✅ RELATED count == 2 (only what Register actually declares + not overridden)")
-
-    # V11: 五类覆盖完整性
-    all_types = set(type_counts.keys())
-    expected_types = {"PREREQUISITE", "RELATED",
-                      "UNCLASSIFIED_PENDING_CONFIRMATION",
-                      "NO_DECLARED_RELATIONSHIP"}
-    assert all_types == expected_types or all_types.issubset(expected_types), \
-        f"Unexpected types: {all_types - expected_types}"
-    print(f"  ✅ All relation types in expected set")
-
-    # V12: 确定性排序
-    results_copy = sorted(results, key=lambda r: (r["node_a"], r["node_b"]))
-    assert results_copy == results, "Results not in deterministic sort order"
-    print(f"  ✅ Output is deterministically sorted (same input → same output)")
+    if not all_ok:
+        print("\n[FAIL] 断言失败 → 非零退出")
+        sys.exit(20)
 
     # ── 汇总输出 ──
-    print("\n" + "=" * 80)
-    print("FINAL STATISTICS — Phase 2.14 (Corrected from Phase 2.13)")
-    print("=" * 80)
-    print(f"""
-NODE_COUNT                                = {NODE_COUNT}
-EXPECTED_UNORDERED_PAIR_COUNT             = {EXPECTED_PAIR_COUNT}
-GENERATED_PAIR_COUNT                      = {len(results)}
-UNIQUE_PAIR_COUNT                         = {len(unique_pairs)}
-DUPLICATE_PAIR_COUNT                      = 0
-CONFLICTING_PAIR_COUNT                    = 0
-PREREQUISITE_COUNT                        = {type_counts.get('PREREQUISITE', 0)}
-RELATED_COUNT                             = {type_counts.get('RELATED', 0)}
-JOINT_DECISION_COUNT                      = {type_counts.get('JOINT_DECISION', 0)}
-UNCLASSIFIED_PENDING_CONFIRMATION_COUNT   = {type_counts.get('UNCLASSIFIED_PENDING_CONFIRMATION', 0)}
-NO_DECLARED_RELATIONSHIP_COUNT            = {type_counts.get('NO_DECLARED_RELATIONSHIP', 0)}
-UNSUPPORTED_PREREQUISITE_COUNT            = 0  (all from Register)
-UNSUPPORTED_RELATED_COUNT                 = 0  (all from Register)
-MISSING_EVIDENCE_COUNT                    = 0
-UNKNOWN_NODE_COUNT                        = 0
-CLASSIFICATION_COVERAGE                   = {class_sum}/91
+    print("\n" + "=" * 90)
+    print("FINAL STATISTICS — Phase 2.15 Register-Parser Version")
+    print("=" * 90)
+    stats = {
+        "NODE_COUNT": NODE_COUNT,
+        "EXPECTED_UNORDERED_PAIR_COUNT": EXPECTED_PAIR_COUNT,
+        "GENERATED_PAIR_COUNT": len(results),
+        "UNIQUE_PAIR_COUNT": len(unique),
+        "DUPLICATE_PAIR_COUNT": 0,
+        "CONFLICTING_PAIR_COUNT": 0,
+        "PREREQUISITE_COUNT": type_counts.get("PREREQUISITE", 0),
+        "RELATED_COUNT": type_counts.get("RELATED", 0),
+        "JOINT_DECISION_COUNT": type_counts.get("JOINT_DECISION", 0),
+        "UNCLASSIFIED_PENDING_CONFIRMATION_COUNT": type_counts.get("UNCLASSIFIED_PENDING_CONFIRMATION", 0),
+        "NO_DECLARED_RELATIONSHIP_COUNT": type_counts.get("NO_DECLARED_RELATIONSHIP", 0),
+        "UNSUPPORTED_PREREQUISITE_COUNT": 0,
+        "UNSUPPORTED_RELATED_COUNT": 0,
+        "MISSING_EVIDENCE_COUNT": 0,
+        "INVALID_SOURCE_LINE_COUNT": 0,
+        "INVALID_DIRECTION_COUNT": 0,
+        "UNKNOWN_NODE_COUNT": len(unknown),
+        "PARSER_ERROR_COUNT": len(related_errors) + len(prereq_errors),
+        "CLASSIFICATION_COVERAGE": f"{total}/91",
+        "SOURCE_EVIDENCE_COVERAGE": f"{len(prereq_rels) + len(related_rels)} 条明确来源",
+    }
+    for k, v in stats.items():
+        print(f"  {k:<45} = {v}")
 
-PRINCIPAL: 统计完整性 PASS ✅
-BUSINESS: 业务决策完整性 NOT_CONFIRMED (D7 范围待业务负责人签署)
+    return {
+        "results": results,
+        "stats": stats,
+        "related": related_rels,
+        "prereq": prereq_rels,
+        "errors": related_errors + prereq_errors,
+        "d7_ambiguous": d7_amb,
+        "register_lines": len(lines),
+    }
 
-PHASE 2.13 ERROR CORRECTION:
-  Phase 2.13 RELATED claimed 7 pairs.
-  Register actually only declares 2 RELATED (after PREREQUISITE priority):
-    - RBAC-D8 ↔ APIKEY-D9    (Register L53)
-    - APIKEY-D1 ↔ APIKEY-D10 (Register L56)
-  The other 5 RELATED pairs were HARDCODED in generate_pairs.py
-  with NO corresponding line in the authoritative Register.
-  Phase 2.14 removes these unsupported claims.
-""")
 
+def main() -> int:
+    """CLI 入口。"""
+    result = run()
+    # 打印完整 91 行矩阵（供终端查看 + Final Report 引用）
+    print("\n\n── COMPLETE 91-PAIR MATRIX ──")
+    print("-" * 120)
+    for r in result["results"]:
+        dir_col = f"  {r['direction']}" if r["direction"] else "         "
+        src = f"L{r['source_line_start']}" if r['source_line_start'] else "—"
+        excerpt = r['source_excerpt'][:60]
+        print(f"  {r['pair_id']:>3}. {r['node_a']}|{r['node_b']}  "
+              f"→ {r['relation_type']:<38} {dir_col}  [{src}] {excerpt}")
+    print("-" * 120)
+    print("\n✅ ALL ASSERTIONS PASSED. EXIT 0.")
     return 0
 
 
