@@ -1,9 +1,9 @@
-# Stage 17 / RBAC P1 / Phase 2.4 — API Key Authorization Design (v5)
+# Stage 17 / RBAC P1 / Phase 2.5 — API Key Authorization Design (v6)
 
-**修订前 HEAD**：`6249fc97b8f1d932880a32f75aa42b38e3a85d5a`
+**修订前 HEAD**：`01057a3c41c9425301528a38289b60d5a742c75a`
 **源码调查基线**：`3196152`（auth 模块最后一次源码变化）
 **修订日期**：2026-12-06
-**核心修正**：请求阶段 vs 创建阶段风险分离；固定角色多品牌含义；强制安全不变量；organization_all fail-closed
+**核心修正**：UBP 模型只有 role_code（无 permission_codes 字段）；固定角色多品牌含义基于 RolePermission 全局；请求阶段 vs 创建阶段风险分离
 
 ---
 

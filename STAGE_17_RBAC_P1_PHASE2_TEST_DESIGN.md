@@ -1,11 +1,11 @@
-# Stage 17 / RBAC P1 / Phase 2.4 — Test Design (v5)
+# Stage 17 / RBAC P1 / Phase 2.5 — Test Design (v6)
 
-**修订前 HEAD**：`6249fc97b8f1d932880a32f75aa42b38e3a85d5a`
+**修订前 HEAD**：`01057a3c41c9425301528a38289b60d5a742c75a`
 **源码调查基线**：`3196152`（auth 模块最后一次源码变化）
 **修订日期**：2026-12-06
 **文档性质**：只读测试设计（本轮不执行任何测试）
 **测试矩阵**：T1~T15（JWT）+ TAK-1~TAK-27（API Key）= **42 项全部 NOT_RUN**
-**核心修正**：创建者权限测试全部改为**逐品牌场景**（不用全局聚合）
+**核心事实**：UserBrandPermission 模型只有 role_code（无 permission_codes 字段）— rbac.py L112~121
 
 ---
 
