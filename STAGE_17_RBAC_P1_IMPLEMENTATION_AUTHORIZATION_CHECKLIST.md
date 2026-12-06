@@ -1,9 +1,10 @@
-# Stage 17 / RBAC P1 — Implementation Authorization Checklist (Phase 2.8 重构)
+# Stage 17 / RBAC P1 — Implementation Authorization Checklist (Phase 2.9)
 
-**清单编号**：RBAC-P1-AUTH-001-R2
+**清单编号**：RBAC-P1-AUTH-001-R3
 **发布日期**：2026-12-06
-**HEAD 基线**：733000c
-**文档版本**：Phase 2.8 — 重构为 5 部分
+**HEAD 基线**：b6e3bbdadf722a02850646c28b82a0d656a9fbdf
+**文档版本**：Phase 2.9 — 8 项独立审查缺陷已修复
+**Phase 2.9 修订**：DAG 重建（7 级层次）+ V-4 Reproof 补全 + Scope 统一 6 类 + HEAD 更新
 
 ---
 
