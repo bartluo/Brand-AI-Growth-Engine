@@ -14,7 +14,7 @@
 |---|---|
 | 远程仓库 | `https://github.com/bartluo/Brand-AI-Growth-Engine.git` |
 | 分支 | master |
-| 当前 HEAD | `733000c9f84cd180b9b3ad389a56b0bf2a641fca` |
+| 当前 HEAD | `23f88e865b8694b11e47426a6e6da4b4c521ea79`（Phase 2.9） |
 | 源码调查基线 | `319615241cb33f961905653af0ec831e7060aab1`（auth 模块最后一次源码变化）|
 | 工作树状态 | 干净 |
 

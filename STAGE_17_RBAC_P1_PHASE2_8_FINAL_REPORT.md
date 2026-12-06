@@ -1,5 +1,7 @@
 # Stage 17 / RBAC P1 / Phase 2.8 — Final Report
 
+> **⚠️ Phase 2.9 修订声明（commit 23f88e8）**：本报告是 Phase 2.8 原始报告，HEAD 基线 733000c 是 Phase 2.8 真实历史。Phase 2.9 独立审查修复了 8 项缺陷（V-4 Reproof / DAG 重建 / Scope 统一 6 类 / HEAD 全量更新等），**最新完整报告请查看 `STAGE_17_RBAC_P1_PHASE2_9_FINAL_REPORT.md`**。本文件保留作为 Phase 2.8 历史证据。
+
 **HEAD 基线**：733000c
 **源码调查基线**：3196152（auth 模块最后一次源码变化）
 **修订日期**：2026-12-06
