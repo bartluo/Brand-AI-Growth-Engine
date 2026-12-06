@@ -1,9 +1,9 @@
 # Stage 17 / RBAC P1 / Phase 2.5 — API Key Authorization Design (v6)
 
-**修订前 HEAD**：`01057a3c41c9425301528a38289b60d5a742c75a`
+**修订前 HEAD**：`9dcafe87fd5e07f60c51a228a1d11ebd5ee98baa`
 **源码调查基线**：`3196152`（auth 模块最后一次源码变化）
 **修订日期**：2026-12-06
-**核心修正**：UBP 模型只有 role_code（无 permission_codes 字段）；固定角色多品牌含义基于 RolePermission 全局；请求阶段 vs 创建阶段风险分离
+**Phase 2.6 核心**：Scope 强制声明；Resource Guard 分离双检查；Session B 方案；权限子集数学证明独立于 role_rank
 
 ---
 

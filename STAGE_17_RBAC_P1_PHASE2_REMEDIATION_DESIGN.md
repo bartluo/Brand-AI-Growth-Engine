@@ -84,6 +84,9 @@ class AuthContext:
     roles_by_brand: dict[uuid.UUID, str] = field(default_factory=dict)  # bid → role_code
     per_brand_permissions: dict[uuid.UUID, set[str]] = field(default_factory=dict)  # bid → 该品牌的权限码集
 
+    # —— ★ Phase 2.6 v7 新增：路由 Scope（由 declare_scope Depends 设置）——
+    auth_scope: Literal["SYSTEM", "ORGANIZATION", "BRAND", "RESOURCE_BRAND", "USER", "PUBLIC"] | None = None
+
     def has_any_permission(self, codes: Iterable[str]) -> bool:
         return any(c in self.permission_codes for c in codes)
 
@@ -152,7 +155,7 @@ def _build_context_from_record(db: Session, record: ApiKey) -> AuthContext:
 ### require_permission 内部修改（dependencies.py 修改）
 
 ```python
-# dependencies.py L112~135 — 内部逻辑替换
+# dependencies.py L112~135 — 内部逻辑替换（Phase 2.6 v7 修正：删除"回退全局权限"）
 def require_permission(*required_perms: str):
     async def _check(request: Request):
         ctx = get_auth_context(request)
@@ -162,24 +165,95 @@ def require_permission(*required_perms: str):
         if ctx.is_super_admin:
             return True
 
-        # ★ 关键：解析目标品牌
-        target_brand = _extract_target_brand_from_request(request)
+        # ★ Phase 2.6 v7: 从 AuthContext 读取路由 Scope（由 declare_scope 前置 Depends 设置）
+        # 如果路由未声明 scope，默认按 BRAND 处理（fail-closed 安全）
+        scope = ctx.auth_scope or "BRAND"
 
-        if target_brand is not None:
-            # 有目标品牌 → 使用 per_brand_permissions
+        if scope in ("BRAND", "RESOURCE_BRAND"):
+            # BRAND / RESOURCE_BRAND scope：**必须解析目标品牌**
+            target_brand = _extract_target_brand_from_request(request)
+            if target_brand is None:
+                # ★ Phase 2.6 v7 核心修正：无 brand_id 时**不再回退全局权限**，直接 fail-closed
+                raise HTTPException(403, detail="fail-closed: 品牌级请求无法解析目标品牌")
             if target_brand not in ctx.brand_ids:
                 raise HTTPException(403, detail=f"无品牌 {target_brand} 访问权限")
             brand_perms = ctx.per_brand_permissions.get(target_brand, set())
             if not any(c in brand_perms for c in required_perms):
                 raise HTTPException(403, detail=f"品牌 {target_brand} 上缺少权限: {required_perms}")
-        else:
-            # 无目标品牌 → 使用全局权限（仅系统级/组织级路由）
-            # JWT: permission_codes 是全局并集（只用于不涉及品牌的路由）
-            # API Key: permission_codes 是交集
+
+        elif scope == "ORGANIZATION":
+            # ORGANIZATION scope：**必须解析目标 org_id**
+            target_org = _extract_target_org_from_request(request)
+            if target_org is None:
+                raise HTTPException(403, detail="fail-closed: 组织级请求无法解析目标组织")
+            if ctx.auth_type == "api_key":
+                if ctx.org_id != target_org:
+                    raise HTTPException(403, detail=f"API Key 不属于组织 {target_org}")
+            # JWT: 检查目标组织角色（不是全局 ctx.role_code）
+            jwt_org_role = _jwt_org_role(ctx.user_id, target_org) if ctx.auth_type == "jwt" else None
+            if jwt_org_role is None and not ctx.is_super_admin:
+                raise HTTPException(403, detail=f"你在组织 {target_org} 中无角色")
+            # 组织级权限：从 Resolver 取 org_roles[target_org] 对应的角色权限集合
+            org_perms = _org_scope_permissions(ctx, target_org)
+            if not any(c in org_perms for c in required_perms):
+                raise HTTPException(403, detail=f"组织 {target_org} 上缺少权限: {required_perms}")
+
+        elif scope == "SYSTEM":
+            # SYSTEM scope：**系统级权限**（super_admin 或明确系统角色）
+            if ctx.role_code != "super_admin" and "platform_admin" not in (getattr(ctx, "system_roles", None) or []):
+                raise HTTPException(403, detail="需要系统级权限")
+            # SYSTEM 权限码直接用全局 permission_codes（只包含系统级权限）
+            if not ctx.has_any_permission(list(required_perms)):
+                raise HTTPException(403, detail=f"缺少系统级权限: {required_perms}")
+
+        else:  # USER / PUBLIC
+            # USER scope：已在 require_authenticated 处理；这里仅检查显式权限
             if not ctx.has_any_permission(list(required_perms)):
                 raise HTTPException(403, detail=f"缺少权限: {required_perms}")
+
         return True
     return _check
+```
+
+### ★ Phase 2.6 v7 新增：declare_scope Depends（路由显式声明 Scope）
+
+```python
+# dependencies.py — 新增（不修改现有 require_permission 签名）
+def declare_scope(scope: Literal["SYSTEM", "ORGANIZATION", "BRAND", "RESOURCE_BRAND", "USER", "PUBLIC"]):
+    """每个受保护路由必须显式声明自己的 Scope。
+
+    用法：
+    @router.patch("/api/v1/brands/{brand_id}", dependencies=[Depends(declare_scope("BRAND"))])
+    def update_brand(...): ...
+
+    @router.post("/api/v1/rbac/roles", dependencies=[Depends(declare_scope("SYSTEM"))])
+    def create_role(...): ...
+
+    @router.patch("/api/v1/content/assets/{asset_id}",
+                  dependencies=[Depends(declare_scope("RESOURCE_BRAND"))])
+    def update_asset(...): ...
+    """
+    async def _set(request: Request, ctx: AuthContext = Depends(get_auth_context)):
+        if ctx.auth_scope is not None and ctx.auth_scope != scope:
+            # 防御：同一个请求多次声明 scope 不一致
+            raise HTTPException(400, detail=f"Scope 声明冲突: {ctx.auth_scope} vs {scope}")
+        ctx.auth_scope = scope
+    return _set
+```
+
+### _extract_target_org_from_request（ORGANIZATION scope 专用）
+
+```python
+# dependencies.py — Phase 2.6 v7 新增
+def _extract_target_org_from_request(request: Request) -> uuid.UUID | None:
+    """仅用于 ORGANIZATION scope 路由。从 path/query 提取 org_id。"""
+    for key in ("org_id", "orgId", "organization_id", "organizationId"):
+        val = request.path_params.get(key) or request.query_params.get(key)
+        if val:
+            try: return uuid.UUID(str(val))
+            except ValueError:
+                raise HTTPException(400, detail=f"组织 ID 格式错误: {val}")
+    return None  # 无法确定 → fail-closed（由 require_permission 处理）
 ```
 
 ### _extract_target_brand_from_request 真实实现（无虚构）
