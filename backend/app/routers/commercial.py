@@ -3,14 +3,43 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.auth.dependencies import require_authenticated, require_permission
+from app.auth.context import AuthContext
+from app.auth.dependencies import get_auth_context, require_authenticated, require_permission
 from app.commercial.quotas import get_brand_usage
+from app.core.config import settings
 from app.db.session import SessionLocal
-from app.models import AICallLog, Plan
+from app.models import AICallLog, Brand, Plan
 
 router = APIRouter(prefix="/api/v1", tags=["commercial"])
+
+
+def _assert_brand_access(ctx: AuthContext, brand_id: uuid.UUID, label: str) -> None:
+    """P0-03：商业数据的资源级品牌访问校验（先授权，后读取）。
+
+    permission_code 只回答"能不能看这一类数据"，不能替代"这个品牌是不是你的"。
+    JWT 必须命中授权品牌集合；API Key 必须命中其品牌作用域；super_admin 放行。
+    """
+    if not ctx.is_authenticated:
+        if settings.rbac_strict:
+            raise HTTPException(status_code=401, detail="需要认证")
+        return  # 宽松模式保留历史匿名兼容；已认证身份一律校验
+    if ctx.is_super_admin:
+        return
+    if not ctx.can_access_brand(brand_id):
+        raise HTTPException(
+            status_code=403,
+            detail=f"无权限访问品牌 {brand_id}（{label}）",
+            headers={"X-RBAC-Error": "RBAC_BRAND_ACCESS_DENIED"},
+        )
+
+
+def _assert_brand_exists(brand_id: uuid.UUID) -> None:
+    with SessionLocal() as db:
+        if db.get(Brand, brand_id) is None:
+            raise HTTPException(status_code=404, detail=f"品牌不存在: {brand_id}")
+
 
 
 @router.get("/plans", dependencies=[Depends(require_authenticated())])
@@ -36,7 +65,11 @@ async def list_plans() -> list[dict]:
 
 @router.get("/usage/{brand_id}",
             dependencies=[Depends(require_permission("report.view"))])
-async def get_usage(brand_id: uuid.UUID) -> dict:
+async def get_usage(brand_id: uuid.UUID,
+                    ctx: AuthContext = Depends(get_auth_context)) -> dict:
+    # 先完成品牌授权校验，再读取任何商业数据
+    _assert_brand_access(ctx, brand_id, "GET /usage/{brand_id}")
+    _assert_brand_exists(brand_id)
     return get_brand_usage(brand_id)
 
 
@@ -45,8 +78,13 @@ async def get_usage(brand_id: uuid.UUID) -> dict:
 async def get_ai_costs(
     brand_id: uuid.UUID,
     limit: int = Query(default=50, le=500),
+    ctx: AuthContext = Depends(get_auth_context),
 ) -> dict:
+    # 先完成品牌授权校验，再读取任何 AI 成本数据
+    _assert_brand_access(ctx, brand_id, "GET /ai-costs/{brand_id}")
     with SessionLocal() as db:
+        if db.get(Brand, brand_id) is None:
+            raise HTTPException(status_code=404, detail=f"品牌不存在: {brand_id}")
         rows = (
             db.query(AICallLog)
             .filter(AICallLog.brand_id == brand_id)

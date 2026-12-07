@@ -42,6 +42,10 @@ class TokenResponse(BaseModel):
     expires_in: int
 
 
+def _org_slug(org_name: str, org_slug: str | None) -> str:
+    return (org_slug or org_name).lower().replace(" ", "-")
+
+
 @router.post("/register")
 def register(body: RegisterRequest) -> TokenResponse:
     with SessionLocal() as db:
@@ -51,6 +55,18 @@ def register(body: RegisterRequest) -> TokenResponse:
         ).scalar_one_or_none()
         if existing:
             raise HTTPException(status_code=409, detail="username 或 email 已被注册")
+
+        # P0-01：公开注册只能创建新组织，不得加入已有组织。
+        # 未经验证的组织名/slug 不能作为组织授权凭证；slug 冲突必须在任何写入前 fail-closed。
+        if body.org_name:
+            slug = _org_slug(body.org_name, body.org_slug)
+            if db.execute(
+                select(Organization).where(Organization.slug == slug)
+            ).scalar_one_or_none() is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"组织标识 {slug} 已存在，公开注册不能加入已有组织",
+                )
 
         # 创建 User
         user = User(
@@ -63,17 +79,12 @@ def register(body: RegisterRequest) -> TokenResponse:
         db.add(user)
         db.flush()
 
-        # 创建 / 加入 Organization
+        # 创建 Organization（仅新组织）
         org = None
         if body.org_name:
-            slug = (body.org_slug or body.org_name).lower().replace(" ", "-")
-            org = db.execute(
-                select(Organization).where(Organization.slug == slug)
-            ).scalar_one_or_none()
-            if org is None:
-                org = Organization(name=body.org_name, slug=slug, status="active")
-                db.add(org)
-                db.flush()
+            org = Organization(name=body.org_name, slug=slug, status="active")
+            db.add(org)
+            db.flush()
 
             # 加 org_member，角色 org_admin
             from app.models import UserOrgMember

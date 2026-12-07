@@ -22,6 +22,8 @@ def _reset_env(monkeypatch):
     monkeypatch.setattr(settings, "rbac_strict", True)
     monkeypatch.setattr(settings, "env_api_key_full_access", False)
     monkeypatch.setattr(settings, "cors_origins_raw", "https://app.example.com")
+    # 数据库密码与运行环境解耦：本文件只验证启动策略，不依赖本地 .env 的 dev 密码
+    monkeypatch.setattr(settings, "postgres_password", "Str0ngP@ssw0rd!2026")
     yield
 
 

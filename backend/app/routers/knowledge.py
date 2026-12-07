@@ -23,11 +23,22 @@ router = APIRouter(prefix="/api/v1/knowledge", tags=["M03 知识引擎"])
 
 
 def _check_brand(ctx: AuthContext, brand_id: uuid.UUID, label: str) -> None:
-    """JWT 用户做品牌归属校验；API Key 走其作用域；宽松模式匿名跳过。"""
-    if ctx.user_id is not None and not ctx.is_super_admin:
-        if not ctx.can_access_brand(brand_id):
-            from fastapi import HTTPException
-            raise HTTPException(status_code=403, detail=f"无权限访问品牌 {brand_id}（{label}）")
+    """品牌归属校验：JWT 用户与 API Key 均按其品牌作用域判定；super_admin 放行。
+
+    P0-04：multipart/form-data 的 brand_id 无法被全局中间件提取，
+    因此上传等写操作必须在本函数中显式完成资源级品牌授权。
+    """
+    if not ctx.is_authenticated:
+        return  # 宽松模式匿名兼容由 require_permission / 中间件统一处理
+    if ctx.is_super_admin:
+        return
+    if not ctx.can_access_brand(brand_id):
+        from fastapi import HTTPException
+        raise HTTPException(
+            status_code=403,
+            detail=f"无权限访问品牌 {brand_id}（{label}）",
+            headers={"X-RBAC-Error": "RBAC_BRAND_ACCESS_DENIED"},
+        )
 
 
 @router.post("/documents", response_model=DocumentOut, status_code=202,
@@ -40,6 +51,9 @@ async def upload_document(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(get_auth_context),
 ) -> DocumentOut:
+    # P0-04：在任何文件读取 / 磁盘写入 / 数据库提交之前完成品牌授权，
+    # 不能仅依赖"品牌是否存在"，也不能依赖全局中间件解析 multipart 表单。
+    _check_brand(ctx, brand_id, "POST /knowledge/documents")
     if not db.get(Brand, brand_id):
         raise NotFoundError("品牌", str(brand_id))
     doc_type = detect_doc_type(file.filename or "")
@@ -84,7 +98,12 @@ async def upload_document(
         meta={"original_filename": file.filename, "size_bytes": len(content)},
     )
     db.add(document)
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        # 文件与数据库一致性：提交失败不留下孤儿文件
+        stored_path.unlink(missing_ok=True)
+        raise
     db.refresh(document)
 
     await enqueue_document_processing(str(document.id), brand_id=brand_id, ctx=ctx)

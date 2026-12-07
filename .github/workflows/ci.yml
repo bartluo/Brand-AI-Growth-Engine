@@ -82,9 +82,10 @@ jobs:
         working-directory: backend
         run: alembic upgrade head
 
-      - name: Run pytest (184-case baseline, JUnit report)
+      - name: Run pytest (full backend suite, JUnit report)
         working-directory: backend
         # pytest.ini 已含 addopts=-q；仅追加 JUnit 输出，不重复运行。
+        # PHASE-P0-SECURITY-CLOSURE-001：诊断脚本已移出 tests/（scripts/），collection 无错误。
         run: pytest --junitxml=pytest-report.xml
 
       - name: Upload JUnit report

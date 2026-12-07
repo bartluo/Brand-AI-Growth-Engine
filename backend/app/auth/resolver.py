@@ -36,6 +36,13 @@ ROLE_PRIORITY = {
     "viewer": 1,
 }
 
+# P0-02：租户级（org / team / brand）授权只接受这些角色。
+# super_admin 是平台级身份，只能由 users.is_super_admin 决定；
+# 历史库中任何租户级 role_code=super_admin（或未知角色）一律忽略（fail-closed）。
+TENANT_ROLE_CODES = frozenset(
+    {"org_admin", "brand_manager", "content_editor", "analyst", "viewer"}
+)
+
 
 def role_rank(code: str) -> int:
     return ROLE_PRIORITY.get(code, 0)
@@ -82,6 +89,8 @@ class ResolvedUser:
                 .where(UserOrgMember.user_id == self.user_id)
             ).all()
             for org_id, role_code in org_rows:
+                if role_code not in TENANT_ROLE_CODES:
+                    continue  # fail-closed：非法/平台级角色不得产生租户权限
                 self.org_roles[org_id] = role_code
                 self.roles.append(role_code)
                 if role_rank(role_code) >= role_rank("org_admin"):
@@ -99,6 +108,8 @@ class ResolvedUser:
                 .where(TeamMember.user_id == self.user_id)
             ).all()
             for team_id, role_code in team_rows:
+                if role_code not in TENANT_ROLE_CODES:
+                    continue  # fail-closed：非法/平台级角色不得授予品牌访问
                 self.roles.append(role_code)
                 brand_rows = db.execute(
                     select(Brand.id).where(Brand.team_id == team_id)
@@ -113,6 +124,8 @@ class ResolvedUser:
                 .where(UserBrandPermission.user_id == self.user_id)
             ).all()
             for bid, role_code in ubp_rows:
+                if role_code not in TENANT_ROLE_CODES:
+                    continue  # fail-closed：非法/平台级角色不得授予品牌访问
                 self.accessible_brand_ids.add(bid)
                 self._set_brand_role(bid, role_code)
                 self.roles.append(role_code)
@@ -169,9 +182,14 @@ class ResolvedUser:
         - 按权威 ROLE_PRIORITY 取最高优先级角色，多角色聚合时结果确定、可复现；
         - 仅采信已知角色（role_rank > 0）；未知角色 rank=0、空角色集 → 返回 None（fail-closed），
           绝不回退到 JWT 登录快照，避免降级/异常身份继承高权限。
+        - super_admin 只允许来自 users.is_super_admin（load() 早退分支）；租户角色集合中的
+          super_admin 非法残留不得成为主角色。
         """
         self.load()
-        known = [code for code in set(self.roles) if role_rank(code) > 0]
+        known = [
+            code for code in set(self.roles)
+            if role_rank(code) > 0 and (code != "super_admin" or self.is_super_admin)
+        ]
         if not known:
             return None
         return max(known, key=role_rank)

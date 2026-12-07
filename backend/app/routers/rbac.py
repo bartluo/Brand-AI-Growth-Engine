@@ -50,6 +50,26 @@ def _assert_org_access(ctx: AuthContext, org_id: uuid.UUID, action: str) -> None
         )
 
 
+# P0-02：租户级授权接口（org / team / brand）允许写入的角色白名单。
+# super_admin 是平台级身份，只能由 users.is_super_admin 决定，绝不能通过这些接口授予。
+TENANT_ROLE_CODES = frozenset(
+    {"org_admin", "brand_manager", "content_editor", "analyst", "viewer"}
+)
+
+
+def _validate_tenant_role(db, role_code: str) -> None:
+    """租户级角色写入校验：平台级角色 → 403；未知角色 → 400（fail-closed）。"""
+    if role_code == "super_admin":
+        raise HTTPException(
+            status_code=403,
+            detail="super_admin 是平台级角色，不能通过租户授权接口授予",
+        )
+    if role_code not in TENANT_ROLE_CODES:
+        raise HTTPException(status_code=400, detail=f"未知角色: {role_code}")
+    if db.query(Role).filter(Role.code == role_code).first() is None:
+        raise HTTPException(status_code=400, detail=f"角色不存在: {role_code}")
+
+
 # —— Request Models ——
 
 class OrgCreate(BaseModel):
@@ -170,10 +190,8 @@ def add_org_member(org_id: uuid.UUID, body: UserOrgRoleAdd,
         user = db.get(User, body.user_id)
         if org is None or user is None:
             raise HTTPException(status_code=404, detail="组织或用户不存在")
-        # 验证 role_code 在 roles 表里
-        role = db.execute(db.query(Role).where(Role.code == body.role_code)).scalar_one_or_none()
-        if role is None:
-            raise HTTPException(status_code=400, detail=f"未知角色: {body.role_code}")
+        # 验证 role_code 在租户角色白名单内（拒绝 super_admin / 未知角色）
+        _validate_tenant_role(db, body.role_code)
         existing = db.execute(
             db.query(UserOrgMember).where(
                 UserOrgMember.org_id == org_id, UserOrgMember.user_id == body.user_id
@@ -246,6 +264,8 @@ def add_team_member(body: TeamMemberAdd, ctx: AuthContext = Depends(get_auth_con
         if team is None or user is None:
             raise HTTPException(status_code=404, detail="团队或用户不存在")
         _assert_org_access(ctx, team.org_id, "管理团队成员")
+        # P0-02：团队角色写入同样受租户角色白名单约束
+        _validate_tenant_role(db, body.role_code)
         existing = db.execute(
             db.query(TeamMember).where(
                 TeamMember.team_id == body.team_id, TeamMember.user_id == body.user_id
@@ -291,9 +311,7 @@ def grant_brand_access(brand_id: uuid.UUID, body: UserBrandAccessAdd,
             raise HTTPException(status_code=404, detail="用户或品牌不存在")
         # 阶段16.1.1 F-04：品牌归属校验
         _assert_org_access(ctx, brand.org_id, "管理品牌成员")
-        role = db.execute(db.query(Role).where(Role.code == body.role_code)).scalar_one_or_none()
-        if role is None:
-            raise HTTPException(status_code=400, detail=f"未知角色: {body.role_code}")
+        _validate_tenant_role(db, body.role_code)
         existing = db.execute(
             db.query(UserBrandPermission).where(
                 UserBrandPermission.user_id == body.user_id,

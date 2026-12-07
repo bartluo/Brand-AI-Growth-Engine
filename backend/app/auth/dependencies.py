@@ -87,7 +87,11 @@ def require_authenticated():
 
 
 def require_role(*allowed_roles: str):
-    """依赖：要求 JWT/API Key 绑定角色在 allowed_roles 中。super_admin 自动通过。
+    """依赖：要求 JWT/API Key 绑定角色在 allowed_roles 中。
+
+    P0-02：平台超级管理员身份只认 users.is_super_admin 权威字段。
+    `require_role("super_admin")` 不得因 role_code 字符串（含历史遗留租户角色）而放行。
+    其余租户级角色语义保持不变；真实 super_admin 仍可访问所有受角色保护的端点。
 
     宽松模式匿名请求放行（兼容 dev）；strict 模式匿名 401。
     """
@@ -96,6 +100,16 @@ def require_role(*allowed_roles: str):
         if not ctx.is_authenticated:
             if settings.rbac_strict:
                 raise HTTPException(status_code=401, detail="需要认证")
+            return True
+        if "super_admin" in allowed_roles:
+            if not ctx.is_super_admin:
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        f"角色 {ctx.role_code} 无权操作（需要 {allowed_roles} 之一；"
+                        "平台超级管理员只认 is_super_admin）"
+                    ),
+                )
             return True
         if ctx.is_super_admin:
             return True
