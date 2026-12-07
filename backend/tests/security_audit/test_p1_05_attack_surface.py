@@ -255,7 +255,7 @@ def _count(model, **filters) -> int:
 # R1：POST /api/v1/content/assets/generate 跨品牌写入
 # =========================================================================== #
 def test_content_generate_cross_brand_topic_creates_asset_jwt(env) -> None:
-    """JWT 用户用他品牌 topic_id 触发生成：请求失败但 ContentAsset 已落库到受害品牌。"""
+    """P1-06 修复后回归：JWT 用他品牌 topic_id 必须 403，且无任何数据库副作用。"""
     attacker = _register(env)
     victim = _register(env)
     victim_brand = _make_brand(env, victim["org_id"], "cg-v")
@@ -268,25 +268,21 @@ def test_content_generate_cross_brand_topic_creates_asset_jwt(env) -> None:
         headers=_auth(attacker["token"]),
     )
 
-    # 越权请求当前不会返回 403；写入发生在授权判定之前（enqueue 才失败）
-    assert resp.status_code != 403, (
+    assert resp.status_code == 403, (
         f"R1 跨品牌 topic 未被资源级拦截: {resp.status_code} {resp.text}"
     )
-    after = _count(ContentAsset, brand_id=victim_brand)
-    assert after == before + 1, "R1 未复现：预期受害品牌被写入 1 条 ContentAsset"
+    assert "无权限访问品牌" in resp.text
+    assert _count(ContentAsset, brand_id=victim_brand) == before, (
+        "R1 回归失败：403 之外仍写入受害品牌 ContentAsset"
+    )
+    assert _count(ContentAsset, topic_id=topic) == 0
     with SessionLocal() as db:
-        created = db.execute(
-            select(ContentAsset).where(ContentAsset.brand_id == victim_brand)
-            .order_by(ContentAsset.created_at.desc())
-        ).scalars().first()
-        assert created is not None and str(created.topic_id) == str(topic)
-        assert created.status == "draft"
         topic_row = db.get(ContentTopic, topic)
-        assert topic_row.status == "generating", "R1 附带副作用：受害选题状态被越权修改"
+        assert topic_row.status == "planned", "R1 回归失败：拒绝后仍修改受害选题状态"
 
 
 def test_content_generate_cross_brand_topic_creates_asset_api_key(env) -> None:
-    """API Key（仅授权 A 品牌）同样可借他品牌 topic_id 写入受害品牌。"""
+    """P1-06 修复后回归：API Key（仅授权 A 品牌）用他品牌 topic_id 必须 403 且无副作用。"""
     owner = _register(env)
     victim = _register(env)
     own_brand = _make_brand(env, owner["org_id"], "ck-a")
@@ -300,12 +296,13 @@ def test_content_generate_cross_brand_topic_creates_asset_api_key(env) -> None:
         json={"topic_id": str(topic)},
         headers={"X-API-Key": plaintext},
     )
-    assert resp.status_code != 403, (
+    assert resp.status_code == 403, (
         f"R1 API Key 跨品牌 topic 未被资源级拦截: {resp.status_code} {resp.text}"
     )
-    assert _count(ContentAsset, brand_id=victim_brand) == before + 1, (
-        "R1（API Key）未复现：预期受害品牌被写入 1 条 ContentAsset"
+    assert _count(ContentAsset, brand_id=victim_brand) == before, (
+        "R1（API Key）回归失败：403 之外仍写入受害品牌 ContentAsset"
     )
+    assert _count(ContentAsset, topic_id=topic) == 0
 
 
 # =========================================================================== #

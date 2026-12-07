@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.context import AuthContext
 from app.auth.dependencies import get_auth_context, require_permission
-from app.auth.resource_guard import require_resource_brand
+from app.auth.resource_guard import assert_brand_access, require_resource_brand
 from app.content_factory.pipeline import evaluate_asset, transition_asset
 from app.content_factory.planning import score_priority
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
@@ -88,6 +88,9 @@ async def generate_asset(payload: GenerateFromTopic, db: Session = Depends(get_d
     topic = db.get(ContentTopic, payload.topic_id)
     if not topic:
         raise NotFoundError("内容选题", str(payload.topic_id))
+    # P1-06：以数据库真实 topic.brand_id 做资源级授权，必须先于任何读取/写入/入队。
+    # 越权请求不得创建 ContentAsset、不得修改 ContentTopic.status、不得触发异步任务。
+    assert_brand_access(ctx, topic.brand_id, "POST /content/assets/generate")
     existing = db.execute(
         select(ContentAsset).where(
             ContentAsset.topic_id == topic.id,
