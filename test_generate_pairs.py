@@ -1162,6 +1162,293 @@ def test_T70_canonicalization_collision_treated_as_duplicate() -> None:
 
 
 # ════════════════════════════════════════════════════════════════════════════
+# E. Phase 2.15.4 严格语法闭合（T71-T95）：锚定 / 完整行消费 / 完整盒绘字符
+# ════════════════════════════════════════════════════════════════════════════
+
+def test_T71_root_prefixed_with_junk() -> None:
+    """T71 根节点前 junk 文本 → ROOT_PREFIX_ILLEGAL（禁止整行 search 识别节点）。"""
+    tree = "junk RBAC-D1 root\n  └─ RBAC-D4 leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ROOT_PREFIX_ILLEGAL")
+    finally:
+        _cleanup(path)
+
+
+def test_T72_root_prefixed_with_prefix_word() -> None:
+    """T72 根节点前 prefix 文本 → ROOT_PREFIX_ILLEGAL。"""
+    tree = "prefix RBAC-D1 root\n  └─ RBAC-D4 leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ROOT_PREFIX_ILLEGAL")
+    finally:
+        _cleanup(path)
+
+
+def test_T73_root_prefixed_with_top_left_connector() -> None:
+    """T73 根节点行以 ┌ 开头 → ILLEGAL_CONNECTOR_TOP_LEFT，不得当作合法根。"""
+    tree = "┌─ RBAC-D1 root\n  └─ RBAC-D4 leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_CONNECTOR_TOP_LEFT")
+    finally:
+        _cleanup(path)
+
+
+def test_T74_root_line_with_branch_symbol_has_no_root() -> None:
+    """T74 首行用 ├ 冒充根 → 全树无根 → NO_ROOT。"""
+    tree = "├─ RBAC-D1 root\n  └─ RBAC-D4 leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "NO_ROOT")
+    finally:
+        _cleanup(path)
+
+
+def test_T75_child_connector_followed_by_junk() -> None:
+    """T75 连接线后插入 junk → NODE_ID_NOT_ANCHORED。"""
+    tree = "RBAC-D1 root\n  ├─ junk RBAC-D2 child\n  └─ RBAC-D4 leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "NODE_ID_NOT_ANCHORED")
+    finally:
+        _cleanup(path)
+
+
+def test_T76_child_connector_followed_by_xxx() -> None:
+    """T76 连接线后插入 xxx → NODE_ID_NOT_ANCHORED。"""
+    tree = "RBAC-D1 root\n  ├─ xxx RBAC-D2 child\n  └─ RBAC-D4 leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "NODE_ID_NOT_ANCHORED")
+    finally:
+        _cleanup(path)
+
+
+def test_T77_child_node_id_preceded_by_plain_text() -> None:
+    """T77 节点编号前插入普通文本 prefix → NODE_ID_NOT_ANCHORED。"""
+    tree = "RBAC-D1 root\n  ├─ RBAC-D2 ok\n  └─ prefix RBAC-D3 child"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "NODE_ID_NOT_ANCHORED")
+    finally:
+        _cleanup(path)
+
+
+def test_T78_child_node_id_not_at_legal_position() -> None:
+    """T78 连接线被空格打断后再给 ─/节点 → NODE_ID_NOT_ANCHORED。"""
+    tree = "RBAC-D1 root\n  ├─ RBAC-D2 ok\n  ├─ ─ RBAC-D3 notpos"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "NODE_ID_NOT_ANCHORED")
+    finally:
+        _cleanup(path)
+
+
+def test_T79_illegal_box_top_right() -> None:
+    """T79 ┐ U+2510 → ILLEGAL_CONNECTOR_TOP_RIGHT。"""
+    tree = "RBAC-D1 root\n  └┐ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_CONNECTOR_TOP_RIGHT")
+    finally:
+        _cleanup(path)
+
+
+def test_T80_illegal_box_tee_down() -> None:
+    """T80 ┬ U+252C → ILLEGAL_CONNECTOR_TEE_DOWN。"""
+    tree = "RBAC-D1 root\n  └┬ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_CONNECTOR_TEE_DOWN")
+    finally:
+        _cleanup(path)
+
+
+def test_T81_illegal_box_bottom_tee() -> None:
+    """T81 ┴ U+2534 → ILLEGAL_BOX_CHAR。"""
+    tree = "RBAC-D1 root\n  └┴ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T82_illegal_box_cross() -> None:
+    """T82 ┼ U+253C → ILLEGAL_BOX_CHAR。"""
+    tree = "RBAC-D1 root\n  └┼ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T83_illegal_box_round_top_left() -> None:
+    """T83 ╭ U+256D → ILLEGAL_BOX_CHAR。"""
+    tree = "RBAC-D1 root\n  ╭─ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T84_illegal_box_round_top_right() -> None:
+    """T84 ╮ U+256E → ILLEGAL_BOX_CHAR。"""
+    tree = "RBAC-D1 root\n  └╮ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T85_illegal_box_round_bottom_left() -> None:
+    """T85 ╰ U+2570 → ILLEGAL_BOX_CHAR。"""
+    tree = "RBAC-D1 root\n  ╰─ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T86_illegal_box_round_bottom_right() -> None:
+    """T86 ╯ U+256F → ILLEGAL_BOX_CHAR。"""
+    tree = "RBAC-D1 root\n  └╯ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T87_illegal_box_double_left() -> None:
+    """T87 ╠ U+2560 → ILLEGAL_BOX_CHAR。"""
+    tree = "RBAC-D1 root\n  ╠─ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T88_illegal_box_double_right() -> None:
+    """T88 ╣ U+2563 → ILLEGAL_BOX_CHAR。"""
+    tree = "RBAC-D1 root\n  └╣ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T89_illegal_box_double_horizontal() -> None:
+    """T89 ═ U+2550 → ILLEGAL_BOX_CHAR（不得与合法 ─ 混淆）。"""
+    tree = "RBAC-D1 root\n  ══ RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T90_illegal_box_double_vertical() -> None:
+    """T90 ║ U+2551 → ILLEGAL_BOX_CHAR（不得当作合法 │）。"""
+    tree = "RBAC-D1 root\n  ║  RBAC-D4 x"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T91_illegal_structure_char_inside_label() -> None:
+    """T91 节点标签内出现 ┼ → ILLEGAL_BOX_CHAR（标签区也不得含结构字符）。"""
+    tree = "RBAC-D1 root\n  └─ RBAC-D4 lab┼el"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "ILLEGAL_BOX_CHAR")
+    finally:
+        _cleanup(path)
+
+
+def test_T92_trailing_structure_after_label() -> None:
+    """T92 行尾多余合法结构字符 ─ → TRAILING_STRUCTURE（完整行消费）。"""
+    tree = "RBAC-D1 root\n  └─ RBAC-D4 leaf ─"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        _assert_tree_blocked(path, "TRAILING_STRUCTURE")
+    finally:
+        _cleanup(path)
+
+
+def test_T93_multiple_structure_char_combination() -> None:
+    """T93 分支符 + 非法连接符组合 → 同时命中 TOP_LEFT 与 NODE_ID_NOT_ANCHORED。"""
+    tree = "RBAC-D1 root\n  ├┌─ RBAC-D2 combo"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        errors = _assert_tree_blocked(path, "ILLEGAL_CONNECTOR_TOP_LEFT")
+        codes = _codes(errors)
+        assert "NODE_ID_NOT_ANCHORED" in codes
+        assert "MISSING_CONNECTOR" in codes
+    finally:
+        _cleanup(path)
+
+
+def test_T94_legal_chinese_label_accepted() -> None:
+    """T94 合法中文标签必须正常接受，不得被字符白名单误拒。"""
+    tree = (
+        "RBAC-D1 根节点（前提）\n"
+        "  ├─ RBAC-D2 三层权限分类（所有决策的前提）\n"
+        "  └─ RBAC-D4 末位节点"
+    )
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        relations, errors, tree_nodes = _run_tree(path)
+        assert errors == [], f"合法中文标签不应报错: {_codes(errors)}"
+        assert len(relations) == 2
+        root = next(n for n in tree_nodes if n["label"] == "RBAC-D1")
+        assert "根节点（前提）" in root["source_text"]
+        d2 = next(n for n in tree_nodes if n["label"] == "RBAC-D2")
+        assert d2["ancestor_path"] == ["RBAC-D1"]
+        assert d2["branch_type"] == "MIDDLE"
+    finally:
+        _cleanup(path)
+
+
+def test_T95_legal_multilayer_ancestor_path_accepted() -> None:
+    """T95 合法多层祖先路径必须接受，且 depth/continuation 精确。"""
+    tree = (
+        "RBAC-D1 root\n"
+        "  ├─ RBAC-D2 high\n"
+        "  │   ├─ RBAC-D3 mid\n"
+        "  │   │   └─ RBAC-D4 deep\n"
+        "  │   └─ APIKEY-D1 mid_last\n"
+        "  └─ APIKEY-D2 leaf"
+    )
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        relations, errors, tree_nodes = _run_tree(path)
+        assert errors == [], f"合法多层树不应报错: {_codes(errors)}"
+        assert len(relations) == 5
+        assert len(tree_nodes) == 6
+        deep = next(n for n in tree_nodes if n["label"] == "RBAC-D4")
+        assert deep["depth"] == 3
+        assert deep["continuation_columns"] == [2, 6]
+        assert deep["ancestor_path"] == ["RBAC-D1", "RBAC-D2", "RBAC-D3"]
+        assert deep["branch_type"] == "LAST"
+        mid_last = next(n for n in tree_nodes if n["label"] == "APIKEY-D1")
+        assert mid_last["depth"] == 2
+        assert mid_last["ancestor_path"] == ["RBAC-D1", "RBAC-D2"]
+        assert mid_last["branch_type"] == "LAST"
+    finally:
+        _cleanup(path)
+
+
+# ════════════════════════════════════════════════════════════════════════════
 # D. 纯函数单元测试（列位置分析 / 声明解析 / 循环检测）
 # ════════════════════════════════════════════════════════════════════════════
 

@@ -104,8 +104,19 @@ _ILLEGAL_CONNECTORS = {
     "┐": "ILLEGAL_CONNECTOR_TOP_RIGHT",
     "┬": "ILLEGAL_CONNECTOR_TEE_DOWN",
 }
-# 其它常见盒绘字符（非本语法允许集 {│,├,└,─}）统一归为非法盒绘字符
-_OTHER_BOX_CHARS = frozenset("┼┤┴┘━╽╿┢┪┝┥►▸▹▻")
+# Unicode 结构字符完整识别范围（Phase 2.15.4：不再依赖有限字符列表）：
+#   Box Drawing      U+2500–U+257F
+#   Block Elements   U+2580–U+259F
+#   Geometric Shapes U+25A0–U+25FF
+_STRUCTURE_RANGES = ((0x2500, 0x257F), (0x2580, 0x259F), (0x25A0, 0x25FF))
+
+
+def _is_structure_char(ch: str) -> bool:
+    """白名单 {│,├,└,─} 之外的任何盒绘/结构字符都判定为非法结构字符。"""
+    if ch in _LEGAL_TREE_CHARS:
+        return False
+    code = ord(ch)
+    return any(lo <= code <= hi for lo, hi in _STRUCTURE_RANGES)
 
 # ── 退出码（失败关闭，每个失败域固定、可被测试精确断言） ─────────────────────
 EXIT_REGISTER_MISSING = 1
@@ -518,7 +529,7 @@ def _analyze_tree_line(content: str) -> dict:
             connector_cols.add(col)
         elif ch in _ILLEGAL_CONNECTORS:
             illegal_connector_hits.append((col, ch, _ILLEGAL_CONNECTORS[ch]))
-        elif ch in _OTHER_BOX_CHARS:
+        elif _is_structure_char(ch):
             illegal_box_hits.append((col, ch))
 
     node_match = _NODE_ID_RE.search(content)
@@ -540,6 +551,144 @@ def _analyze_tree_line(content: str) -> dict:
         "node_match": node_match,
         "prefix_ok": prefix_ok,
     }
+
+
+def _parse_tree_line_strict(content: str) -> dict:
+    """严格单行语法解析（Phase 2.15.4，实现服从 TREE_GRAMMAR_SPEC.md）。
+
+    产生式：
+      ROOT  := SP* NODE_ID ( SP+ LABEL )? SP*
+      CHILD := PREFIX BRANCH CONNECTOR SP* NODE_ID ( SP+ LABEL )? SP*
+               PREFIX := ( SP | │ )*      BRANCH := ├|└      CONNECTOR := ─+
+
+    与 Phase 2.15.3 的关键差异：
+      - NODE_ID 必须从语法指定列**锚定**匹配，禁止整行 search；
+      - 连接线与 NODE_ID 之间只允许空格，插入任何其他字符即拒绝；
+      - 结构字符用 Unicode 区间完整识别（不依赖有限列表）；
+      - NODE_ID/LABEL 区残留白名单结构字符 → TRAILING_STRUCTURE（完整行消费）。
+
+    返回字段：
+      kind                 ROOT / CHILD / INVALID
+      node_id, node_start_col, label
+      branch_column, branch_char, branch_type, continuation_columns, connector_end
+      errors               [{"code", "issue"}] 行内错误（失败关闭）
+    """
+    result: dict = {
+        "kind": "INVALID",
+        "node_id": None,
+        "node_start_col": None,
+        "label": "",
+        "branch_column": None,
+        "branch_char": None,
+        "branch_type": None,
+        "continuation_columns": set(),
+        "connector_end": None,
+        "errors": [],
+    }
+    errs: list[dict] = result["errors"]
+
+    # ── 0) 结构字符完整扫描（白名单之外一律非法） ──
+    for col, ch in enumerate(content):
+        if ch in _ILLEGAL_CONNECTORS:
+            errs.append({"code": _ILLEGAL_CONNECTORS[ch],
+                         "issue": f"非法连接符 {ch!r} 出现在列 {col}: {content!r}"})
+        elif _is_structure_char(ch):
+            errs.append({"code": "ILLEGAL_BOX_CHAR",
+                         "issue": f"非法盒绘字符 {ch!r} 出现在列 {col}: {content!r}"})
+
+    branch_cols = [i for i, ch in enumerate(content) if ch in _BRANCH_CHARS]
+
+    # ════════════════════════════════════════════════════════════════════════
+    # ROOT 分支：整行不含 ├/└
+    # ════════════════════════════════════════════════════════════════════════
+    if not branch_cols:
+        result["kind"] = "ROOT"
+        lead_spaces = len(content) - len(content.lstrip(" "))
+        # R2 根行出现祖先延续符
+        cont_cols = {i for i, ch in enumerate(content) if ch == _CONTINUATION_CHAR}
+        if cont_cols:
+            result["continuation_columns"] = cont_cols
+            errs.append({"code": "ROOT_WITH_STRUCTURE",
+                         "issue": f"根节点行出现祖先延续符 │ 于列 {sorted(cont_cols)}: {content!r}"})
+
+        # R1/R5 根节点编号必须锚定在首个非空格列（禁止 junk/prefix 等前置文本）
+        m = _NODE_ID_RE.match(content, lead_spaces)
+        if m is None:
+            errs.append({"code": "ROOT_PREFIX_ILLEGAL",
+                         "issue": f"根节点编号未从合法列位置开始: {content!r}"})
+            return result
+        result["node_id"] = m.group(1)
+        result["node_start_col"] = lead_spaces
+        rest = content[m.end():]
+        if rest.strip():
+            if not rest[0].isspace():
+                errs.append({"code": "NODE_ID_NOT_SEPARATED",
+                             "issue": f"节点 {m.group(1)} 编号后缺少空白分隔: {content!r}"})
+            result["label"] = rest.strip()
+        # R4/R5 标签区不得残留结构字符（完整行消费）
+        for col, ch in enumerate(rest):
+            if ch in _LEGAL_TREE_CHARS:
+                errs.append({"code": "TRAILING_STRUCTURE",
+                             "issue": f"节点 {m.group(1)} 标签区残留结构字符 {ch!r}: {content!r}"})
+                break
+        return result
+
+    # ════════════════════════════════════════════════════════════════════════
+    # CHILD 分支：PREFIX BRANCH CONNECTOR SP* NODE_ID
+    # ════════════════════════════════════════════════════════════════════════
+    result["kind"] = "CHILD"
+    branch_col = branch_cols[0]
+    result["branch_column"] = branch_col
+    result["branch_char"] = content[branch_col]
+    result["branch_type"] = "LAST" if content[branch_col] == "└" else "MIDDLE"
+
+    # C1 PREFIX 只允许空格与 │
+    cont_cols: set[int] = set()
+    for col, ch in enumerate(content[:branch_col]):
+        if ch == " ":
+            continue
+        if ch == _CONTINUATION_CHAR:
+            cont_cols.add(col)
+            continue
+        errs.append({"code": "ILLEGAL_PREFIX_CHAR",
+                     "issue": f"分支符(列 {branch_col})之前存在非法字符 {ch!r} 于列 {col}: {content!r}"})
+        break
+    result["continuation_columns"] = cont_cols
+
+    # C2 CONNECTOR 紧接 BRANCH
+    pos = branch_col + 1
+    if pos >= len(content) or content[pos] != _CONNECTOR_CHAR:
+        actual = content[pos] if pos < len(content) else "<行尾>"
+        errs.append({"code": "MISSING_CONNECTOR",
+                     "issue": f"分支符 {content[branch_col]!r} 后缺少 ─，实际为 {actual!r}: {content!r}"})
+    else:
+        while pos < len(content) and content[pos] == _CONNECTOR_CHAR:
+            pos += 1
+    # C3 CONNECTOR 之后只允许空格，然后 NODE_ID 必须恰好从此列开始
+    while pos < len(content) and content[pos] == " ":
+        pos += 1
+    result["connector_end"] = pos
+
+    m = _NODE_ID_RE.match(content, pos)
+    if m is None:
+        errs.append({"code": "NODE_ID_NOT_ANCHORED",
+                     "issue": (f"节点编号未出现在分支连接线后的合法位置（列 {pos}）: {content!r}")})
+        return result
+    result["node_id"] = m.group(1)
+    result["node_start_col"] = pos
+    rest = content[m.end():]
+    if rest.strip():
+        if not rest[0].isspace():
+            errs.append({"code": "NODE_ID_NOT_SEPARATED",
+                         "issue": f"节点 {m.group(1)} 编号后缺少空白分隔: {content!r}"})
+        result["label"] = rest.strip()
+    # C5 标签区不得残留白名单结构字符（完整行消费）
+    for ch in rest:
+        if ch in _LEGAL_TREE_CHARS:
+            errs.append({"code": "TRAILING_STRUCTURE",
+                         "issue": f"节点 {m.group(1)} 标签区残留结构字符 {ch!r}: {content!r}"})
+            break
+    return result
 
 
 def detect_parent_cycle(parent_map: dict[str, str | None]) -> list[str] | None:
@@ -594,22 +743,24 @@ def parse_prerequisite_from_tree(lines: list[str]) -> tuple[list[dict], list[dic
     max_depth = 0
 
     for seq, (line_no, content) in enumerate(tree_lines):
-        ana = _analyze_tree_line(content)
+        st = _parse_tree_line_strict(content)
 
-        # 非法连接符（T43/T44/T45）— 独立、优先识别
-        for col, ch, code in ana["illegal_connector_hits"]:
-            errors.append({"line": line_no, "code": code,
-                           "issue": f"非法连接符 {ch!r} 出现在列 {col}: {content!r}"})
-        for col, ch in ana["illegal_box_hits"]:
-            errors.append({"line": line_no, "code": "ILLEGAL_BOX_CHAR",
-                           "issue": f"非法盒绘字符 {ch!r} 出现在列 {col}: {content!r}"})
+        # 行内结构错误（完整行消费 / 锚定 / 白名单）——失败关闭
+        for e in st["errors"]:
+            errors.append({"line": line_no, "code": e["code"], "issue": e["issue"]})
 
-        # 节点编号
-        if ana["node_match"] is None:
+        # T46 一行多个分支符
+        line_branch_cols = [i for i, ch in enumerate(content) if ch in _BRANCH_CHARS]
+        if len(line_branch_cols) > 1:
+            errors.append({"line": line_no, "code": "MULTIPLE_BRANCH_SYMBOLS",
+                           "issue": f"节点行出现多个分支符号于列 {line_branch_cols}: {content!r}"})
+
+        # 节点编号（严格锚定，禁止全行 search）
+        label = st["node_id"]
+        if label is None:
             errors.append({"line": line_no, "code": "NODE_UNRECOGNIZED",
-                           "issue": f"无法识别节点编号: {content[:60]!r}"})
+                           "issue": f"无法在合法位置识别节点编号: {content[:60]!r}"})
             continue
-        label = ana["node_match"].group(1)
         if label not in NODES_SET:
             errors.append({"line": line_no, "code": "TREE_UNKNOWN_NODE",
                            "issue": f"树节点不在动态节点集合中: {label}"})
@@ -622,42 +773,19 @@ def parse_prerequisite_from_tree(lines: list[str]) -> tuple[list[dict], list[dic
             continue
         seen_labels[label] = seq
 
-        branch_cols = ana["branch_columns"]
-        continuation = ana["continuation_columns"]
+        continuation = st["continuation_columns"]
 
-        # 根候选：无任何分支符
-        if not branch_cols:
-            # T48 根节点前存在非法结构符号 / 根行带竖线
-            if continuation:
-                errors.append({"line": line_no, "code": "ROOT_WITH_STRUCTURE",
-                               "issue": f"根节点 {label} 行出现祖先延续符 │ 于列 {sorted(continuation)}"})
-            if not ana["prefix_ok"]:
-                errors.append({"line": line_no, "code": "ROOT_PREFIX_ILLEGAL",
-                               "issue": f"根节点 {label} 行首存在非法结构字符"})
+        # ── 根节点（无分支符） ──
+        if st["kind"] == "ROOT":
             raw_nodes.append({
                 "seq": seq, "line_no": line_no, "content": content, "label": label,
                 "is_root": True, "branch_column": None, "continuation_columns": set(),
-                "branch_type": "ROOT", "ana": ana,
+                "branch_type": "ROOT",
             })
             continue
 
-        # 非根节点校验
-        # T46 多个分支符号
-        if len(branch_cols) > 1:
-            errors.append({"line": line_no, "code": "MULTIPLE_BRANCH_SYMBOLS",
-                           "issue": f"节点 {label} 行出现多个分支符号于列 {branch_cols}"})
-        branch_column = branch_cols[0]
-
-        # T48 分支符前缀只能是 空格/│
-        if not ana["prefix_ok"]:
-            errors.append({"line": line_no, "code": "ILLEGAL_PREFIX_CHAR",
-                           "issue": f"节点 {label} 分支符(列 {branch_column})之前存在非法字符"})
-
-        # T47 分支符号缺少连接线（紧邻字符必须是 ─）
-        if branch_column + 1 >= len(content) or content[branch_column + 1] != _CONNECTOR_CHAR:
-            actual = content[branch_column + 1] if branch_column + 1 < len(content) else "<行尾>"
-            errors.append({"line": line_no, "code": "MISSING_CONNECTOR",
-                           "issue": f"节点 {label} 分支符 {content[branch_column]!r} 后缺少 ─，实际为 {actual!r}"})
+        # ── 非根节点 ──
+        branch_column = st["branch_column"]
 
         # 深度由延续列数量驱动（G1）：depth = |continuation_columns| + 1
         depth = len(continuation) + 1
@@ -679,12 +807,11 @@ def parse_prerequisite_from_tree(lines: list[str]) -> tuple[list[dict], list[dic
                            "issue": f"节点 {label} 非法层级跳跃至 depth {depth}（当前最大 {max_depth}）"})
         max_depth = max(max_depth, depth)
 
-        branch_type = "LAST" if content[branch_column] == "└" else "MIDDLE"
         raw_nodes.append({
             "seq": seq, "line_no": line_no, "content": content, "label": label,
             "is_root": False, "branch_column": branch_column,
             "continuation_columns": set(continuation),
-            "branch_type": branch_type, "depth": depth, "ana": ana,
+            "branch_type": st["branch_type"], "depth": depth,
         })
 
     # ── 第二遍：多根 / 无根（T53） ──
