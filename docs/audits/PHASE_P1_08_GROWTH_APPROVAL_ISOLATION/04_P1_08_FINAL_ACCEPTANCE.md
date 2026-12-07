@@ -2,7 +2,8 @@
 
 **授权基线：** `501744deafd0a80251f50eb7734dcaf9ef8238f5`
 **代码提交：** `29a3b4c51c62fe4aba525a4755b46e05623379fb`
-**CI（代码提交）：** run `47806351709`，head_sha `29a3b4c51c62fe4aba525a4755b46e05623379fb`，三 Job success
+**报告提交：** `37673745a15ddef175a76094cd09f055b166f844`
+**CI：** 代码提交 run `47806351709`、报告提交 run `47807160817`，三 Job 均 success（详见第 4 节）
 
 ---
 
@@ -28,7 +29,7 @@
 | 16 | Growth / M13 回归 | **是** | **27 passed** |
 | 17 | 全量 pytest | **是** | **363 passed in 129.52s** |
 | 18 | pytest collection | **是** | **363 tests collected in 0.84s，0 error** |
-| 19 | CI 三 Job | **是** | Database Migrations / Frontend Checks / Backend Tests 全部 success |
+| 19 | CI 三 Job | **是** | 代码提交与报告提交两次 CI 均为 success，见第 4 节 |
 | 20 | 是否存在未关闭事项 | **有，均不在本阶段授权内** | 见第 3 节 |
 
 ## 2. 修复前后对照
@@ -54,7 +55,18 @@
 - RLS、P3 观察项、P1-09 / P1-10 未启动；
 - 未修改 `resource_guard.py` / AuthContext / 中间件 / API Key / 模型 / Worker / 前端。
 
-## 4. 验收结论
+## 4. CI 证据（双提交）
+
+| 提交类型 | 完整 SHA | Run ID | head_sha | Backend Tests | Database Migrations | Frontend Checks |
+|---|---|---|---|---|---|---|
+| 代码提交 | `29a3b4c51c62fe4aba525a4755b46e05623379fb` | `47806351709` | `29a3b4c51c62fe4aba525a4755b46e05623379fb` | success | success | success |
+| 报告提交 | `37673745a15ddef175a76094cd09f055b166f844` | `47807160817` | `37673745a15ddef175a76094cd09f055b166f844` | success | success | success |
+
+两次 CI 的 `head_sha` 均与各自提交 SHA 完全一致；两次运行的
+Backend Tests (pytest)、Database Migrations (Alembic + pgvector)、
+Frontend Checks (tsc + Next build) 三个 Job 均为 success。
+
+## 5. 验收结论
 
 P1-05-R4 已闭环：Growth 审批记录必须与数据库真实任务的品牌、任务、动作一致才能创建、
 审核与执行；执行器在任何状态变更、日志写入、工具调用与外部副作用之前完成最终审批校验；

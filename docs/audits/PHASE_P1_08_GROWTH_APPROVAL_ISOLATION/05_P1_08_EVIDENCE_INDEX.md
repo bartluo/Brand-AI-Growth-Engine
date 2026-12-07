@@ -3,8 +3,8 @@
 **授权基线：** `501744deafd0a80251f50eb7734dcaf9ef8238f5`
 **代码提交：** `29a3b4c51c62fe4aba525a4755b46e05623379fb`
 **代码提交信息：** `fix(security): bind growth approvals to task tenant and action`
+**报告提交：** `37673745a15ddef175a76094cd09f055b166f844`
 **报告提交信息：** `docs(security): record P1-08 growth approval isolation closure`
-（本目录所在提交；推送后的完整 SHA 与对应 CI 结果在交付说明中记录）
 
 ---
 
@@ -52,17 +52,16 @@
 | `pytest --collect-only -q` | **363 tests collected in 0.84s，0 error** |
 | `pytest tests/security_audit/test_p1_05_attack_surface.py tests/test_p1_08_growth_approval_tenant_isolation.py`（复核） | **18 passed in 11.57s** |
 
-## 4. CI 证据（代码提交）
+## 4. CI 证据（双提交）
 
-| 项 | 值 |
-|---|---|
-| Workflow | `CI` |
-| Run ID | **`47806351709`** |
-| `head_sha` | `29a3b4c51c62fe4aba525a4755b46e05623379fb`（与代码提交一致） |
-| 总体 | **success** |
-| Database Migrations (Alembic + pgvector) | **success** |
-| Frontend Checks (tsc + Next build) | **success** |
-| Backend Tests (pytest) | **success** |
+| 提交类型 | 完整 SHA | Run ID | head_sha | Backend Tests | Database Migrations | Frontend Checks |
+|---|---|---|---|---|---|---|
+| 代码提交 | `29a3b4c51c62fe4aba525a4755b46e05623379fb` | `47806351709` | `29a3b4c51c62fe4aba525a4755b46e05623379fb` | success | success | success |
+| 报告提交 | `37673745a15ddef175a76094cd09f055b166f844` | `47807160817` | `37673745a15ddef175a76094cd09f055b166f844` | success | success | success |
+
+两次 CI 的 `head_sha` 均与各自提交 SHA 完全一致；两次运行的
+Backend Tests (pytest)、Database Migrations (Alembic + pgvector)、
+Frontend Checks (tsc + Next build) 三个 Job 均为 success。
 
 ## 5. 报告交付物
 
