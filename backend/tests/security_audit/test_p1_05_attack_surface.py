@@ -309,7 +309,7 @@ def test_content_generate_cross_brand_topic_creates_asset_api_key(env) -> None:
 # R2：POST /api/v1/rbac/brands/{path_brand}/members body/path 品牌不一致
 # =========================================================================== #
 def test_rbac_grant_brand_member_body_path_mismatch_escalates(env) -> None:
-    """攻击者仅拥有品牌 A：body.brand_id=A 骗过中间件，path 指向 B 完成自我授权。"""
+    """P1-07 修复后回归：body/path 品牌不一致必须 422，且不得产生任何授权。"""
     owner = _register(env)
     brand_a = _make_brand(env, owner["org_id"], "rg-a")
     brand_b = _make_brand(env, owner["org_id"], "rg-b")
@@ -328,18 +328,15 @@ def test_rbac_grant_brand_member_body_path_mismatch_escalates(env) -> None:
         },
         headers=_auth(attacker["token"]),
     )
-    assert resp.status_code == 200, (
-        f"R2 未复现：预期 body/path 不一致时仍执行授权，实际 {resp.status_code} {resp.text}"
+    assert resp.status_code == 422, (
+        f"R2 回归失败：body/path 品牌不一致未被拒绝，实际 {resp.status_code} {resp.text}"
     )
-    assert _count(UserBrandPermission, user_id=attacker["user_id"], brand_id=brand_b) == 1, (
-        "R2 未复现：预期攻击者获得品牌 B 的 UserBrandPermission"
+    assert _count(UserBrandPermission, user_id=attacker["user_id"], brand_id=brand_b) == 0, (
+        "R2 回归失败：拒绝后仍写入品牌 B 的 UserBrandPermission"
     )
 
-    # 自我授权后立即取得品牌 B 的访问能力（Resolver 实时查库）
     after = client.get(f"/api/v1/brands/{brand_b}", headers=_auth(attacker["token"]))
-    assert after.status_code == 200, (
-        f"R2 提权链未闭合成访问：授权后仍无法访问品牌 B（{after.status_code}）"
-    )
+    assert after.status_code == 403, "R2 回归失败：攻击者仍取得品牌 B 访问能力"
 
 
 def test_rbac_grant_own_brand_positive_control(env) -> None:
@@ -360,7 +357,7 @@ def test_rbac_grant_own_brand_positive_control(env) -> None:
 # R3：DELETE /api/v1/rbac/brands/{brand}/members/{user} 跨品牌撤销
 # =========================================================================== #
 def test_rbac_revoke_brand_member_cross_brand(env) -> None:
-    """拥有品牌 A 管理权的用户可撤销同组织品牌 B 的成员授权（破坏性跨品牌写入）。"""
+    """P1-07 修复后回归：跨品牌撤销必须 403，受害用户权限与访问能力保持不变。"""
     owner = _register(env)
     brand_a = _make_brand(env, owner["org_id"], "rv-a")
     brand_b = _make_brand(env, owner["org_id"], "rv-b")
@@ -373,17 +370,17 @@ def test_rbac_revoke_brand_member_cross_brand(env) -> None:
         f"/api/v1/rbac/brands/{brand_b}/members/{victim['user_id']}",
         headers=_auth(attacker["token"]),
     )
-    assert resp.status_code == 200, (
-        f"R3 请求语义与预期不符: {resp.status_code} {resp.text}"
+    assert resp.status_code == 403, (
+        f"R3 回归失败：跨品牌撤销未被拒绝，实际 {resp.status_code} {resp.text}"
     )
-    assert _count(UserBrandPermission, user_id=victim["user_id"], brand_id=brand_b) == 0, (
-        "R3 未复现：预期同组织品牌 B 的成员授权被越权删除"
+    assert _count(UserBrandPermission, user_id=victim["user_id"], brand_id=brand_b) == 1, (
+        "R3 回归失败：拒绝后受害用户品牌 B 授权仍被删除"
     )
 
-    # 受害人对品牌 B 的访问被切断（真实业务影响）
+    # 受害人对品牌 B 的访问能力保持
     logon = _login(victim["username"])
-    denied = client.get(f"/api/v1/brands/{brand_b}", headers=_auth(logon))
-    assert denied.status_code == 403, "R3 业务影响未生效：受害人仍可访问品牌 B"
+    allowed = client.get(f"/api/v1/brands/{brand_b}", headers=_auth(logon))
+    assert allowed.status_code == 200, "R3 回归失败：受害用户失去品牌 B 访问能力"
 
 
 # =========================================================================== #

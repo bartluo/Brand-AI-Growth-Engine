@@ -21,6 +21,7 @@ from app.auth.dependencies import (
     get_auth_context, get_current_user, require_authenticated, require_permission, require_role,
 )
 from app.auth.resolver import ResolvedUser
+from app.auth.resource_guard import assert_brand_access
 from app.db.session import SessionLocal
 from app.models import (
     Organization, Team, TeamMember, User, UserOrgMember,
@@ -305,12 +306,19 @@ def grant_brand_access(brand_id: uuid.UUID, body: UserBrandAccessAdd,
                        current=Depends(get_current_user),
                        ctx: AuthContext = Depends(get_auth_context)) -> dict:
     with SessionLocal() as db:
-        user = db.get(User, body.user_id)
         brand = db.get(Brand, brand_id)
-        if user is None or brand is None:
+        if brand is None:
             raise HTTPException(status_code=404, detail="用户或品牌不存在")
         # 阶段16.1.1 F-04：品牌归属校验
         _assert_org_access(ctx, brand.org_id, "管理品牌成员")
+        # P1-07：body 不得替代路径品牌；不一致直接拒绝，避免中间件采信 body.brand_id。
+        if body.brand_id != brand_id:
+            raise HTTPException(status_code=422, detail="body.brand_id 与路径 brand_id 不一致")
+        # P1-07：以路径真实 brand_id 做资源级授权，先于用户查询与任何写入。
+        assert_brand_access(ctx, brand_id, "POST /rbac/brands/{brand_id}/members")
+        user = db.get(User, body.user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="用户或品牌不存在")
         _validate_tenant_role(db, body.role_code)
         existing = db.execute(
             db.query(UserBrandPermission).where(
@@ -343,6 +351,8 @@ def revoke_brand_access(brand_id: uuid.UUID, user_id: uuid.UUID,
         if brand is None:
             raise HTTPException(status_code=404, detail="品牌不存在")
         _assert_org_access(ctx, brand.org_id, "移除品牌成员")
+        # P1-07：以路径真实 brand_id 做资源级授权，先于 ACL 查询与删除。
+        assert_brand_access(ctx, brand_id, "DELETE /rbac/brands/{brand_id}/members/{user_id}")
         m = db.execute(
             db.query(UserBrandPermission).where(
                 UserBrandPermission.brand_id == brand_id,
