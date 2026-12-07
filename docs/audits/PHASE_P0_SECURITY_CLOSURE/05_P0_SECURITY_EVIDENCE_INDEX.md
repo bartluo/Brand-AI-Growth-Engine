@@ -13,8 +13,10 @@
 | 审计基线 SHA | `0041885fdbc130c8d782b4c58ef57ea8ae06c25d` |
 | 本阶段修复前 HEAD | `47d39446c6fd40c72453d0709804299eaffe1cd2`（全量审计报告提交） |
 | 本阶段代码提交 SHA | `8132c03b06fb63a6599e51604ecda0670764a8ff` |
+| 本阶段报告提交 SHA | `840dffee16f6ff5caf20b0a5a13633382fea6f1f` |
+| CI 验证 HEAD | `840dffee16f6ff5caf20b0a5a13633382fea6f1f` |
 | 提交说明 | `fix(security): close P0 multi-tenant authorization vulnerabilities` |
-| 最终 HEAD | 见 `git log -1`（本目录报告提交后的 HEAD） |
+| 最终 HEAD | 见 `git log -1`（证据回写提交之后） |
 
 修复前确认：`git rev-parse HEAD` = `47d3944…`，工作区干净；七份 `docs/audits/FULL_PROJECT_AUDIT/` 报告仍在，未被覆盖。
 
@@ -135,11 +137,12 @@ JUnit: tests=265 failures=0 errors=0 skipped=0
 |---|---|
 | 本地全量 pytest | 通过（265/265） |
 | 本地 collection | 通过 |
-| GitHub Actions `backend-tests` | **未验证**（推送后触发，尚未取得远程运行结果） |
-| GitHub Actions `database-migrations` | 未验证（本阶段未修改 migration） |
-| GitHub Actions `frontend-checks` | 未验证（本阶段未修改前端） |
+| GitHub Actions run | `47757614238`，HEAD `840dffe…`，conclusion = **success** |
+| `Backend Tests (pytest)` | **success** |
+| `Database Migrations (Alembic + pgvector)` | **success** |
+| `Frontend Checks (tsc + Next build)` | **success** |
 
-说明：本报告不以本地结果替代远程 CI 结论。远程运行结果可在推送后通过仓库 Actions 页面或 `gh run list` 查看。
+复现命令：`gh run view 47757614238 --json conclusion,jobs`。
 
 ---
 
@@ -158,7 +161,7 @@ JUnit: tests=265 failures=0 errors=0 skipped=0
 
 | 编号 | 事项 | 级别 | 说明 |
 |---|---|---|---|
-| U-01 | 远程 CI 结果未取得 | 证据缺口 | 推送后需查看 Actions；不得宣称已通过 |
+| U-01 | 远程 CI 结果 | 已关闭 | run `47757614238` 三个 Job 全部 success |
 | U-02 | 历史非法租户级 `super_admin` 数据未清理 | 数据治理 | 本阶段按要求只做解析 fail-closed |
 | U-03 | dev 宽松匿名兼容语义仍存在 | 设计约束 | 生产由 `validate_production()` 强制 strict |
 | U-04 | JWT `role_code` 快照字段仍保留 | 历史兼容 | 中间件每请求查库覆盖，不采信快照 |

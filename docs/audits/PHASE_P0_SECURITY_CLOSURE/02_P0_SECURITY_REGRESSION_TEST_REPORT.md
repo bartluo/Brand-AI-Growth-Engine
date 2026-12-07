@@ -132,8 +132,15 @@ JUnit: tests=265 failures=0 errors=0 skipped=0
 
 ---
 
-## 六、未验证事项
+## 六、远程 CI 结果
 
-- 远程 GitHub Actions 运行结果：本地已通过全量测试，CI 在推送后触发；远程结果未在本报告中冒充为“已通过”，详见 `05_P0_SECURITY_EVIDENCE_INDEX.md`。
-- 前端未涉及本阶段修改，未执行前端 E2E。
+- GitHub Actions run `47757614238`（HEAD `840dffee16f6ff5caf20b0a5a13633382fea6f1f`）：conclusion = `success`。
+- Backend Tests (pytest)：success。
+- Database Migrations (Alembic + pgvector)：success。
+- Frontend Checks (tsc + Next build)：success。
+
+## 七、未验证事项
+
+- 完整前端 E2E：本阶段未修改前端，不涉及。
 - 生产环境数据库未连接、未清理任何历史非法角色记录。
+- Worker 运行期端到端链路、部署演练属于后续阶段。
