@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.context import AuthContext
 from app.auth.dependencies import get_auth_context, require_permission
-from app.auth.resource_guard import require_resource_brand
+from app.auth.resource_guard import assert_brand_access, require_resource_brand
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.db.session import get_db
 from app.growth.executor import execute_task
@@ -170,8 +170,25 @@ def execute(task_id: uuid.UUID, approved: bool = False,
 
 @router.post("/approvals", response_model=ApprovalOut, status_code=201,
              dependencies=[Depends(require_permission("growth.approve"))])
-def create_approval(payload: ApprovalCreate, db: Session = Depends(get_db)) -> ApprovalOut:
-    approval = ApprovalRequest(**payload.model_dump(), status="pending")
+def create_approval(payload: ApprovalCreate, db: Session = Depends(get_db),
+                    ctx: AuthContext = Depends(get_auth_context)) -> ApprovalOut:
+    data = payload.model_dump()
+    if payload.task_id is not None:
+        # 以数据库真实任务为唯一授权依据：品牌归属、动作类型均不得由请求体决定
+        task = db.get(GrowthTask, payload.task_id)
+        if not task:
+            raise NotFoundError("增长任务", str(payload.task_id))
+        if payload.brand_id != task.brand_id:
+            raise ValidationError("审批品牌与任务归属品牌不一致")
+        if payload.action_type != task.suggested_action:
+            raise ValidationError("审批动作类型与任务建议动作不一致")
+        assert_brand_access(ctx, task.brand_id, "增长任务审批")
+        data["brand_id"] = task.brand_id
+        data["task_id"] = task.id
+        data["action_type"] = task.suggested_action
+    else:
+        assert_brand_access(ctx, payload.brand_id, "增长审批")
+    approval = ApprovalRequest(**data, status="pending")
     db.add(approval)
     db.commit()
     db.refresh(approval)
@@ -198,6 +215,15 @@ def review_approval(approval_id: uuid.UUID, payload: ApprovalReview,
     approval = db.get(ApprovalRequest, approval_id)
     if not approval:
         raise NotFoundError("审批", str(approval_id))
+    if approval.task_id is not None:
+        # fail-closed：历史遗留的跨品牌/跨动作审批不得在审核阶段被批准
+        task = db.get(GrowthTask, approval.task_id)
+        if not task:
+            raise ConflictError("审批关联的任务不存在，禁止审核")
+        if approval.brand_id != task.brand_id:
+            raise ValidationError("审批品牌与关联任务归属品牌不一致，禁止审核")
+        if approval.action_type != task.suggested_action:
+            raise ValidationError("审批动作类型与关联任务建议动作不一致，禁止审核")
     approval.status = payload.status
     approval.reviewer = payload.reviewer
     approval.review_note = payload.review_note

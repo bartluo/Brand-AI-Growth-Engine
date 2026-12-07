@@ -34,16 +34,20 @@ def execute_task(task_id: str, *, approved: bool = False) -> dict:
             return {"task_id": task_id, "status": task.status, "skipped": True}
 
         if task.requires_approval or task.suggested_action in EXTERNAL_ACTIONS:
+            # 最终审批门：task_id / brand_id / action_type / status 必须同时匹配真实任务，
+            # 不采信历史跨品牌或跨动作的错误绑定审批。
             approval = db.execute(
                 select(ApprovalRequest).where(
                     ApprovalRequest.task_id == task.id,
+                    ApprovalRequest.brand_id == task.brand_id,
+                    ApprovalRequest.action_type == task.suggested_action,
                     ApprovalRequest.status == "approved",
                 ).order_by(ApprovalRequest.reviewed_at.desc()).limit(1)
             ).scalar_one_or_none()
-            if not approved or not approval or approval.status != "approved":
+            if not approved or not approval:
                 task.status = "blocked"
                 _log(db, task_id=task.id, run_id=task.run_id, event="approval_required",
-                     message="任务需要人工审批后才能执行", level="warning")
+                     message="任务需要与真实任务品牌/动作一致的人工审批后才能执行", level="warning")
                 db.commit()
                 return {"task_id": task_id, "status": "blocked", "reason": "需要人工审批"}
 

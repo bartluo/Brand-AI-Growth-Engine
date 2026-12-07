@@ -386,14 +386,21 @@ def test_rbac_revoke_brand_member_cross_brand(env) -> None:
 # =========================================================================== #
 # R4：POST /api/v1/growth/approvals 跨品牌审批记录 + 审批门绕过
 # =========================================================================== #
-def test_growth_approval_cross_brand_task_reference_bypasses_gate(env) -> None:
-    """A 品牌审批人可提交 task_id 指向 B 品牌任务的审批，并被 B 任务执行器采信。"""
+def test_growth_approval_cross_brand_task_reference_bypasses_gate(env, monkeypatch) -> None:
+    """P1-08 修复后回归：跨品牌审批创建/审核/执行全链路必须 fail-closed。
+
+    历史风险 P1-05-R4：POST /api/v1/growth/approvals 曾可不校验 body.task_id 的真实
+    归属品牌，生成「A 品牌审批 + B 品牌任务」的跨品牌审批，并被 B 品牌任务执行器采信。
+    修复后本测试同时验证：创建被拒、历史异常审批审核被拒、执行器最终门 blocked。
+    """
     attacker = _register(env)
     victim = _register(env)
     brand_a = _make_brand(env, attacker["org_id"], "ap-a")
     victim_brand = _make_brand(env, victim["org_id"], "ap-v")
     victim_task = _make_task(env, victim_brand, "gate")
 
+    # 1) 跨品牌审批创建必须被拒绝，且不落库
+    before_approvals = _count(ApprovalRequest, task_id=victim_task)
     resp = client.post(
         "/api/v1/growth/approvals",
         json={
@@ -404,27 +411,69 @@ def test_growth_approval_cross_brand_task_reference_bypasses_gate(env) -> None:
         },
         headers=_auth(attacker["token"]),
     )
-    assert resp.status_code == 201, (
-        f"R4 前置失败：跨品牌审批未被创建: {resp.status_code} {resp.text}"
+    assert resp.status_code == 422, (
+        f"R4 回归失败：跨品牌审批未被拒绝: {resp.status_code} {resp.text}"
     )
-    body = resp.json()
-    approval_id = uuid.UUID(body["id"])
-    env["approvals"].append(approval_id)
-    assert uuid.UUID(str(body["brand_id"])) == brand_a
-    assert uuid.UUID(str(body["task_id"])) == victim_task, "R4 未复现：审批未绑定他品牌任务"
+    assert _count(ApprovalRequest, task_id=victim_task) == before_approvals == 0, (
+        "R4 回归失败：拒绝后仍产生跨品牌审批记录"
+    )
 
-    approved = client.post(
-        f"/api/v1/growth/approvals/{approval_id}/review",
+    # 2) 直接构造历史遗留的错误绑定审批（A 品牌审批 + B 品牌任务），审核必须被拒
+    with SessionLocal() as db:
+        legacy = ApprovalRequest(
+            brand_id=brand_a,
+            task_id=victim_task,
+            action_type="manual_website_fix",
+            reason="P1-05 历史异常审批复现",
+            status="pending",
+        )
+        db.add(legacy)
+        db.commit()
+        db.refresh(legacy)
+        legacy_id = legacy.id
+    env["approvals"].append(legacy_id)
+
+    reviewed = client.post(
+        f"/api/v1/growth/approvals/{legacy_id}/review",
         json={"status": "approved", "review_note": "p1a5"},
         headers=_auth(attacker["token"]),
     )
-    assert approved.status_code == 200, f"R4 审批失败: {approved.status_code} {approved.text}"
+    assert reviewed.status_code == 422, (
+        f"R4 回归失败：历史跨品牌审批审核未被拒绝: {reviewed.status_code} {reviewed.text}"
+    )
+    with SessionLocal() as db:
+        assert db.get(ApprovalRequest, legacy_id).status == "pending", (
+            "R4 回归失败：审核被拒后审批状态被改写"
+        )
 
-    # 执行器的审批门按 task_id 查 approved，不校验审批所属品牌：
-    # 该跨品牌审批会被 B 品牌任务当作合法审批采信。
+    # 3) 即使审批已被标记 approved，执行器最终门仍必须 blocked，且零外部副作用
+    with SessionLocal() as db:
+        legacy = db.get(ApprovalRequest, legacy_id)
+        legacy.status = "approved"
+        db.commit()
+
+    calls: list[tuple[str, dict]] = []
+
+    def _fake_call_tool(name: str, payload: dict) -> dict:
+        calls.append((name, payload))
+        return {"ok": True, "tool": name, "data": {"stub": True}, "error": None}
+
+    monkeypatch.setattr("app.growth.executor.call_tool", _fake_call_tool)
+
     from app.growth.executor import execute_task
+    from app.models import GrowthRetest
 
     result = execute_task(str(victim_task), approved=True)
-    assert result.get("status") != "blocked", (
-        f"R4 未复现：预期跨品牌审批被采信并放行执行，实际 {result}"
+    assert result.get("status") == "blocked", (
+        f"R4 回归失败：执行器采信了跨品牌审批，实际 {result}"
     )
+    assert calls == [], "R4 回归失败：审批校验前/后发生了工具调用"
+    assert _count(GrowthRetest, task_id=victim_task) == 0, (
+        "R4 回归失败：拒绝执行后仍创建了复测"
+    )
+    with SessionLocal() as db:
+        task = db.get(GrowthTask, victim_task)
+        assert task.status == "blocked", "R4 回归失败：任务进入了 blocked 之外的执行态"
+        assert task.retest_task_id is None, "R4 回归失败：拒绝执行后仍创建了复测"
+        logs = db.execute(select(TaskLog).where(TaskLog.task_id == victim_task)).scalars().all()
+        assert all(log.event != "start" for log in logs), "R4 回归失败：拒绝执行前写入了 start 日志"
