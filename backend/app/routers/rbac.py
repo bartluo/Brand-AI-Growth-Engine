@@ -71,6 +71,21 @@ def _validate_tenant_role(db, role_code: str) -> None:
         raise HTTPException(status_code=400, detail=f"角色不存在: {role_code}")
 
 
+def _validate_non_org_role(db, role_code: str, scope: str) -> None:
+    """P1-10A：品牌/团队级授权不得授予组织级角色 org_admin。
+
+    org_admin 会带来 org.view / org.edit 等组织范围权限，但品牌级或团队级授权
+    不会创建 UserOrgMember 关系，导致 AuthContext.org_id 为空，形成组织枚举
+    与组织级操作边界缺口（U4）。
+    """
+    _validate_tenant_role(db, role_code)
+    if role_code == "org_admin":
+        raise HTTPException(
+            status_code=422,
+            detail=f"org_admin 是组织级角色，不能在{scope}级授权中授予",
+        )
+
+
 # —— Request Models ——
 
 class OrgCreate(BaseModel):
@@ -115,9 +130,13 @@ class UserCreate(BaseModel):
 
 @router.get("/organizations", dependencies=[Depends(require_permission("org.view"))])
 def list_orgs(ctx: AuthContext = Depends(get_auth_context)) -> list[dict]:
+    # P1-10A：非 super_admin 且无组织归属时必须 fail-closed，
+    # 不得因查询条件为空而回退为全量组织列表。
+    if not ctx.is_super_admin and ctx.org_id is None:
+        raise HTTPException(status_code=403, detail="当前身份缺少组织归属，拒绝访问组织列表")
     with SessionLocal() as db:
         stmt = db.query(Organization)
-        if not ctx.is_super_admin and ctx.org_id is not None:
+        if not ctx.is_super_admin:
             # 阶段16.1.1 F-03：组织列表按当前用户组织过滤，防止跨组织枚举
             stmt = stmt.where(Organization.id == ctx.org_id)
         rows = db.execute(stmt.order_by(Organization.created_at.desc())).scalars().all()
@@ -266,7 +285,8 @@ def add_team_member(body: TeamMemberAdd, ctx: AuthContext = Depends(get_auth_con
             raise HTTPException(status_code=404, detail="团队或用户不存在")
         _assert_org_access(ctx, team.org_id, "管理团队成员")
         # P0-02：团队角色写入同样受租户角色白名单约束
-        _validate_tenant_role(db, body.role_code)
+        # P1-10A：团队级授权不得授予组织级角色 org_admin
+        _validate_non_org_role(db, body.role_code, "团队")
         existing = db.execute(
             db.query(TeamMember).where(
                 TeamMember.team_id == body.team_id, TeamMember.user_id == body.user_id
@@ -319,7 +339,8 @@ def grant_brand_access(brand_id: uuid.UUID, body: UserBrandAccessAdd,
         user = db.get(User, body.user_id)
         if user is None:
             raise HTTPException(status_code=404, detail="用户或品牌不存在")
-        _validate_tenant_role(db, body.role_code)
+        # P1-10A：品牌级授权不得授予组织级角色 org_admin
+        _validate_non_org_role(db, body.role_code, "品牌")
         existing = db.execute(
             db.query(UserBrandPermission).where(
                 UserBrandPermission.user_id == body.user_id,
