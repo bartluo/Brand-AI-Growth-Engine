@@ -10,8 +10,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import require_permission
-from app.auth.resource_guard import require_resource_brand
+from app.auth.context import AuthContext
+from app.auth.dependencies import get_auth_context, require_permission
+from app.auth.resource_guard import assert_brand_access, require_resource_brand
 from app.content_factory.cluster_analyzer import (
     analyze_clusters,
     find_content_gaps,
@@ -312,5 +313,11 @@ def list_performance(asset_id: uuid.UUID, db: Session = Depends(get_db)):
 # ============================================================
 @router.get("/optimizations/{brand_id}", response_model=OptimizationOut,
             dependencies=[Depends(require_permission("content.view"))])
-def get_optimizations(brand_id: uuid.UUID):
+def get_optimizations(brand_id: uuid.UUID, db: Session = Depends(get_db),
+                      ctx: AuthContext = Depends(get_auth_context)):
+    # P1-01：path 品牌键不在 BrandAccessMiddleware 提取范围内，必须先做资源级品牌授权，
+    # 不能仅凭 content.view 权限码放行。先授权，后判存在性，最后才调用优化引擎。
+    assert_brand_access(ctx, brand_id, "GET /content/m12/optimizations/{brand_id}")
+    if db.get(Brand, brand_id) is None:
+        raise NotFoundError("品牌", str(brand_id))
     return generate_optimizations(str(brand_id))

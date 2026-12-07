@@ -23,6 +23,31 @@ from app.core.config import settings
 from app.db.session import get_db
 
 
+def assert_brand_access(ctx: AuthContext, brand_id, label: str = "") -> None:
+    """统一品牌访问判定（P1-01 / P1-02 复用）。
+
+    适用于品牌键来自 path/query 参数、但不在全局 BrandAccessMiddleware 提取范围内的
+    资源路由（如 /content/m12/optimizations/{brand_id}、/growth/retests/create?task_id=）。
+
+    - 未认证：strict → 401；宽松模式保留历史匿名兼容
+    - super_admin → 放行
+    - JWT / API Key → 必须命中 ctx.can_access_brand()，否则 403（不区分资源是否存在）
+    """
+    if not ctx.is_authenticated:
+        if settings.rbac_strict:
+            raise HTTPException(status_code=401, detail="需要认证")
+        return
+    if ctx.is_super_admin:
+        return
+    if not ctx.can_access_brand(brand_id):
+        suffix = f"（{label}）" if label else ""
+        raise HTTPException(
+            status_code=403,
+            detail=f"无权限访问品牌 {brand_id}{suffix}",
+            headers={"X-RBAC-Error": "RBAC_BRAND_ACCESS_DENIED"},
+        )
+
+
 def require_resource_brand(
     model: Any,
     param_name: str,

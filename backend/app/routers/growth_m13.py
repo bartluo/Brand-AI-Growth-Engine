@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.context import AuthContext
 from app.auth.dependencies import get_auth_context, require_permission
-from app.auth.resource_guard import require_resource_brand
+from app.auth.resource_guard import assert_brand_access, require_resource_brand
 from app.core.exceptions import NotFoundError
 from app.db.session import get_db
 from app.growth.cockpit import build_cockpit
@@ -18,7 +18,14 @@ from app.growth.opportunity import discover_opportunities
 from app.growth.planner import generate_plan
 from app.growth.retest import create_retest_for_task, run_retest
 from app.growth.strategy_generator import generate_strategies
-from app.models import GrowthDiagnosis, GrowthPlan, GrowthPlanItem, GrowthRetest, GrowthStrategy
+from app.models import (
+    GrowthDiagnosis,
+    GrowthPlan,
+    GrowthPlanItem,
+    GrowthRetest,
+    GrowthStrategy,
+    GrowthTask,
+)
 
 router = APIRouter(prefix="/api/v1/growth", tags=["M13 增长策略引擎"])
 
@@ -112,7 +119,17 @@ def get_plan(plan_id: uuid.UUID, db: Session = Depends(get_db)):
 # ============================================================
 @router.post("/retests/create",
              dependencies=[Depends(require_permission("growth.run"))])
-def api_create_retest(task_id: uuid.UUID):
+def api_create_retest(task_id: uuid.UUID, db: Session = Depends(get_db),
+                      ctx: AuthContext = Depends(get_auth_context)):
+    """P1-02：按 task 真实归属品牌做资源级授权，再创建复测。
+
+    授权依据只取数据库中的 GrowthTask.brand_id，绝不采信客户端提交的品牌。
+    顺序：task 存在性（404）→ 品牌授权（403）→ 业务写入。
+    """
+    task = db.get(GrowthTask, task_id)
+    if task is None:
+        raise NotFoundError("增长任务", str(task_id))
+    assert_brand_access(ctx, task.brand_id, "POST /growth/retests/create")
     return create_retest_for_task(str(task_id))
 
 

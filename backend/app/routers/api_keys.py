@@ -18,8 +18,9 @@ from sqlalchemy import select
 from app.auth.api_key_service import create_api_key, revoke_api_key
 from app.auth.dependencies import get_auth_context, require_permission
 from app.auth.context import AuthContext
+from app.auth.resolver import TENANT_ROLE_CODES, role_rank
 from app.db.session import SessionLocal
-from app.models import ApiKey, Brand
+from app.models import ApiKey, Brand, UserOrgMember
 
 router = APIRouter(prefix="/api/v1/api-keys", tags=["API Key 管理"])
 
@@ -82,21 +83,80 @@ def _resolve_requester_org(ctx: AuthContext, requested_org_id: uuid.UUID) -> Non
         )
 
 
+# —— P1-03：API Key 创建前的请求者授权范围校验 ——
+
+def _org_admin_membership(db, user_id: uuid.UUID | None, org_id: uuid.UUID) -> bool:
+    """目标组织的 org_admin 授权只认 user_org_members 真实关系（多组织逐组织判定）。"""
+    if user_id is None:
+        return False
+    role_code = db.execute(
+        select(UserOrgMember.role_code).where(
+            UserOrgMember.user_id == user_id, UserOrgMember.org_id == org_id
+        )
+    ).scalar_one_or_none()
+    return role_code in TENANT_ROLE_CODES and role_rank(role_code) >= role_rank("org_admin")
+
+
+def _accessible_brands_in_org(db, brand_ids: set[uuid.UUID], org_id: uuid.UUID) -> set[uuid.UUID]:
+    """请求者授权品牌集合 ∩ 目标组织品牌（用于判断是否存在品牌级管理关系）。"""
+    if not brand_ids:
+        return set()
+    return set(db.execute(
+        select(Brand.id).where(Brand.id.in_(list(brand_ids)), Brand.org_id == org_id)
+    ).scalars().all())
+
+
+def _authorize_key_creation(ctx: AuthContext, body: ApiKeyCreate, db) -> None:
+    """确认请求者能否代表目标组织授权（路由层职责）。
+
+    服务层只负责 Key 自身配置合法（品牌属于 org）；组织/品牌授权资格必须在此
+    基于请求者的真实身份与数据库关系判定，不能依赖请求体 org_id 自证。
+    """
+    if not ctx.is_authenticated:
+        raise HTTPException(status_code=401, detail="需要认证后才能创建 API Key")
+    if ctx.is_super_admin:
+        return
+
+    requested = set(body.scoped_brand_ids or [])
+
+    if ctx.auth_type == "api_key":
+        # API Key 只能在其自身组织与品牌作用域内再委派，且不得创建组织级全量授权
+        if ctx.org_id != body.org_id:
+            raise HTTPException(status_code=403, detail="无权为其他组织创建 API Key")
+        if body.brand_scope_mode == "organization_all":
+            raise HTTPException(status_code=403, detail="API Key 不能创建组织级全量授权 Key")
+        if any(not ctx.can_access_brand(b) for b in requested):
+            raise HTTPException(status_code=403, detail="请求者无权授权所提交的品牌")
+        return
+
+    # JWT：以目标组织的真实成员关系为准（多组织用户不使用单一 ctx.org_id）
+    is_org_admin = _org_admin_membership(db, ctx.user_id, body.org_id)
+    managed_brands = _accessible_brands_in_org(db, ctx.brand_ids, body.org_id)
+    if not is_org_admin and not managed_brands:
+        raise HTTPException(
+            status_code=403,
+            detail=f"无权管理组织 {body.org_id} 的 API Key（你不属于该组织或未获品牌授权）",
+        )
+
+    if body.brand_scope_mode == "organization_all":
+        if not is_org_admin:
+            raise HTTPException(status_code=403, detail="仅组织管理员可创建全量授权 Key")
+        return
+
+    if any(not ctx.can_access_brand(b) for b in requested):
+        raise HTTPException(status_code=403, detail="请求者无权授权所提交的品牌")
+
+
 @router.post("", response_model=ApiKeyCreated, status_code=201,
             dependencies=[Depends(require_permission("api_key.manage"))])
 def create_key(body: ApiKeyCreate, ctx: AuthContext = Depends(get_auth_context)) -> ApiKeyCreated:
     if body.role_code == "super_admin":
         raise HTTPException(status_code=400, detail="API Key 不允许绑定 super_admin 角色")
 
-    # 阶段16.1.1 F-02：organization_all（组织级全量授权）仅限 super_admin 或目标组织的 org_admin
-    if body.brand_scope_mode == "organization_all":
-        if not ctx.is_super_admin:
-            if ctx.org_id != body.org_id:
-                raise HTTPException(status_code=403, detail="无权为其他组织创建全量授权 Key")
-            if ctx.role_code != "org_admin":
-                raise HTTPException(status_code=403, detail="仅组织管理员可创建全量授权 Key")
-
     with SessionLocal() as db:
+        # P1-03：先确认请求者授权范围（组织归属 + 品牌子集），再创建 Key
+        _authorize_key_creation(ctx, body, db)
+
         # 校验角色存在
         from app.models import Role
         role = db.execute(select(Role).where(Role.code == body.role_code)).scalar_one_or_none()
