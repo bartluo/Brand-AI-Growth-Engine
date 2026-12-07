@@ -1449,6 +1449,97 @@ def test_T95_legal_multilayer_ancestor_path_accepted() -> None:
 
 
 # ════════════════════════════════════════════════════════════════════════════
+# F. Phase 2.15.5 空白语法闭合（T96-T101）：分隔符仅允许 U+0020
+# ════════════════════════════════════════════════════════════════════════════
+
+def test_T96_root_tab_separator_rejected() -> None:
+    """T96 ROOT 用制表符分隔 → NODE_ID_NOT_SEPARATED（错误含码点 U+0009）。"""
+    tree = "RBAC-D1\troot\n  └─ RBAC-D4 leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        errors = _assert_tree_blocked(path, "NODE_ID_NOT_SEPARATED")
+        ev = next(e for e in errors if e["code"] == "NODE_ID_NOT_SEPARATED")
+        assert "U+0009" in ev["issue"]
+        assert "RBAC-D1" in ev["issue"]
+    finally:
+        _cleanup(path)
+
+
+def test_T97_child_tab_separator_rejected() -> None:
+    """T97 CHILD 用制表符分隔 → NODE_ID_NOT_SEPARATED。"""
+    tree = "RBAC-D1 root\n  └─ RBAC-D4\tleaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        errors = _assert_tree_blocked(path, "NODE_ID_NOT_SEPARATED")
+        ev = next(e for e in errors if e["code"] == "NODE_ID_NOT_SEPARATED")
+        assert "U+0009" in ev["issue"]
+        assert "RBAC-D4" in ev["issue"]
+    finally:
+        _cleanup(path)
+
+
+def test_T98_root_ideographic_space_rejected() -> None:
+    """T98 ROOT 用全角空格 U+3000 分隔 → NODE_ID_NOT_SEPARATED。"""
+    tree = "RBAC-D1\u3000root\n  └─ RBAC-D4 leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        errors = _assert_tree_blocked(path, "NODE_ID_NOT_SEPARATED")
+        ev = next(e for e in errors if e["code"] == "NODE_ID_NOT_SEPARATED")
+        assert "U+3000" in ev["issue"]
+    finally:
+        _cleanup(path)
+
+
+def test_T99_child_nbsp_separator_rejected() -> None:
+    """T99 CHILD 用不间断空格 U+00A0 分隔 → NODE_ID_NOT_SEPARATED。"""
+    tree = "RBAC-D1 root\n  └─ RBAC-D4\u00a0leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        errors = _assert_tree_blocked(path, "NODE_ID_NOT_SEPARATED")
+        ev = next(e for e in errors if e["code"] == "NODE_ID_NOT_SEPARATED")
+        assert "U+00A0" in ev["issue"]
+    finally:
+        _cleanup(path)
+
+
+def test_T100_root_multiple_spaces_accepted() -> None:
+    """T100 ROOT 多个普通空格分隔 → 接受，且解析结果精确。"""
+    tree = "RBAC-D1    root\n  └─ RBAC-D4 leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        relations, errors, tree_nodes = _run_tree(path)
+        assert errors == [], f"多个普通空格应合法: {_codes(errors)}"
+        assert len(relations) == 1
+        assert len(tree_nodes) == 2
+        root = next(n for n in tree_nodes if n["label"] == "RBAC-D1")
+        assert root["branch_type"] == "ROOT"
+        assert "root" in root["source_text"]
+        leaf = next(n for n in tree_nodes if n["label"] == "RBAC-D4")
+        assert leaf["ancestor_path"] == ["RBAC-D1"]
+        assert leaf["depth"] == 1
+        assert leaf["branch_type"] == "LAST"
+    finally:
+        _cleanup(path)
+
+
+def test_T101_child_multiple_spaces_accepted() -> None:
+    """T101 CHILD 多个普通空格分隔 → 接受，且解析结果精确。"""
+    tree = "RBAC-D1 root\n  └─ RBAC-D4    leaf"
+    path = _make_register(_fixture_with_tree(tree))
+    try:
+        relations, errors, tree_nodes = _run_tree(path)
+        assert errors == [], f"多个普通空格应合法: {_codes(errors)}"
+        assert len(relations) == 1
+        assert len(tree_nodes) == 2
+        leaf = next(n for n in tree_nodes if n["label"] == "RBAC-D4")
+        assert "leaf" in leaf["source_text"]
+        assert leaf["ancestor_path"] == ["RBAC-D1"]
+        assert leaf["branch_type"] == "LAST"
+    finally:
+        _cleanup(path)
+
+
+# ════════════════════════════════════════════════════════════════════════════
 # D. 纯函数单元测试（列位置分析 / 声明解析 / 循环检测）
 # ════════════════════════════════════════════════════════════════════════════
 

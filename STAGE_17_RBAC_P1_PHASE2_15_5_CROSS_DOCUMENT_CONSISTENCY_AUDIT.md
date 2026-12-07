@@ -1,0 +1,86 @@
+# Phase 2.15.5 — Cross-Document Consistency Audit
+
+**文件路径**：`STAGE_17_RBAC_P1_PHASE2_15_5_CROSS_DOCUMENT_CONSISTENCY_AUDIT.md`
+**文档版本**：v1
+**生成时间**：2026-12-07 12:3x +08:00
+**Git 基线**：`7624cafc3897656832720ae9ff5eb46dc7c255bf`
+**证据来源**：本阶段 9 份文档 + 2 份被修正的 2.15.4 文档交叉核对
+
+---
+
+## 1. 文档清单
+
+| # | 文档 | 状态 |
+|---|---|---|
+| 1 | 2.15.5_BASELINE_AUDIT | 新建 |
+| 2 | 2.15.5_WHITESPACE_GRAMMAR_CORRECTION_REPORT | 新建 |
+| 3 | 2.15.5_TEST_COVERAGE_MATRIX | 新建 |
+| 4 | 2.15.5_TEST_EXECUTION_REPORT | 新建 |
+| 5 | 2.15.5_REGRESSION_DATA_INTEGRITY_REPORT | 新建 |
+| 6 | 2.15.5_TREE_GRAMMAR_STATUS_RECONCILIATION | 新建 |
+| 7 | 2.15.5_GIT_AUDIT_FIELD_RECONCILIATION | 新建 |
+| 8 | 2.15.5_CROSS_DOCUMENT_CONSISTENCY_AUDIT | 本文档 |
+| 9 | 2.15.5_FINAL_REPORT | 新建 |
+| — | 2.15.4_TREE_GRAMMAR_SPEC | 修正 §1.3 / §9 |
+| — | 2.15.4_BASELINE_AUDIT | 修正 §1（v2） |
+
+## 2. 数值一致性
+
+| 事实 | 统一值 | 出现文档 |
+|---|---|---|
+| 测试总数 / 通过 | 101 / 101 | 1,3,4,5,9 |
+| 新增测试 | T96-T101（6 项） | 2,3,4,5 |
+| 2.15.4 历史测试 | 95 | 2.15.4 SPEC §9.2、3,4 |
+| 节点 / 对 | 14 / 91 | 4,5,9 |
+| PREREQ / RELATED / UNCLASS / NO_DECL | 4 / 2 / 10 / 75 | 4,5,9 |
+| 分组 28/15/48 | 同 | 4,5,9 |
+| 树 5 / 4 | 同 | 4,5 |
+
+## 3. 哈希一致性
+
+| 文件 | 值 | 文档 |
+|---|---|---|
+| generate_pairs.py | `DD7D971E23373EEEF0463E3D5919D1DD3E7CC1F498D0175ECB41087F7B819FC7` | 4 |
+| test_generate_pairs.py | `3E22A14F2F04F2D08A692B9E6DBCB0E74F53C62F391DB70808DD65EFD053D9FC` | 3,4 |
+| Register | `C64D2ABC30CFB0844507097058D29917087F8B7AE1EC9189A5A7358D0F95E375` | 4 |
+
+## 4. Git 字段一致性
+
+| 字段 | 值 | 文档 |
+|---|---|---|
+| PHASE2_15_5_AUTHORIZED_BASELINE_SHA | `7624caf…` | 1,7,9 |
+| LOCAL_HEAD_SHA | `7624caf…` | 1,7,9 |
+| REMOTE_HEAD_SHA | `7624caf…` | 1,7,9 |
+| COMMIT_STATUS | NOT_COMMITTED | 1,9 |
+| PUSH_STATUS | NOT_PUSHED | 1,9 |
+
+## 5. 治理状态一致性（原样保留）
+
+| 状态 | 值 | 文档 |
+|---|---|---|
+| IMPLEMENTATION_AUTHORIZATION | NOT_AUTHORIZED | 9 |
+| RBAC_D7_SCOPE | AMBIGUOUS_PENDING_CONFIRMATION | 5,9 |
+| D7_BUSINESS_DECISION | NOT_SIGNED | 5,9 |
+| ORGANIZATION_ALL_SECURITY_STATUS | NOT_PROVEN | 9 |
+| I1_SOURCE_ENFORCEMENT_STATUS | NOT_PROVEN | 9 |
+| I2_SOURCE_ENFORCEMENT_STATUS | NOT_ENFORCED | 9 |
+| BUSINESS_TEST_EXECUTED | NO | 3,4,9 |
+| AUTHORITY_REGISTER_ERRATA_STATUS | PENDING_APPROVAL | 9 |
+
+## 6. 状态口径一致性
+
+- TREE_GRAMMAR_SPEC §9 与 TREE_GRAMMAR_STATUS_RECONCILIATION 完全一致（FROZEN / IMPLEMENTED / LOCAL_TESTS_PASSED_PENDING_INDEPENDENT_REVIEW / PENDING）；
+- 无文档标记 INDEPENDENT_ACCEPTED；
+- 2.15.4 历史记录（95 项测试、旧状态）保留，未与 2.15.5 的 101 项混同。
+
+## 7. 发现与处置
+
+| 发现 | 处置 |
+|---|---|
+| 2.15.4 BASELINE_AUDIT 字段语义混合 | 已修正为六字段 + 说明（v2） |
+| 2.15.4 SPEC §9 状态落后于代码 | 已修正为 FROZEN/IMPLEMENTED，并保留历史 |
+| 无其他冲突 | — |
+
+```
+CROSS_DOCUMENT_CONSISTENCY_AUDIT = PASS
+```

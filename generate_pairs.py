@@ -553,6 +553,26 @@ def _analyze_tree_line(content: str) -> dict:
     }
 
 
+def _parse_label_tail(node_id: str, rest: str, start_col: int, errs: list[dict]) -> str:
+    """解析 NODE_ID 之后的分隔符与标签（Phase 2.15.5）。
+
+    语法要求 NODE_ID 与 LABEL 之间只能是一个或多个普通空格 U+0020。
+    str.isspace() 会放行 \\t/\\v/\\f/\\u00a0/\\u3000 等 Unicode 空白，因此这里
+    显式按 U+0020 判定；其他空白出现在分隔位置一律 NODE_ID_NOT_SEPARATED。
+    """
+    if rest.strip(" ") == "":
+        return ""
+    if rest[0] != " ":
+        bad = rest[0]
+        errs.append({
+            "code": "NODE_ID_NOT_SEPARATED",
+            "issue": (f"节点 {node_id} 在列 {start_col + len(node_id)} 处的分隔符必须为普通空格 "
+                      f"U+0020，实际为 U+{ord(bad):04X} {bad!r}: {rest!r}"),
+        })
+        return rest.strip(" ")
+    return rest.strip(" ")
+
+
 def _parse_tree_line_strict(content: str) -> dict:
     """严格单行语法解析（Phase 2.15.4，实现服从 TREE_GRAMMAR_SPEC.md）。
 
@@ -620,11 +640,7 @@ def _parse_tree_line_strict(content: str) -> dict:
         result["node_id"] = m.group(1)
         result["node_start_col"] = lead_spaces
         rest = content[m.end():]
-        if rest.strip():
-            if not rest[0].isspace():
-                errs.append({"code": "NODE_ID_NOT_SEPARATED",
-                             "issue": f"节点 {m.group(1)} 编号后缺少空白分隔: {content!r}"})
-            result["label"] = rest.strip()
+        result["label"] = _parse_label_tail(m.group(1), rest, lead_spaces, errs)
         # R4/R5 标签区不得残留结构字符（完整行消费）
         for col, ch in enumerate(rest):
             if ch in _LEGAL_TREE_CHARS:
@@ -677,11 +693,7 @@ def _parse_tree_line_strict(content: str) -> dict:
     result["node_id"] = m.group(1)
     result["node_start_col"] = pos
     rest = content[m.end():]
-    if rest.strip():
-        if not rest[0].isspace():
-            errs.append({"code": "NODE_ID_NOT_SEPARATED",
-                         "issue": f"节点 {m.group(1)} 编号后缺少空白分隔: {content!r}"})
-        result["label"] = rest.strip()
+    result["label"] = _parse_label_tail(m.group(1), rest, pos, errs)
     # C5 标签区不得残留白名单结构字符（完整行消费）
     for ch in rest:
         if ch in _LEGAL_TREE_CHARS:

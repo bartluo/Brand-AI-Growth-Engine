@@ -49,7 +49,11 @@ Geometric Shapes   U+25A0 – U+25FF
 
 ### 1.3 空白字符
 
-仅空格（U+0020）参与结构排版。制表符（U+0009）不属于合法排版字符，出现在结构区即 `ILLEGAL_PREFIX_CHAR`；出现在标签区视为标签内容（不参与列位置计算），但列位置仍按字符槽计数。
+仅普通空格 U+0020 参与结构排版，且 NODE_ID 与其后 LABEL 之间**只能**使用一个或多个 U+0020 作为分隔符。
+
+- 制表符（U+0009）、垂直制表（U+000B）、换页（U+000C）、不间断空格（U+00A0）、全角空格（U+3000）等其他 Unicode 空白**不是**合法 SP；
+- 出现在 PREFIX 区即 `ILLEGAL_PREFIX_CHAR`；出现在 NODE_ID→LABEL 分隔位置即 `NODE_ID_NOT_SEPARATED`（Phase 2.15.5 修复）；
+- 出现在标签内容内部时视为普通标签字符（不参与列位置语义），但列位置仍按字符槽计数。
 
 ### 1.4 节点编号（NODE_ID）
 
@@ -204,9 +208,30 @@ PARSED_LINE_CONSUMPTION = COMPLETE
 
 ---
 
-## 9. 文档状态
+## 9. 文档状态（Phase 2.15.5 校正）
 
 ```
-TREE_GRAMMAR_SPEC_STATUS = DEFINED_PRIOR_TO_IMPLEMENTATION
-PARSER_STATUS            = PENDING_IMPLEMENTATION
+TREE_GRAMMAR_SPEC_STATUS       = FROZEN
+PARSER_IMPLEMENTATION_STATUS   = IMPLEMENTED
+PARSER_VALIDATION_STATUS       = LOCAL_TESTS_PASSED_PENDING_INDEPENDENT_REVIEW
+INDEPENDENT_ACCEPTANCE_STATUS  = PENDING
 ```
+
+### 9.1 状态说明（保留历史，不删除）
+
+| 时间点 | 状态 |
+|---|---|
+| Phase 2.15.4 编写时 | `DEFINED_PRIOR_TO_IMPLEMENTATION` / `PENDING_IMPLEMENTATION`（语法先于代码，属真实历史） |
+| Phase 2.15.4 实现完成后 | 解析器已实现，但文档未同步，形成状态矛盾（审查发现项） |
+| Phase 2.15.5（本阶段） | 语法冻结 + 实现已落地 + 本地 101 项测试通过，等待独立审查 |
+
+### 9.2 Phase 2.15.5 修复内容
+
+- 修复 `_parse_tree_line_strict()` 中 NODE_ID→LABEL 分隔符原用 `str.isspace()` 导致的宽松判定；
+- 现在仅接受 U+0020，其他 Unicode 空白 → `NODE_ID_NOT_SEPARATED`；
+- 新增 T96-T101 覆盖制表符 / 全角空格 / 不间断空格拒绝与多空格接受；
+- Phase 2.15.4 的 95 项历史测试记录保持不变，不与 Phase 2.15.5 的 101 项记录混同（见 Phase 2.15.5 测试报告）。
+
+### 9.3 验收边界
+
+最终验收仍需独立审查；本文件**不得**标记 `INDEPENDENT_ACCEPTED`。
