@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.auth.context import AuthContext
 from app.auth.dependencies import get_auth_context, require_permission
 from app.auth.resource_guard import assert_brand_access, require_resource_brand
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import NotFoundError, ValidationError
 from app.db.session import get_db
 from app.growth.cockpit import build_cockpit
 from app.growth.diagnoser import run_diagnosis
@@ -72,7 +72,16 @@ def list_strategies(brand_id: uuid.UUID, db: Session = Depends(get_db)):
 
 @router.post("/strategies/generate",
              dependencies=[Depends(require_permission("growth.run"))])
-def api_generate_strategies(brand_id: uuid.UUID, diagnosis_id: uuid.UUID | None = None):
+def api_generate_strategies(brand_id: uuid.UUID, diagnosis_id: uuid.UUID | None = None,
+                            db: Session = Depends(get_db)):
+    # P1-09-U3：diagnosis_id 必须真实存在且属于请求品牌。
+    # 校验先于 run_diagnosis / generate_strategies（后者会删除并重建该品牌策略）。
+    if diagnosis_id is not None:
+        diagnosis = db.get(GrowthDiagnosis, diagnosis_id)
+        if diagnosis is None:
+            raise NotFoundError("诊断", str(diagnosis_id))
+        if diagnosis.brand_id != brand_id:
+            raise ValidationError("诊断不属于当前品牌，拒绝跨品牌关联")
     diag = run_diagnosis(str(brand_id), persist=False)
     drafts = generate_strategies(
         str(brand_id), diag["problems"], diag["opportunities"],

@@ -14,7 +14,7 @@ from app.core.exceptions import NotFoundError, ValidationError
 from app.db.session import get_db
 from app.knowledge.parser import SUPPORTED_EXTENSIONS, detect_doc_type
 from app.knowledge.search import knowledge_search
-from app.models import Brand, KnowledgeChunk, KnowledgeDocument
+from app.models import Brand, KnowledgeChunk, KnowledgeDocument, Product
 from app.schemas.common import Page
 from app.schemas.knowledge import DocumentOut, SearchRequest, SearchResponse
 from app.worker.queue import enqueue_document_processing
@@ -56,6 +56,14 @@ async def upload_document(
     _check_brand(ctx, brand_id, "POST /knowledge/documents")
     if not db.get(Brand, brand_id):
         raise NotFoundError("品牌", str(brand_id))
+    # P1-09-U2：产品归属校验必须先于文件读取、旧文档归档、磁盘写入、数据库提交与入队，
+    # 拒绝跨品牌间接引用，且不产生任何孤儿文件或状态变更。
+    if product_id is not None:
+        product = db.get(Product, product_id)
+        if product is None:
+            raise NotFoundError("产品", str(product_id))
+        if product.brand_id != brand_id:
+            raise ValidationError("产品不属于当前上传品牌，拒绝跨品牌引用")
     doc_type = detect_doc_type(file.filename or "")
     # detect_doc_type 返回规范类型名（pdf/docx/markdown/txt/html），此处与扩展名集合对齐比较
     if ("." + doc_type) not in SUPPORTED_EXTENSIONS:

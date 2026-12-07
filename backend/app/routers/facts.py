@@ -45,8 +45,13 @@ def list_facts(
 def create_fact(payload: FactCreate, db: Session = Depends(get_db)) -> FactOut:
     if not db.get(Brand, payload.brand_id):
         raise NotFoundError("品牌", str(payload.brand_id))
-    if payload.product_id and not db.get(Product, payload.product_id):
-        raise NotFoundError("产品", str(payload.product_id))
+    if payload.product_id:
+        product = db.get(Product, payload.product_id)
+        if not product:
+            raise NotFoundError("产品", str(payload.product_id))
+        # P1-09-U1：产品必须属于当前品牌，拒绝跨品牌间接引用
+        if product.brand_id != payload.brand_id:
+            raise ValidationError("产品不属于当前品牌，拒绝跨品牌引用")
     # 已验证事实必须具备来源链接；推测内容不允许标记为 verified
     if payload.review_status == "verified" and not payload.source_url:
         raise ValidationError("已验证事实必须提供来源链接 source_url")
