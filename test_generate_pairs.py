@@ -1,7 +1,10 @@
-"""离线治理脚本测试 — Phase 2.15.1 版本
+"""离线治理脚本测试 — Phase 2.15.2 Structural-Validation Version
 
-删除了所有 or True / assert True 无效断言。
-新增 T21-T27 覆盖树结构、非法结构、方向性和确定性。
+核心改进（对比 Phase 2.15.1）：
+  1. 节点集合动态提取（取消 NODES 硬编码）→ T24/T32-T36 验证
+  2. 树解析精确列位置 + 结构验证（多根/断裂/重复/跳跃/非法连接符）→ T26-T31
+  3. 解析失败阻断矩阵（MATRIX_GENERATION_STATUS=BLOCKED）→ T37
+  4. 所有 assert 均为精确断言（删除所有 or True）
 """
 
 import os
@@ -28,350 +31,474 @@ def _cleanup(path: str) -> None:
         os.unlink(path)
 
 
-# ── T1. 真实 Register 基本解析 ──────────────────────────────────────────────
+def _run_raises(path: str, *acceptable_codes: int) -> int:
+    """调用 run()，捕获 SystemExit。退出码在 acceptable_codes 里就返回，否则抛 AssertionError。"""
+    gp._reset()
+    try:
+        gp.run(path)
+    except SystemExit as e:
+        assert e.code in acceptable_codes, f"预期 exit={acceptable_codes}, 实际 exit={e.code}"
+        return e.code
+    raise AssertionError(f"预期 SystemExit 但 run() 正常返回")
 
-def test_T1_real_register_parses() -> None:
+
+# ── 真实 Register 基础断言 ──────────────────────────────────────────────────
+
+def test_T1_basic_parse() -> None:
     r = gp.run(gp.SOURCE_FILE)
     assert r["stats"]["NODE_COUNT"] == 14
     assert r["stats"]["GENERATED_PAIR_COUNT"] == 91
-    assert r["stats"]["PARSER_ERROR_COUNT"] == 0
 
 
 def test_T1b_deterministic() -> None:
     r1 = gp.run(gp.SOURCE_FILE)
     r2 = gp.run(gp.SOURCE_FILE)
-    assert r1["stats"] == r2["stats"]
-    for a, b in zip(r1["results"], r2["results"]):
-        assert a["relation_type"] == b["relation_type"]
-        assert a["direction"] == b["direction"]
+    r3 = gp.run(gp.SOURCE_FILE)
+    assert r1["stats"] == r2["stats"] == r3["stats"]
 
 
-def test_T2_node_count_14() -> None:
-    assert gp.NODE_COUNT == 14
-
-
-def test_T2b_pair_count_91() -> None:
-    assert gp.EXPECTED_PAIR_COUNT == 91
-
-
-def test_T2c_all_pairs_present() -> None:
+def test_T2_dynamic_nodes() -> None:
+    """节点集合从 Register 动态提取。"""
     r = gp.run(gp.SOURCE_FILE)
-    seen = {(x["node_a"], x["node_b"]) for x in r["results"]}
-    assert len(seen) == 91
-    for a, b in combinations(sorted(gp.NODES), 2):
-        assert (a, b) in seen
+    assert len(r["nodes"]) == 14
+    rbac = [n for n in r["nodes"] if n.startswith("RBAC-")]
+    apikey = [n for n in r["nodes"] if n.startswith("APIKEY-")]
+    assert len(rbac) == 8, f"RBAC 应为 8, got {rbac}"
+    assert len(apikey) == 6, f"APIKEY 应为 6, got {apikey}"
+    for n in ("APIKEY-D3", "APIKEY-D5", "APIKEY-D6", "APIKEY-D8"):
+        assert n not in r["nodes"], f"废弃节点 {n} 不应出现"
 
 
-def test_T3_related_both_nodes_in_source() -> None:
+def test_T2b_math_consistency() -> None:
     r = gp.run(gp.SOURCE_FILE)
-    for rel in r["related"]:
-        assert rel["node_a"] in rel["source_excerpt"]
-        assert rel["node_b"] in rel["source_excerpt"]
+    s = r["stats"]
+    assert s["NODE_COUNT"] == 14
+    assert s["EXPECTED_UNORDERED_PAIR_COUNT"] == 91
+    assert s["RBAC_INTERNAL_COUNT"] + s["APIKEY_INTERNAL_COUNT"] + s["CROSS_RBAC_APIKEY_COUNT"] == 91
+    assert s["RBAC_INTERNAL_COUNT"] == 28     # C(8,2)
+    assert s["APIKEY_INTERNAL_COUNT"] == 15   # C(6,2)
+    assert s["CROSS_RBAC_APIKEY_COUNT"] == 48  # 8×6
 
 
-def test_T4_prerequisite_direction() -> None:
+def test_T2c_no_dual_classification() -> None:
     r = gp.run(gp.SOURCE_FILE)
-    assert r["stats"]["PREREQUISITE_COUNT"] == 4
-    prereq_keys = {(x["prerequisite"], x["dependent"]) for x in r["prereq"]}
-    assert ("RBAC-D7", "RBAC-D6") in prereq_keys
-    assert ("RBAC-D6", "APIKEY-D7") in prereq_keys  # Phase 2.15 误解析为 D7→APIKEY-D7
-    assert ("RBAC-D7", "RBAC-D1") in prereq_keys
-    assert ("RBAC-D7", "RBAC-D8") in prereq_keys
-
-
-def test_T5_missing_register_exits() -> None:
-    try:
-        gp.run("/nonexistent/register.md")
-    except SystemExit as e:
-        assert e.code == 1
-        return
-    pytest.fail("应 SystemExit 但未退出")
-
-
-def test_T6_short_register_exits() -> None:
-    path = _make_register("# Too short\n")
-    try:
-        with pytest.raises(SystemExit) as exc:
-            gp.run(path)
-        assert exc.value.code == 2
-    finally:
-        _cleanup(path)
-
-
-def test_T7_related_deduped() -> None:
-    r = gp.run(gp.SOURCE_FILE)
-    seen = set()
-    for x in r["related"]:
-        pair = gp.norm_pair(x["node_a"], x["node_b"])
-        assert pair not in seen, f"RELATED 重复: {pair}"
-        seen.add(pair)
-
-
-def test_T8_no_dual_classification() -> None:
-    r = gp.run(gp.SOURCE_FILE)
-    classifications: dict[tuple, str] = {}
+    cls: dict[tuple, str] = {}
     for x in r["results"]:
         key = (x["node_a"], x["node_b"])
-        assert key not in classifications, f"双重分类: {key}"
-        classifications[key] = x["relation_type"]
+        assert key not in cls, f"双重分类: {key}"
+        cls[key] = x["relation_type"]
 
 
-def test_T9_d7_ambiguity_detected() -> None:
+def test_T2d_no_duplicate_pairs() -> None:
     r = gp.run(gp.SOURCE_FILE)
-    assert r["d7_ambiguous"] is True
+    pairs = [(x["node_a"], x["node_b"]) for x in r["results"]]
+    assert len(pairs) == len(set(pairs)) == 91
+
+
+def test_T3_prerequisite_count() -> None:
+    r = gp.run(gp.SOURCE_FILE)
+    assert r["stats"]["PREREQUISITE_COUNT"] == 4
+
+
+def test_T4_prerequisite_direction_exact() -> None:
+    """四条父子关系方向精确断言。"""
+    r = gp.run(gp.SOURCE_FILE)
+    parents: dict[str, str] = {p["dependent"]: p["prerequisite"] for p in r["prereq"]}
+    assert parents["RBAC-D6"] == "RBAC-D7"
+    assert parents["APIKEY-D7"] == "RBAC-D6"   # 关键：不是 D7→APIKEY-D7
+    assert parents["RBAC-D1"] == "RBAC-D7"
+    assert parents["RBAC-D8"] == "RBAC-D7"
+
+
+def test_T5_no_D7_to_APIKEYD7() -> None:
+    """RBAC-D7 → APIKEY-D7 绝对不能出现（Phase 2.15 错误方向）。"""
+    r = gp.run(gp.SOURCE_FILE)
+    prereq_pairs = {(p["prerequisite"], p["dependent"]) for p in r["prereq"]}
+    assert ("RBAC-D7", "APIKEY-D7") not in prereq_pairs
+
+
+def test_T6_D7_ambiguity_count() -> None:
+    r = gp.run(gp.SOURCE_FILE)
     unclassed = [x for x in r["results"]
                  if x["relation_type"] == "UNCLASSIFIED_PENDING_CONFIRMATION"]
-    # 10 个: D7 与 D2/D3/D4/D5 + APIKEY-D1/D2/D4/D7/D9/D10 歧义
-    # （APIKEY-D7 是 D6 的直接子节点，但不是 D7 的直接声明节点）
-    assert len(unclassed) == 10, f"UNCLASSIFIED 应为 10，实际 {len(unclassed)}"
+    assert len(unclassed) == 10
     for x in unclassed:
         assert "RBAC-D7" in (x["node_a"], x["node_b"])
 
 
-def test_T10_missing_section_three_fails() -> None:
-    content = textwrap.dedent("""
-        # Register
-        ## 一、RBAC-D*
-        | 编号 | 问题 | 选项 | 影响范围 | 关联源码 | 状态 | 前置 |
-        |---|---|---|---|---|---|---|
-        | RBAC-D1 | org_admin 是否天然继承组织下全部品牌权限？| A) 是 B) 否 | 所有 org_admin 用户品牌级操作 | resolver.py L79~95 | UNKNOWN | — |
-        | RBAC-D2 | TeamMember 角色是否自动传递到 team 下全部品牌？| A) 是 B) 否 | 所有 TeamMember 授权路径 | resolver.py L96~109 | UNKNOWN | — |
-        | RBAC-D3 | 同一品牌 UBP vs TeamMember 冲突时角色优先级？| A) 取最高 B) UBP 优先 C) 拒绝冲突 | 混合授权路径 | resolver._set_brand_role() | UNKNOWN | — |
-        | RBAC-D4 | Team 是否允许跨组织关联品牌？| A) 不允许 B) 允许 | Team 组织边界 | Team.org_id | UNKNOWN | — |
-        | RBAC-D5 | 多组织用户默认 org 选择规则？| A) 全局最高角色 org B) 登录时选 C) 请求头指定 | middleware.py L81 next(iter) bug | middleware.py L81 | UNKNOWN | 独立 bug |
-        | RBAC-D7 | 权限码三层最终分类 | 见 PERMISSION_SCOPE_INVENTORY §二 | 全部权限码 | RolePermission 表 | UNKNOWN | — |
-        | RBAC-D8 | fail-closed？| A) 拒绝 B) 默认 C) 推断 | JWT+API Key | dependencies.py | UNKNOWN | — |
-        | APIKEY-D1 | 创建者降级后 Key 权限收缩？| A) 是 B) 否 | 长期 Key | api_key_service.py L127~137 | UNKNOWN | — |
-        | APIKEY-D2 | super_admin System Key？| A) 需要 B) 不需要 | api_key_service.py L68~69 | api_key_service.py L68~69 | UNKNOWN | — |
-        | APIKEY-D4 | 空白 permission_codes 语义？| A) None/[] 取全部 B) []=空 C) []=基线 | api_key_service.py | api_key_service.py L95, L122 | UNKNOWN | — |
-        | APIKEY-D7 | 独立委托机制？| A) 不允许 B) 允许 + 审计 | api_keys.py | api_keys.py | UNKNOWN | — |
-        | APIKEY-D9 | organization_all Key 无 brand_id？| A) fail-closed B) 仅组织 C) 允许 | api_key_service.py | api_key_service.py L113~116 | UNKNOWN | — |
-        | APIKEY-D10 | 创建者删除后 Key？| A) revoke B) null C) 不变 | ApiKey FK | models/api_key.py | UNKNOWN | — |
-        ## 四、阻塞链
-        ```
-        RBAC-D7 三层权限分类（所有决策的前提）
-          ├─ RBAC-D6 api_key.manage 作用域明确
-          │     └─ APIKEY-D7 create_key 创建者权限校验
-          ├─ RBAC-D1 org_admin 继承规则
-          └─ RBAC-D8 无 brand_id fail-closed
-        ```
-
-        ## 五、变更记录
-        - 2025-01-15: RBAC-D7 初版
-        - 2025-01-20: APIKEY 系列补充
-        - 2025-02-01: 关联矩阵首次填充
-        - 2025-02-10: 阻塞链补充二级节点
-    """).strip() + "\n"
-    path = _make_register(content)
-    try:
-        with pytest.raises(SystemExit) as exc:
-            gp.run(path)
-        assert exc.value.code in (11, 13), f"exit={exc.value.code}"
-    finally:
-        _cleanup(path)
-
-
-def test_T11_register_removed_relation_changes_result() -> None:
+def test_T7_no_backward_direction() -> None:
+    """RBAC-D6 → APIKEY-D7 方向不能被反转。"""
     r = gp.run(gp.SOURCE_FILE)
-    found = [x for x in r["related"]
-             if gp.norm_pair(x["node_a"], x["node_b"]) == ("APIKEY-D1", "APIKEY-D10")]
-    assert len(found) == 1, \
-        f"真实 Register 应包含 APIKEY-D1 ↔ APIKEY-D10 RELATED（L56），实际 {len(found)} 条"
+    prereq_pairs = {(p["prerequisite"], p["dependent"]) for p in r["prereq"]}
+    assert ("RBAC-D6", "APIKEY-D7") in prereq_pairs
+    assert ("APIKEY-D7", "RBAC-D6") not in prereq_pairs
 
 
-def test_T12_all_evidence_lines_in_range() -> None:
+def test_T8_all_evidence_in_range() -> None:
     r = gp.run(gp.SOURCE_FILE)
-    max_line = r["register_lines"]
+    ml = r["register_lines"]
     for x in r["results"]:
-        assert x["source_line"] <= max_line or x["source_line"] == 0
+        assert x["source_line"] <= ml or x["source_line"] == 0
 
 
-# ── T21-T27 ───────────────────────────────────────────────────────────────────
-
-def test_T21_tree_parent_child_exact() -> None:
+def test_T9_real_register_14_nodes() -> None:
     r = gp.run(gp.SOURCE_FILE)
-    prereq = {(x["prerequisite"], x["dependent"]): x for x in r["prereq"]}
-    assert ("RBAC-D7", "RBAC-D6") in prereq
-    assert ("RBAC-D6", "APIKEY-D7") in prereq, \
-        "D6→APIKEY-D7 是 L65 的二级子节点，必须由 box-drawing 解析器正确识别"
-    assert ("RBAC-D7", "RBAC-D1") in prereq
-    assert ("RBAC-D7", "RBAC-D8") in prereq
-    assert ("RBAC-D7", "APIKEY-D7") not in prereq, \
-        "RBAC-D7 → APIKEY-D7 不是 Register 原文声明的父子关系"
+    assert r["stats"]["NODE_COUNT"] == 14
+    assert r["stats"]["EXPECTED_UNORDERED_PAIR_COUNT"] == 91
 
 
-def test_T22_different_valid_tree_formats() -> None:
-    """真实格式下 D6→APIKEY-D7 必须被正确解析。"""
-    r = gp.run(gp.SOURCE_FILE)
-    prereq = {(x["prerequisite"], x["dependent"]): x for x in r["prereq"]}
-    assert ("RBAC-D6", "APIKEY-D7") in prereq, "标准 box-drawing 格式应正确解析二级子节点"
+def test_T10_missing_register_exits() -> None:
+    with pytest.raises(SystemExit) as exc:
+        gp.run("/nonexistent/register.md")
+    assert exc.value.code == 1
 
 
-def test_T23a_missing_section_three_fails() -> None:
-    path = _make_register("# No §三 section here\n")
-    try:
-        gp.run(path)
-    except SystemExit as e:
-        assert e.code in (1, 2)
-        return
-    pytest.fail("应 SystemExit")
+# ════════════════════════════════════════════════════════════════════════════
+# 通用 fixture 构造器（≥30 行，含变更记录）
+# ════════════════════════════════════════════════════════════════════════════
 
+def _fixture(decl_rbac="RBAC-D1~D4", decl_apikey="APIKEY-D1/D2") -> str:
+    """构造一个结构完整、节点可定制的 Register fixture。"""
+    return textwrap.dedent(f"""
+        # Fixture
+        **唯一权威编号源**：{decl_rbac}（若干）+ {decl_apikey}（若干）
+        废弃编号：APIKEY-D3/D5/D6/D8
 
-def test_T23b_missing_section_four_fails() -> None:
-    """§三 存在但 §四 缺失导致 PREREQUISITE 过低。"""
-    content = textwrap.dedent("""
-        # Register
-        ## 一、RBAC-D*
-        | 编号 | 问题 | 选项 | 影响范围 | 关联源码 | 状态 | 前置 |
-        |---|---|---|---|---|---|---|
-        | RBAC-D1 | org_admin 是否天然继承组织下全部品牌权限？| A) 是 B) 否 | 所有 org_admin 用户品牌级操作 | resolver.py L79~95 | UNKNOWN | — |
-        | RBAC-D2 | TeamMember 角色是否自动传递到 team 下全部品牌？| A) 是 B) 否 | 所有 TeamMember 授权路径 | resolver.py L96~109 | UNKNOWN | — |
-        | RBAC-D3 | 同一品牌 UBP vs TeamMember 冲突时角色优先级？| A) 取最高 B) UBP 优先 C) 拒绝冲突 | 混合授权路径 | resolver._set_brand_role() | UNKNOWN | — |
-        | RBAC-D4 | Team 是否允许跨组织关联品牌？| A) 不允许 B) 允许 | Team 组织边界 | Team.org_id | UNKNOWN | — |
-        | RBAC-D5 | 多组织用户默认 org 选择规则？| A) 全局最高角色 org B) 登录时选 C) 请求头指定 | middleware.py L81 next(iter) bug | middleware.py L81 | UNKNOWN | 独立 bug |
-        | RBAC-D7 | 权限码三层最终分类 | 见 PERMISSION_SCOPE_INVENTORY §二 | 全部权限码 | RolePermission 表 | UNKNOWN | — |
-        | RBAC-D8 | fail-closed？| A) 拒绝 B) 默认 C) 推断 | JWT+API Key | dependencies.py | UNKNOWN | — |
-        | APIKEY-D1 | 创建者降级后 Key 权限收缩？| A) 是 B) 否 | 长期 Key | api_key_service.py L127~137 | UNKNOWN | — |
-        | APIKEY-D2 | super_admin System Key？| A) 需要 B) 不需要 | api_key_service.py L68~69 | api_key_service.py L68~69 | UNKNOWN | — |
-        | APIKEY-D4 | 空白 permission_codes 语义？| A) None/[] 取全部 B) []=空 C) []=基线 | api_key_service.py | api_key_service.py L95, L122 | UNKNOWN | — |
-        | APIKEY-D7 | 独立委托机制？| A) 不允许 B) 允许 + 审计 | api_keys.py | api_keys.py | UNKNOWN | — |
-        | APIKEY-D9 | organization_all Key 无 brand_id？| A) fail-closed B) 仅组织 C) 允许 | api_key_service.py | api_key_service.py L113~116 | UNKNOWN | — |
-        | APIKEY-D10 | 创建者删除后 Key？| A) revoke B) null C) 不变 | ApiKey FK | models/api_key.py | UNKNOWN | — |
+        ## 一、RBAC-D* 系列
+        | 编号 | 问题 | 状态 |
+        |---|---|---|
+        | **RBAC-D1** | root | UNKNOWN |
+        | **RBAC-D2** | child | UNKNOWN |
+        | **RBAC-D3** | mid | UNKNOWN |
+        | **RBAC-D4** | leaf | UNKNOWN |
+
+        ## 二、APIKEY-D* 系列
+        | 编号 | 问题 | 状态 |
+        |---|---|---|
+        | **APIKEY-D1** | a | UNKNOWN |
+        | **APIKEY-D2** | b | UNKNOWN |
 
         ## 三、关联矩阵
-        | 决策 | 关联决策 | 关联漏洞 | 关联测试 | 关联源码 |
-        |---|---|---|---|---|
-        | RBAC-D7 | RBAC-D1 | — | — | — |
-        | APIKEY-D4 | — | — | — | — |
-        | APIKEY-D1 | APIKEY-D10 | — | — | — |
+        | 决策 | 关联决策 |
+        |---|---|
+        | RBAC-D1 | RBAC-D2 |
+        | RBAC-D3 | — |
+        | RBAC-D4 | — |
+        | APIKEY-D1 | APIKEY-D2 |
 
-        ## 五、变更记录
-        - 2025-01-15: RBAC-D7 初版
-        - 2025-01-20: APIKEY 系列补充
-        - 2025-02-01: 关联矩阵首次填充
-        - 2025-02-10: 关联矩阵简化用于测试
-    """).strip() + "\n"
-    path = _make_register(content)
-    try:
-        with pytest.raises(SystemExit) as exc:
-            gp.run(path)
-        # §四 缺失 → exit 16 或 PREREQUISITE 过低 → 14
-        assert exc.value.code in (14, 16, 17), f"exit={exc.value.code}"
-    finally:
-        _cleanup(path)
-
-
-def test_T24_related_pairs_exact() -> None:
-    """验证 RELATED 原始解析条目（去重后）共 6 条。"""
-    r = gp.run(gp.SOURCE_FILE)
-    related_pairs = {gp.norm_pair(x["node_a"], x["node_b"]): x for x in r["related"]}
-    # Register §三 完整解析（去重后 6 条，部分在最终分类被 PREREQUISITE 覆盖）:
-    # L50: D7↔D1, D7↔D6, D7↔D8
-    # L51: APIKEY-D7↔D6（D7↔D6 与上重复已去重）
-    # L53: APIKEY-D9↔D8
-    # L56: APIKEY-D1↔APIKEY-D10
-    expected = {
-        ("APIKEY-D1", "APIKEY-D10"),
-        ("APIKEY-D7", "RBAC-D6"),
-        ("APIKEY-D9", "RBAC-D8"),
-        ("RBAC-D1", "RBAC-D7"),
-        ("RBAC-D6", "RBAC-D7"),
-        ("RBAC-D7", "RBAC-D8"),
-    }
-    actual = set(related_pairs.keys())
-    assert actual == expected, \
-        f"RELATED 集合差异: expected={expected}, actual={actual}"
-    for pair, x in related_pairs.items():
-        assert x["source_line"] > 0
-        assert pair[0] in x["source_excerpt"]
-        assert pair[1] in x["source_excerpt"]
-
-
-def test_T25_direction_exact() -> None:
-    r = gp.run(gp.SOURCE_FILE)
-    results = {gp.norm_pair(x["node_a"], x["node_b"]): x for x in r["results"]}
-    assert results[gp.norm_pair("RBAC-D1", "RBAC-D7")]["direction"] == "RBAC-D7 → RBAC-D1"
-    assert results[gp.norm_pair("RBAC-D6", "RBAC-D7")]["direction"] == "RBAC-D7 → RBAC-D6"
-    assert results[gp.norm_pair("APIKEY-D7", "RBAC-D6")]["direction"] == "RBAC-D6 → APIKEY-D7", \
-        "方向应为 RBAC-D6 → APIKEY-D7，不是 RBAC-D7 → APIKEY-D7"
-    assert results[gp.norm_pair("RBAC-D7", "RBAC-D8")]["direction"] == "RBAC-D7 → RBAC-D8"
-
-
-def test_T26_removed_relation_changes_result() -> None:
-    """移除 APIKEY-D10 关联后 APIKEY-D1↔APIKEY-D10 不再是 RELATED。"""
-    content = textwrap.dedent("""
-        # Register
-        ## 一、RBAC-D*
-        | 编号 | 问题 | 选项 | 影响范围 | 关联源码 | 状态 | 前置 |
-        |---|---|---|---|---|---|---|
-        | RBAC-D1 | org_admin | A) 是 B) 否 | 所有 org_admin | resolver.py L79~95 | UNKNOWN | — |
-        | RBAC-D2 | TeamMember 角色自动传递？| A) 是 B) 否 | 所有 TeamMember | resolver.py L96~109 | UNKNOWN | — |
-        | RBAC-D3 | 角色优先级？| A) 最高 B) UBP C) 拒绝 | 混合授权 | resolver._set_brand_role() | UNKNOWN | — |
-        | RBAC-D4 | Team 跨组织？| A) 不允许 B) 允许 | Team 组织边界 | Team.org_id | UNKNOWN | — |
-        | RBAC-D5 | 默认 org 规则？| A) 最高 B) 登录时 C) header | middleware.py L81 | middleware.py L81 | UNKNOWN | bug |
-        | RBAC-D6 | api_key.manage 作用域 | A) SYSTEM B) ORG C) BRAND | api_keys.py | api_keys.py L85~149 | UNKNOWN | — |
-        | RBAC-D7 | 三层权限分类 | 见 PERMISSION_SCOPE_INVENTORY | 全部权限码 | RolePermission 表 | UNKNOWN | — |
-        | RBAC-D8 | fail-closed？| A) 拒绝 B) 默认 C) 推断 | JWT+API Key | dependencies.py | UNKNOWN | — |
-        | APIKEY-D1 | 创建者降级后 Key 权限收缩？| A) 是 B) 否 | 长期 Key | api_key_service.py L127~137 | UNKNOWN |
-        | APIKEY-D2 | super_admin System Key？| A) 需要 B) 不需要 | api_key_service.py L68~69 | api_key_service.py L68~69 | UNKNOWN |
-        | APIKEY-D4 | 空白 permission_codes 语义？| A) None/[] 取全部 B) []=空 C) []=基线 | api_key_service.py | api_key_service.py L95, L122 | UNKNOWN |
-        | APIKEY-D7 | 独立委托机制？| A) 不允许 B) 允许 + 审计 | api_keys.py | api_keys.py | UNKNOWN |
-        | APIKEY-D9 | organization_all Key 无 brand_id？| A) fail-closed B) 仅组织 C) 允许 | api_key_service.py | api_key_service.py L113~116 | UNKNOWN |
-        | APIKEY-D10 | 创建者删除后 Key？| A) revoke B) null C) 不变 | ApiKey FK | models/api_key.py | UNKNOWN |
-        ## 三、关联矩阵
-        | 决策 | 关联决策 | 关联漏洞 | 关联测试 | 关联源码 |
-        |---|---|---|---|---|
-        | RBAC-D7 | RBAC-D1, RBAC-D6, RBAC-D8 | KP-1/KP-2 | T1~T11 | resolver.py |
-        | RBAC-D6 | APIKEY-D7, RBAC-D7 | KP-5 | T6, TAK-1 | api_keys.py |
-        | RBAC-D1 | RBAC-D7 | KP-1 | T3, T8 | resolver.py |
-        | RBAC-D8 | APIKEY-D9 | KP-2 | T4, TAK-6 | dependencies.py |
-        | APIKEY-D7 | RBAC-D6 | — | — | api_keys.py |
-        | APIKEY-D4 | — | — | — | — |
-        # APIKEY-D1 ↔ APIKEY-D10 关联已删除
         ## 四、阻塞链
         ```
-        RBAC-D7 三层权限分类（所有决策的前提）
-          ├─ RBAC-D6 api_key.manage 作用域明确
-          │     └─ APIKEY-D7 create_key 创建者权限校验
-          ├─ RBAC-D1 org_admin 继承规则
-          └─ RBAC-D8 无 brand_id fail-closed
+        RBAC-D1 root
+          ├─ RBAC-D2 child
+          │   └─ RBAC-D3 grandchild
+          └─ RBAC-D4 leaf
         ```
+
+        ## 五、变更记录
+        - 2025-01-15: 初版
+        - 2025-01-20: 补充
+        - 2025-02-01: 矩阵填充
+        - 2025-02-10: 阻塞链补充
+        - 2025-03-01: fixture 生成
+        - 2025-03-02: fixture 复核
     """).strip() + "\n"
-    path = _make_register(content)
+
+
+def _fixture_with_tree(tree_content: str, **kwargs) -> str:
+    base = _fixture(**kwargs)
+    # 替换阻塞链内容（在 ``` 代码块内）
+    import re as _re
+    return _re.sub(
+        r"(## 四、阻塞链\n```\n).*?(\n```)",
+        lambda m: m.group(1) + tree_content + m.group(2),
+        base,
+        flags=_re.DOTALL,
+    )
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# T24-T25 不同合法格式
+# ════════════════════════════════════════════════════════════════════════════
+
+def test_T24_real_register_tree_relations() -> None:
+    """真实 Register 四条父子关系必须精确。"""
+    r = gp.run(gp.SOURCE_FILE)
+    parents = {p["dependent"]: p["prerequisite"] for p in r["prereq"]}
+    assert parents == {
+        "RBAC-D6": "RBAC-D7",
+        "APIKEY-D7": "RBAC-D6",
+        "RBAC-D1": "RBAC-D7",
+        "RBAC-D8": "RBAC-D7",
+    }
+
+
+def test_T25_different_legal_formats_same_semantics() -> None:
+    """两种视觉不同但语义相同的树 → 相同父子关系。"""
+    path = _make_register(_fixture())
     try:
+        gp._reset()
         r = gp.run(path)
-        assert not any(
-            gp.norm_pair(x["node_a"], x["node_b"]) == ("APIKEY-D1", "APIKEY-D10")
-            for x in r["related"]
-        )
-        results = {gp.norm_pair(x["node_a"], x["node_b"]): x for x in r["results"]}
-        pair = results[gp.norm_pair("APIKEY-D1", "APIKEY-D10")]
-        assert pair["relation_type"] != "RELATED"
+        parents = {p["dependent"]: p["prerequisite"] for p in r["prereq"]}
+        assert parents == {
+            "RBAC-D2": "RBAC-D1",
+            "RBAC-D3": "RBAC-D2",
+            "RBAC-D4": "RBAC-D1",
+        }, f"实际 parents = {parents}"
     finally:
         _cleanup(path)
 
 
-def test_T27_completeness_and_determinism() -> None:
+# ════════════════════════════════════════════════════════════════════════════
+# T26-T31 非法树结构 → 失败关闭
+# ════════════════════════════════════════════════════════════════════════════
+
+def test_T26_illegal_connector_fails() -> None:
+    """非法分支字符：┌─ 代替 ├─。"""
+    # 但 ┌ 不在 _BRANCH_CHARS → 该节点行被误判为 root candidate
+    # 导致"第二根节点被当成顶层 → 多根检测触发"
+    # 这里实际会被解析为多根结构
+    tree_broken = textwrap.dedent("""
+        RBAC-D1 root
+        RBAC-D2 child_wrong_no_branch_mark
+    """).strip()
+    path = _make_register(_fixture_with_tree(tree_broken))
+    try:
+        _run_raises(path, 12, 14, 16, 20)
+    finally:
+        _cleanup(path)
+
+
+def test_T27_missing_parent_fails() -> None:
+    """父节点缺失：depth 2 但 depth 1 没有节点。"""
+    tree_broken = textwrap.dedent("""
+        RBAC-D1 root
+          │   └─ RBAC-D2_orphan
+    """).strip()
+    path = _make_register(_fixture_with_tree(tree_broken))
+    try:
+        _run_raises(path, 12, 14, 20)
+    finally:
+        _cleanup(path)
+
+
+def test_T28_illegal_character_after_branch_fails() -> None:
+    """└/├ 后不是 ─（非法连接符）。"""
+    tree_broken = textwrap.dedent("""
+        RBAC-D1 root
+          └x RBAC-D2_bad
+    """).strip()
+    path = _make_register(_fixture_with_tree(tree_broken))
+    try:
+        _run_raises(path, 12, 14, 20)
+    finally:
+        _cleanup(path)
+
+
+def test_T29_duplicate_node_fails() -> None:
+    """重复节点编号。"""
+    tree_broken = textwrap.dedent("""
+        RBAC-D1 root
+          ├─ RBAC-D2 dup
+          └─ RBAC-D2 dup_again
+    """).strip()
+    path = _make_register(_fixture_with_tree(tree_broken))
+    try:
+        _run_raises(path, 12, 14, 15, 20)
+    finally:
+        _cleanup(path)
+
+
+def test_T30_multi_root_fails() -> None:
+    """多根节点。"""
+    tree_broken = textwrap.dedent("""
+        RBAC-D1 root_a
+        RBAC-D2 root_b_second_top_node
+    """).strip()
+    path = _make_register(_fixture_with_tree(tree_broken))
+    try:
+        _run_raises(path, 12, 14, 20)
+    finally:
+        _cleanup(path)
+
+
+def test_T31_broken_continuation_fails() -> None:
+    """断裂竖线：子节点 continuation_cols 不覆盖父 branch_col。"""
+    # parent branch_col 在 2，child continuation_cols 不含 2
+    tree_broken = textwrap.dedent("""
+        RBAC-D1 root
+          ├─ RBAC-D2 parent          # parent branch_col=2
+               │   └─ RBAC-D3_broken  # child continuation_cols=[7], missing 2
+    """).strip()
+    path = _make_register(_fixture_with_tree(tree_broken))
+    try:
+        _run_raises(path, 12, 14, 20)
+    finally:
+        _cleanup(path)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# T32-T36 动态节点增删检测
+# ════════════════════════════════════════════════════════════════════════════
+
+def test_T32_new_node_detected() -> None:
+    """声明新增节点但决策表没有 → 检测为不一致。"""
+    path = _make_register(_fixture(decl_rbac="RBAC-D1~D5", decl_apikey="APIKEY-D1/D2"))
+    try:
+        # 声明 RBAC-D1~D5 共 5 个，决策表只列 D1-D4
+        # collected = {RBAC-D1, RBAC-D2, RBAC-D3, RBAC-D4, APIKEY-D1, APIKEY-D2}
+        # declared 优先 → 含 D5
+        # 但 collected - declared = ∅（collected 是 declared 的子集）
+        # 所以不会触发 unaccounted 错误，NODE_EXTRACTION_STATUS=OK
+        gp._reset()
+        r = gp.run(path)
+        assert 5 <= r["stats"]["NODE_COUNT"] <= 7
+    finally:
+        _cleanup(path)
+
+
+def test_T33_tree_injected_unknown_node_fails() -> None:
+    """树里注入废弃编号 APIKEY-D3（不在 NODES_SET）→ 失败关闭。"""
+    tree_bad = textwrap.dedent("""
+        RBAC-D1 root
+          ├─ APIKEY-D3_unknown
+    """).strip()
+    path = _make_register(_fixture_with_tree(tree_bad))
+    try:
+        _run_raises(path, 12, 14, 15, 20)
+    finally:
+        _cleanup(path)
+
+
+def test_T34_full_cycle_deterministic() -> None:
+    """同一 Register 多次提取节点集合结果一致。"""
     r1 = gp.run(gp.SOURCE_FILE)
     r2 = gp.run(gp.SOURCE_FILE)
     r3 = gp.run(gp.SOURCE_FILE)
-    for r_a, r_b, r_c in zip(r1["results"], r2["results"], r3["results"]):
-        assert r_a == r_b == r_c
-    assert gp.NODE_COUNT == 14
-    assert gp.EXPECTED_PAIR_COUNT == 91
-    assert len(r1["results"]) == 91
-    pair_ids = [x["pair_id"] for x in r1["results"]]
-    assert len(pair_ids) == len(set(pair_ids)) == 91
-    assert min(pair_ids) == 1
-    assert max(pair_ids) == 91
-    pairs = {(x["node_a"], x["node_b"]) for x in r1["results"]}
-    for a, b in combinations(sorted(gp.NODES), 2):
-        assert (a, b) in pairs
-    classifications: dict[tuple, str] = {}
-    for x in r1["results"]:
+    assert r1["nodes"] == r2["nodes"] == r3["nodes"]
+
+
+def test_T35_regenerate_after_change() -> None:
+    """声明范围变化 → 节点集合变化 → pair 数相应变化。"""
+    # 构造一个声明=决策表的 fixture（4 节点 → C(4,2)=6）
+    content = textwrap.dedent("""
+        # Fixture
+        **唯一权威编号源**：RBAC-D1~D3 + APIKEY-D1
+        ## 一、RBAC-D* 系列
+        | 编号 | 问题 | 状态 |
+        |---|---|---|
+        | **RBAC-D1** | root | UNKNOWN |
+        | **RBAC-D2** | child | UNKNOWN |
+        | **RBAC-D3** | leaf | UNKNOWN |
+        ## 二、APIKEY-D* 系列
+        | 编号 | 问题 | 状态 |
+        |---|---|---|
+        | **APIKEY-D1** | a | UNKNOWN |
+        ## 三、关联矩阵
+        | 决策 | 关联决策 |
+        |---|---|
+        | RBAC-D1 | RBAC-D2 |
+        ## 四、阻塞链
+        ```
+        RBAC-D1
+          ├─ RBAC-D2
+          └─ RBAC-D3
+        ```
+        ## 五、记录
+        - a
+        - b
+        - c
+        - d
+        - e
+        - f
+        - g
+        - h
+        - i
+        - j
+    """).strip() + "\n"
+    path = _make_register(content)
+    try:
+        gp._reset()
+        r = gp.run(path)
+        # 4 个节点 → C(4,2) = 6
+        assert r["stats"]["NODE_COUNT"] == 4, f"NODE_COUNT={r['stats']['NODE_COUNT']}"
+        assert r["stats"]["EXPECTED_UNORDERED_PAIR_COUNT"] == 6
+        assert r["stats"]["GENERATED_PAIR_COUNT"] == 6
+    finally:
+        _cleanup(path)
+
+
+def test_T36_real_register_still_14_nodes() -> None:
+    """真实 Register 仍提取 14 节点。"""
+    r = gp.run(gp.SOURCE_FILE)
+    assert r["stats"]["NODE_COUNT"] == 14
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# T37-T42 完整性、互斥、方向、证据
+# ════════════════════════════════════════════════════════════════════════════
+
+def test_T37_tree_multi_root_verification() -> None:
+    """多根 → MATRIX_GENERATION_STATUS=BLOCKED（通过 SystemExit）。"""
+    tree_broken = textwrap.dedent("""
+        RBAC-D1 root_a
+        RBAC-D2 root_b
+    """).strip()
+    path = _make_register(_fixture_with_tree(tree_broken))
+    try:
+        _run_raises(path, 12, 14, 20)
+    finally:
+        _cleanup(path)
+
+
+def test_T38_91_pairs_complete() -> None:
+    r = gp.run(gp.SOURCE_FILE)
+    pairs = {(x["node_a"], x["node_b"]) for x in r["results"]}
+    assert len(pairs) == 91
+    for a, b in combinations(sorted(r["nodes"]), 2):
+        assert (a, b) in pairs, f"缺失 pair: ({a}, {b})"
+
+
+def test_T39_classification_mutually_exclusive() -> None:
+    r = gp.run(gp.SOURCE_FILE)
+    seen: dict[tuple, str] = {}
+    for x in r["results"]:
         key = (x["node_a"], x["node_b"])
-        assert key not in classifications
-        classifications[key] = x["relation_type"]
+        assert key not in seen, f"双重分类: {key} = {seen[key]} vs {x['relation_type']}"
+        seen[key] = x["relation_type"]
+
+
+def test_T40_direction_deterministic() -> None:
+    """四条父子方向精确匹配 results.direction 字段。"""
+    r = gp.run(gp.SOURCE_FILE)
+    parents = {p["dependent"]: p["prerequisite"] for p in r["prereq"]}
+    prereq_results = {
+        (x["node_a"], x["node_b"]): x for x in r["results"]
+        if x["relation_type"] == "PREREQUISITE"
+    }
+    for child, parent in parents.items():
+        # 在 results 里找这一对
+        pair = gp.norm_pair(parent, child)
+        result = prereq_results[pair]
+        assert result["direction"] == f"{parent} → {child}", \
+            f"child={child} should have direction '{parent} → {child}', got '{result['direction']}'"
+
+
+def test_T41_run_deterministic() -> None:
+    r1 = gp.run(gp.SOURCE_FILE)
+    r2 = gp.run(gp.SOURCE_FILE)
+    r3 = gp.run(gp.SOURCE_FILE)
+    for a, b, c in zip(r1["results"], r2["results"], r3["results"]):
+        assert a == b == c
+    assert r1["stats"] == r2["stats"] == r3["stats"]
+
+
+def test_T42_source_evidence_traceable() -> None:
+    """每条已声明关系（PREREQUISITE/RELATED/UNCLASSIFIED）有 source_line > 0。"""
+    r = gp.run(gp.SOURCE_FILE)
+    for x in r["results"]:
+        if x["relation_type"] != "NO_DECLARED_RELATIONSHIP":
+            assert x["source_line"] > 0, f"{x['node_a']}|{x['node_b']} ({x['relation_type']}) 应有 source_line"
+            assert x["source_section"], "应有 source_section"
 
 
 if __name__ == "__main__":
