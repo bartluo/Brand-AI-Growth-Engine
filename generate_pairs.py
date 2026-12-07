@@ -1,20 +1,72 @@
 #!/usr/bin/env python3
-"""Decision Pair Relation Classifier — Phase 2.15.2 Structural-Validation Version.
+"""Decision Pair Relation Classifier — Phase 2.15.3 Dynamic Node Integrity & Strict Tree Parser.
 
-对比 Phase 2.15.1 的结构改进：
-  1. 节点集合从 Register L6 + §一/§二 决策表**动态提取**，
-     完全取消 NODES 硬编码。节点增删自动检测。
-  2. §四 树结构解析升级为**精确列位置 + 结构验证**：
-     - 每个节点的分支锚点列（├/└ 出现的 index）
-     - 竖线列位置集合（不是单纯 count）
-     - 父节点链的竖线列必须完整覆盖
-     - 检测：多根、重复节点、断裂竖线、非法层级跳跃、
-             无法归属节点、非法连接符
-  3. 解析失败 → 矩阵阻断（MATRIX_GENERATION_STATUS=BLOCKED），
-     不会再输出一份看似完整但错误的 91 对矩阵。
-  4. NO_DECLARED_RELATIONSHIP 严格依赖"所有解析成功"的前提。
+本版本相对 Phase 2.15.2 的结构性修复（治理工具，不触碰 backend/ 业务源码）：
+
+  1. 动态节点完整性（P0 修复）
+     - 取消一切静态权威 NODES 集合；节点只从 Register 动态提取。
+     - 声明侧（L6 唯一权威编号源）与决策表侧（§一/§二）均先保留**原始序列**，
+       在序列级别检测重复（DUPLICATE_DECLARATIONS / DUPLICATE_DECISION_RECORDS），
+       检测通过后才允许转换为集合。
+     - **双向**集合一致性：
+           declared - collected => MISSING_FROM_DECISION_TABLE
+           collected - declared => UNDECLARED_DECISION_NODES
+       任一方向不一致即 NODE_EXTRACTION_STATUS != VALID 并阻断矩阵。
+     - 节点编号规范化（大小写/空白）后产生的碰撞同样按重复拒绝，不去重掩盖。
+     - 未知编号（不符合 RBAC-Dn / APIKEY-Dn 语法）单独记录 UNKNOWN_NODE_IDS。
+     - 节点数 N 与组合数 C(N,2) 全部动态计算，不存在 14 / 91 硬编码计算常量。
+
+  2. 严格树形语法 + 列位置解析（P0 修复）
+     - 先定义语法（见本文件「严格树形语法规范」注释块），再编写解析器。
+     - 每个树节点建立完整结构记录：node_id/label/source_line/source_text/
+       parent_id/depth/branch_type/branch_column/continuation_columns/ancestor_path。
+     - 深度由分支符号列位置（branch_column）决定，禁止 text.count("│") 算深度。
+     - 每个非根节点验证**完整祖先路径**：其 continuation_columns 必须恰好等于
+       根→父路径上所有 MIDDLE 祖先的分支列集合（一个都不能缺、一个都不能多）。
+     - 非法连接符（┌ ┐ ┬ 等）、多分支符号、缺连接线、根前结构符、层级跳跃、
+       多根、孤立节点、重复节点、父缺失、循环父子全部以独立错误码拒绝。
+
+  3. 失败关闭（fail-closed）
+     - PARSER_STATUS / NODE_EXTRACTION_STATUS / TREE_VALIDATION_STATUS 任一非 VALID，
+       立即在矩阵构建之前 SystemExit，绝不产出部分矩阵，也不把异常降级为 warning。
 
 权威源: STAGE_17_RBAC_P1_PHASE2_BUSINESS_DECISION_REGISTER.md
+
+────────────────────────────────────────────────────────────────────────────────
+严格树形语法规范（先语法、后解析；与真实 Register §四 L63-L68 逐一核对）
+────────────────────────────────────────────────────────────────────────────────
+合法结构字符（且仅允许这四个）：
+    │  U+2502 BOX DRAWINGS LIGHT VERTICAL        祖先分支延续符
+    ├  U+251C LIGHT VERTICAL AND RIGHT           非末位子节点分支符（MIDDLE）
+    └  U+2514 LIGHT UP AND RIGHT                 末位子节点分支符（LAST）
+    ─  U+2500 LIGHT HORIZONTAL                   分支连接线
+
+合法产生式（col 为 0-based 字符列位置）：
+    ROOT       := 行首即节点编号，分支符数量 = 0，延续符数量 = 0，depth = 0
+    CHILD      := PREFIX BRANCH CONNECTOR NODE
+    PREFIX     := { │ at col | col in continuation_columns }*   # 仅由延续符与空格组成
+    BRANCH     := (├ | └) at branch_column                        # 每行恰好一个
+    CONNECTOR  := ─+                                              # 分支符后至少一个 ─
+    NODE       := 空白* (RBAC-D[0-9]+ | APIKEY-D[0-9]+) 标签...
+
+层级规则：
+    G1 深度 depth = len(continuation_columns) + 1（根 depth=0）；
+       同一 branch_column 在全树中必须始终映射到同一 depth，否则列深度不一致。
+    G2 depth 只能比当前已出现最大深度 +1（禁止层级跳跃，跳过的层级无父节点）。
+    G3 设节点的 MIDDLE 祖先分支列集合为 M：
+          continuation_columns 必须 == M（完整祖先路径，逐列精确相等）。
+       即根→父路径上每个仍有后续兄弟的祖先，其分支列必须在本行以 │ 延续；
+       LAST 祖先的分支列不得再出现 │；不得出现任何多余竖线列。
+    G4 分支符后必须紧跟至少一个 ─（T47 缺连接线拒绝）。
+    G5 全树恰好一个 ROOT；每个非根节点必须能在 depth-1 找到已解析父节点；
+       父链不得成环；节点编号不得重复。
+    G6 真实 Register 的列位置不是规整 4 列网格（APIKEY-D7 行为 "  │     └─"，
+       branch_column=8、continuation_columns={2}），解析器只认实际列位置，
+       不假设固定缩进宽度。
+
+非法结构字符（出现即拒绝，各自独立错误码，不得互相替代测试）：
+    ┌ U+250C、┐ U+2510、┬ U+252C，以及任何不在 {│,├,└,─} 内的盒绘字符。
+────────────────────────────────────────────────────────────────────────────────
 """
 
 from __future__ import annotations
@@ -34,30 +86,67 @@ SOURCE_FILE = os.path.join(
     "STAGE_17_RBAC_P1_PHASE2_BUSINESS_DECISION_REGISTER.md",
 )
 
-_NODE_ID_RE = re.compile(r"(RBAC-D\d+|APIKEY-D\d+)")
+# 节点编号语法：只接受这两个前缀 + 正整数。规范化时统一大写、去空白。
+# 尾部负向边界 (?!\w) 防止把 RBAC-D4X 这类非法 token 的合法前缀 RBAC-D4 吞掉（T68）。
+_NODE_ID_RE = re.compile(r"(RBAC-D\d+|APIKEY-D\d+)(?!\w)")
+# 声明行解析需兼容大小写差异（规范化碰撞场景 T70），单独使用大小写不敏感版本
+_NODE_ID_RE_CI = re.compile(r"(RBAC-D\d+|APIKEY-D\d+)(?!\w)", re.IGNORECASE)
+# 行内任何“疑似节点编号但语法非法”的 token（用于 UNKNOWN_NODE_IDS）
+_NODE_TOKEN_RE = re.compile(r"[A-Z]{2,}-D\d+[A-Z0-9]*", re.IGNORECASE)
+
 _BRANCH_CHARS = frozenset("├└")
 _CONTINUATION_CHAR = "│"
+_CONNECTOR_CHAR = "─"
+_LEGAL_TREE_CHARS = frozenset("│├└─")
+# 明确非法的盒绘连接符（T43/T44/T45 各自独立识别）
+_ILLEGAL_CONNECTORS = {
+    "┌": "ILLEGAL_CONNECTOR_TOP_LEFT",
+    "┐": "ILLEGAL_CONNECTOR_TOP_RIGHT",
+    "┬": "ILLEGAL_CONNECTOR_TEE_DOWN",
+}
+# 其它常见盒绘字符（非本语法允许集 {│,├,└,─}）统一归为非法盒绘字符
+_OTHER_BOX_CHARS = frozenset("┼┤┴┘━╽╿┢┪┝┥►▸▹▻")
 
-# ── 动态提取结果（由 extract_nodes() 填充） ────────────────────────────────
+# ── 退出码（失败关闭，每个失败域固定、可被测试精确断言） ─────────────────────
+EXIT_REGISTER_MISSING = 1
+EXIT_REGISTER_TOO_SHORT = 2
+EXIT_NODE_INTEGRITY = 21
+EXIT_RELATED_PARSE = 11
+EXIT_TREE_STRUCTURE = 12
+EXIT_RELATED_EMPTY = 13
+EXIT_PREREQ_EMPTY = 14
+EXIT_UNKNOWN_NODE = 15
+EXIT_ASSERTION = 20
+
+# ── 动态提取结果（由 extract_nodes() 填充；不存在静态权威集合） ───────────────
 NODES: tuple[str, ...] = ()
 NODES_SET: set[str] = set()
 NODE_COUNT: int = 0
 EXPECTED_PAIR_COUNT: int = 0
 NODE_EXTRACTION_STATUS: str = "PENDING"
+# 最近一次节点完整性证据（供报告/测试追溯，不参与权威判定）
+LAST_NODE_INTEGRITY: dict = {}
 
 
 def norm_pair(a: str, b: str) -> tuple[str, str]:
     return (a, b) if a < b else (b, a)
 
 
+def _canonical_node_id(raw: str) -> str:
+    """规范化节点编号：去全部空白 + 大写。规范化后碰撞即视为重复。"""
+    return re.sub(r"\s+", "", raw).upper()
+
+
 def _reset() -> None:
-    """重置动态常量（供测试 fixture 时调用）。"""
-    global NODES, NODES_SET, NODE_COUNT, EXPECTED_PAIR_COUNT, NODE_EXTRACTION_STATUS
+    """重置动态常量（测试 fixture 隔离用）。"""
+    global NODES, NODES_SET, NODE_COUNT, EXPECTED_PAIR_COUNT
+    global NODE_EXTRACTION_STATUS, LAST_NODE_INTEGRITY
     NODES = ()
     NODES_SET = set()
     NODE_COUNT = 0
     EXPECTED_PAIR_COUNT = 0
     NODE_EXTRACTION_STATUS = "PENDING"
+    LAST_NODE_INTEGRITY = {}
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -67,163 +156,218 @@ def _reset() -> None:
 def read_register(path: str) -> tuple[list[str], str]:
     if not os.path.isfile(path):
         print(f"[FATAL-1] Register 不存在: {path}")
-        sys.exit(1)
+        sys.exit(EXIT_REGISTER_MISSING)
     with open(path, "r", encoding="utf-8") as f:
         text = f.read()
     lines = text.splitlines()
     if len(lines) < 30:
         print(f"[FATAL-2] Register 过短: {len(lines)} 行")
-        sys.exit(2)
+        sys.exit(EXIT_REGISTER_TOO_SHORT)
     return lines, text
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 2. 动态节点提取（权威来源：Register L6 声明 + §一/§二 决策表）
+# 2. 动态节点完整性（序列级重复检测 + 双向一致性 + 未知编号）
 # ════════════════════════════════════════════════════════════════════════════
 
-def extract_nodes(lines: list[str]) -> tuple[list[str], list[dict]]:
+def _parse_declaration_line(line: str) -> list[str]:
+    """从 L6「唯一权威编号源」声明行解析节点编号（保留出现序列，含重复）。
+
+    支持两种真实写法：
+      - 范围表达式  RBAC-D1~D8
+      - 显式列表    APIKEY-D1/D2/D4/D7/D9/D10（裸 /Dn 补全为同前缀 APIKEY-Dn）
     """
-    从 Register 权威声明和决策表动态提取节点集合。
+    found: list[str] = []
+    # 1) 范围表达式
+    for prefix, a_str, b_str in re.findall(r"(RBAC|APIKEY)-D(\d+)~D(\d+)", line):
+        a, b = int(a_str), int(b_str)
+        for n in range(a, b + 1):
+            found.append(f"{prefix}-D{n}")
+    # 剔除范围子串，避免范围首编号（如 RBAC-D1~D8 中的 RBAC-D1）被显式列表二次抓取
+    line_no_range = re.sub(r"(?:RBAC|APIKEY)-D\d+~D\d+", "", line)
+    # 2) 显式列表：把 "/D10" 这类裸编号补全为 "/APIKEY-D10" 后统一抓取
+    #    声明侧兼容大小写（T70 规范化碰撞），抓取后由 _canonical_node_id 统一归一
+    expanded = re.sub(r"/D(\d+)", r"/APIKEY-D\1", line_no_range)
+    for nid in _NODE_ID_RE_CI.findall(expanded):
+        found.append(nid)
+    return found
 
-    两阶段：
-      A) 从 L6 "唯一权威编号源" 声明解析节点编号范围
-      B) 扫描 §一 (RBAC-D*) 和 §二 (APIKEY-D*) 决策表，
-         把所有表格行第一列的节点编号收集起来，与 A) 对比。
 
-    返回 (nodes_sorted, errors)。更新全局 NODES/NODES_SET/NODE_COUNT。
+def _sequence_duplicates(sequence: list[str]) -> list[str]:
+    """返回序列中重复出现过的元素（按首次出现顺序，去重列出）。"""
+    counter = Counter(sequence)
+    seen: set[str] = set()
+    dups: list[str] = []
+    for item in sequence:
+        if counter[item] > 1 and item not in seen:
+            seen.add(item)
+            dups.append(item)
+    return dups
+
+
+def extract_nodes(lines: list[str]) -> tuple[list[str], list[dict]]:
+    """动态节点完整性校验。
+
+    严格顺序（先序列、后集合）：
+      A. 解析 L6 权威声明 → declared_raw（原始序列，规范化）
+      B. 扫描 §一/§二 决策表首列 → decision_raw（原始序列，规范化）
+      C. 序列级重复检测（声明重复 / 决策重复 / 规范化碰撞）
+      D. 未知编号检测（疑似 token 但不符合权威语法）
+      E. 通过后才转集合，执行双向一致性：
+             declared == collected 才 VALID
+      F. 动态计算 N 与 C(N,2)，写入全局动态常量。
+
+    返回 (nodes_sorted, errors)。任何错误都使 NODE_EXTRACTION_STATUS=INVALID，
+    调用方必须据此阻断矩阵生成。
     """
     errors: list[dict] = []
-    declared: set[str] = set()
-    collected: set[str] = set()
+    unknown_node_ids: list[dict] = []
 
-    # ── A) 从 L6 等权威声明行解析 ──
+    # ── A) 权威声明序列 ──
+    declared_raw: list[str] = []
+    declaration_line_no = 0
     for idx, raw_line in enumerate(lines, start=1):
-        line = raw_line.rstrip()
-        if "权威编号" not in line and "唯一权威" not in line:
-            continue
-        # 1. 范围表达式（如 RBAC-D1~D8）
-        ranges = re.findall(r"(RBAC|APIKEY)-D(\d+)~D(\d+)", line)
-        for prefix, a_str, b_str in ranges:
-            a, b = int(a_str), int(b_str)
-            for n in range(a, b + 1):
-                declared.add(f"{prefix}-D{n}")
-        # 2. 显式列出（如 APIKEY-D1/D2/D4/D7/D9/D10）
-        # 先把 "/D数字" 补全为 "/APIKEY-D数字"（默认 APIKEY 系列），
-        # 再用 findall 抓所有完整节点编号
-        expanded = re.sub(r"/D(\d+)", r"/APIKEY-D\1", line)
-        # 但要处理 RBAC 系列的显式列表（罕见）
-        # 直接抓所有 (RBAC|APIKEY)-D\d+ 模式
-        for n in _NODE_ID_RE.findall(expanded):
-            declared.add(n)
-        break  # 权威声明行只扫第一行足够
-
-    # 如果声明行未能解析，尝试从 §一 + §二 决策表收集
-    if not declared:
+        if "权威编号" in raw_line or "唯一权威" in raw_line:
+            declaration_line_no = idx
+            for nid in _parse_declaration_line(raw_line):
+                declared_raw.append(_canonical_node_id(nid))
+            break
+    if not declared_raw:
         errors.append({
-            "line": 0,
-            "issue": "未能从 Register 权威声明行解析节点集合，回退为决策表收集",
+            "line": declaration_line_no,
+            "code": "DECLARATION_UNPARSEABLE",
+            "issue": "未能从 Register 权威声明行解析任何节点编号",
         })
 
-    # ── B) 扫描决策表（§一 和 §二） ──
+    # ── B) 决策表序列（§一 RBAC、§二 APIKEY），保留原始行记录 ──
+    decision_raw: list[str] = []
+    decision_records: list[dict] = []
     in_rbac = False
     in_apikey = False
     for idx, raw_line in enumerate(lines, start=1):
         line = raw_line.rstrip()
-
-        if line.startswith("## 一、") and ("RBAC" in line or "决策" in line):
-            in_rbac = True; in_apikey = False; continue
-        if line.startswith("## 二、") and ("APIKEY" in line or "决策" in line):
-            in_rbac = False; in_apikey = True; continue
-        if line.startswith("## ") and "三、" not in line:
-            in_rbac = False; in_apikey = False
-            if line.startswith("## 三") or line.startswith("## 四") or line.startswith("## 五"):
-                # 允许继续收集到 §四 之前
-                pass
-
-        if not (in_rbac or in_apikey):
+        if line.startswith("## 一、"):
+            in_rbac, in_apikey = True, False
             continue
-        if not line.startswith("|"):
+        if line.startswith("## 二、"):
+            in_rbac, in_apikey = False, True
             continue
-        if set(line.replace("|", "").replace("-", "").replace(":", "").replace(" ", "")) == set():
+        if line.startswith("## ") and not (line.startswith("## 一、") or line.startswith("## 二、")):
+            in_rbac = in_apikey = False
             continue
-        # 跳过表头
-        if any(h in line for h in ("编号", "RBAC-D", "APIKEY-D")) and "|" in line:
-            cells = [c.strip() for c in line.strip("|").split("|")]
-            first = cells[0].strip() if cells else ""
-            if "编号" in first or "#" in first:
-                continue
+        if not (in_rbac or in_apikey) or not line.startswith("|"):
+            continue
         cells = [c.strip() for c in line.strip("|").split("|")]
         if not cells:
             continue
         first = cells[0].strip()
-        # first 可能是 "编号"（表头）、"---"（分隔线）或带 Markdown bold 的 "**RBAC-D1**"
-        if first in ("编号", "#", "") or set(first.replace("-", "").replace(":", "").replace(" ", "")) == set():
+        # 表头 / 分隔线 / 空行
+        if not first or "编号" in first or first.startswith("#"):
             continue
-        # 用 search 而非 match，因为 first 可能带 **bold** 或括号注释
+        if set(first.replace("-", "").replace(":", "").replace(" ", "")) == set():
+            continue
         m = _NODE_ID_RE.search(first)
         if m:
-            nid = m.group(1)
-            collected.add(nid)
+            nid = _canonical_node_id(m.group(1))
+            decision_raw.append(nid)
+            decision_records.append({"line": idx, "node_id": nid, "raw": first})
+        else:
+            # 疑似节点 token 但语法非法（如 RBAC_D1、RBAC-X1、APIKEY-D）
+            for tok in _NODE_TOKEN_RE.findall(first):
+                if not _NODE_ID_RE.fullmatch(_canonical_node_id(tok)):
+                    unknown_node_ids.append({"line": idx, "token": tok, "raw": first})
 
-    if not collected:
-        errors.append({"line": 0, "issue": "未能从决策表收集到节点"})
+    if not decision_raw:
+        errors.append({
+            "line": 0,
+            "code": "DECISION_TABLE_EMPTY",
+            "issue": "未能从 §一/§二 决策表收集到任何节点记录",
+        })
 
-    # ── 合并声明 vs 收集 ──
-    # 权威声明行为主；决策表作为完整性校验
-    # 若决策表节点有缺失 → Register 数据问题（失败关闭）
-    # 若声明节点有缺失但决策表全有 → 决策表实际存在
-    rbac_nodes_collected = {n for n in collected if n.startswith("RBAC-")}
-    apikey_nodes_collected = {n for n in collected if n.startswith("APIKEY-")}
-    if not rbac_nodes_collected:
-        errors.append({"line": 0, "issue": "决策表未收集到任何 RBAC-D 节点"})
-    if not apikey_nodes_collected:
-        errors.append({"line": 0, "issue": "决策表未收集到任何 APIKEY-D 节点"})
+    # ── C) 序列级重复检测（在任何 set 转换之前） ──
+    dup_declarations = _sequence_duplicates(declared_raw)
+    dup_decisions = _sequence_duplicates(decision_raw)
+    if dup_declarations:
+        errors.append({
+            "line": declaration_line_no,
+            "code": "DUPLICATE_DECLARATIONS",
+            "issue": f"权威声明存在重复编号: {dup_declarations}",
+        })
+    if dup_decisions:
+        lines_for_dup = sorted({r["line"] for r in decision_records if r["node_id"] in dup_decisions})
+        errors.append({
+            "line": lines_for_dup[0] if lines_for_dup else 0,
+            "code": "DUPLICATE_DECISION_RECORDS",
+            "issue": f"决策表存在重复编号: {dup_decisions}（行 {lines_for_dup}）",
+        })
 
-    if declared and collected:
-        unaccounted_collected = collected - declared
-        if unaccounted_collected:
-            errors.append({
-                "line": 0,
-                "issue": (f"决策表中出现声明未覆盖的节点: {sorted(unaccounted_collected)} — "
-                          f"Register 节点集合声明不完整或决策表新增未同步"),
-            })
+    # ── D) 未知编号 ──
+    for u in unknown_node_ids:
+        errors.append({
+            "line": u["line"],
+            "code": "UNKNOWN_NODE_IDS",
+            "issue": f"未知/非法节点编号 token: {u['token']!r}（原文 {u['raw']!r}）",
+        })
 
-    # 权威声明存在时优先采用；声明有错误时回退到决策表
-    if declared and not errors:
-        nodes_set = declared
-    elif collected:
-        nodes_set = collected
-    else:
-        nodes_set = declared
+    # ── E) 仅在重复检测完成后转换集合，执行双向一致性 ──
+    declared_set = set(declared_raw)
+    collected_set = set(decision_raw)
+    missing_from_decision = sorted(declared_set - collected_set)   # 声明有、决策表无
+    undeclared_decisions = sorted(collected_set - declared_set)    # 决策表有、声明无
+    if missing_from_decision:
+        errors.append({
+            "line": 0,
+            "code": "MISSING_FROM_DECISION_TABLE",
+            "issue": f"权威声明节点缺少决策表记录: {missing_from_decision}",
+        })
+    if undeclared_decisions:
+        errors.append({
+            "line": 0,
+            "code": "UNDECLARED_DECISION_NODES",
+            "issue": f"决策表出现未声明节点: {undeclared_decisions}",
+        })
 
-    if not nodes_set:
-        errors.append({"line": 0, "issue": "节点集合为空 — Register 结构无法解析"})
-
-    # 排序并验证编号唯一性
-    nodes_sorted = sorted(nodes_set, key=_node_sort_key)
-
-    # 重复检测
-    seen: set[str] = set()
-    dupes = [n for n in nodes_sorted if n in seen or seen.add(n)]
-    if dupes:
-        errors.append({"line": 0, "issue": f"重复节点: {dupes}"})
-
-    # 类型混合检测（声明与决策表节点前缀不一致）
-    rbac_nodes = [n for n in nodes_sorted if n.startswith("RBAC-")]
-    apikey_nodes = [n for n in nodes_sorted if n.startswith("APIKEY-")]
+    # 前缀完整性（两类节点都必须存在；仍基于动态集合，不硬编码编号）
+    rbac_nodes = sorted(n for n in collected_set if n.startswith("RBAC-"))
+    apikey_nodes = sorted(n for n in collected_set if n.startswith("APIKEY-"))
     if not rbac_nodes or not apikey_nodes:
         errors.append({
             "line": 0,
+            "code": "INCOMPLETE_NODE_PREFIX",
             "issue": f"节点前缀不完整: RBAC={rbac_nodes}, APIKEY={apikey_nodes}",
         })
 
-    global NODES, NODES_SET, NODE_COUNT, EXPECTED_PAIR_COUNT, NODE_EXTRACTION_STATUS
+    global NODES, NODES_SET, NODE_COUNT, EXPECTED_PAIR_COUNT
+    global NODE_EXTRACTION_STATUS, LAST_NODE_INTEGRITY
+
+    integrity = {
+        "DECLARED_NODES": sorted(declared_set),
+        "COLLECTED_NODES": sorted(collected_set),
+        "MISSING_FROM_DECISION_TABLE": missing_from_decision,
+        "UNDECLARED_DECISION_NODES": undeclared_decisions,
+        "DUPLICATE_DECLARATIONS": dup_declarations,
+        "DUPLICATE_DECISION_RECORDS": dup_decisions,
+        "UNKNOWN_NODE_IDS": unknown_node_ids,
+        "DECLARED_RAW_SEQUENCE": declared_raw,
+        "DECISION_RAW_SEQUENCE": decision_raw,
+    }
+    LAST_NODE_INTEGRITY = integrity
+
+    if errors:
+        # 失败关闭：不回退、不去重、不采用单侧集合
+        NODE_EXTRACTION_STATUS = "INVALID"
+        NODES, NODES_SET = (), set()
+        NODE_COUNT, EXPECTED_PAIR_COUNT = 0, 0
+        return [], errors
+
+    # 双向一致且无重复/未知 → 权威集合即两侧交集（此时两侧相等）
+    nodes_sorted = sorted(collected_set, key=_node_sort_key)
     NODES = tuple(nodes_sorted)
     NODES_SET = set(nodes_sorted)
     NODE_COUNT = len(nodes_sorted)
-    EXPECTED_PAIR_COUNT = NODE_COUNT * (NODE_COUNT - 1) // 2
-    NODE_EXTRACTION_STATUS = "OK" if not errors else "HAS_ERRORS"
-
+    EXPECTED_PAIR_COUNT = NODE_COUNT * (NODE_COUNT - 1) // 2  # 动态 C(N,2)
+    NODE_EXTRACTION_STATUS = "VALID"
+    integrity["NODE_EXTRACTION_STATUS"] = "VALID"
     return nodes_sorted, errors
 
 
@@ -251,10 +395,8 @@ def parse_related_from_matrix(lines: list[str]) -> tuple[list[dict], list[dict]]
                 in_section = True
                 section_found = True
             continue
-
         if line.startswith("## ") and "三、" not in line:
             break
-
         if not line.startswith("|"):
             continue
         if set(line.replace("|", "").replace("-", "").replace(":", "").replace(" ", "")) == set():
@@ -263,46 +405,39 @@ def parse_related_from_matrix(lines: list[str]) -> tuple[list[dict], list[dict]]
         cells = [c.strip() for c in line.strip("|").split("|")]
         if len(cells) < 2:
             continue
-
         primary = cells[0].strip()
         related_cell = cells[1].strip()
 
-        # 表头 / 分隔线跳过（primary 不是合法节点编号）
         if _NODE_ID_RE.match(primary) is None:
-            continue
-
+            continue  # 表头/分隔线
         if primary not in NODES_SET:
-            errors.append({"line": idx, "issue": f"关联矩阵主列非法节点: '{primary}'"})
+            errors.append({"line": idx, "code": "RELATED_UNKNOWN_PRIMARY",
+                           "issue": f"关联矩阵主列非法节点: '{primary}'"})
             continue
-
         if related_cell in ("—", "", "-"):
             continue
 
-        parts = re.split(r"[,，]\s*", related_cell)
-        for part in parts:
+        for part in re.split(r"[,，]\s*", related_cell):
             part = part.strip()
             if not part:
                 continue
             m = re.match(r"(RBAC-D\d+|APIKEY-D\d+)", part)
             if not m:
-                errors.append({"line": idx, "issue": f"关联列无法提取节点: '{part}'"})
+                errors.append({"line": idx, "code": "RELATED_UNPARSEABLE_TARGET",
+                               "issue": f"关联列无法提取节点: '{part}'"})
                 continue
             target = m.group(1)
             if target not in NODES_SET:
-                errors.append({"line": idx, "issue": f"关联列非法节点: '{target}'"})
+                errors.append({"line": idx, "code": "RELATED_UNKNOWN_TARGET",
+                               "issue": f"关联列非法节点: '{target}'"})
                 continue
-
             pair = norm_pair(primary, target)
             if pair[0] == pair[1]:
                 continue
-
             if primary not in line or target not in line:
-                errors.append({
-                    "line": idx,
-                    "issue": f"RELATED 原文双节点验证失败: {primary} ↔ {target}",
-                })
+                errors.append({"line": idx, "code": "RELATED_TEXT_MISMATCH",
+                               "issue": f"RELATED 原文双节点验证失败: {primary} ↔ {target}"})
                 continue
-
             relations.append({
                 "node_a": pair[0],
                 "node_b": pair[1],
@@ -313,7 +448,8 @@ def parse_related_from_matrix(lines: list[str]) -> tuple[list[dict], list[dict]]
             })
 
     if not section_found:
-        errors.append({"line": 0, "issue": "未找到 §三 关联矩阵章节"})
+        errors.append({"line": 0, "code": "RELATED_SECTION_MISSING",
+                       "issue": "未找到 §三 关联矩阵章节"})
 
     seen: set[tuple[str, str]] = set()
     unique: list[dict] = []
@@ -323,19 +459,15 @@ def parse_related_from_matrix(lines: list[str]) -> tuple[list[dict], list[dict]]
             continue
         seen.add(key)
         unique.append(r)
-
     return unique, errors
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 4. §四 阻塞链解析 — 结构验证版
+# 4. §四 阻塞链 — 严格树形语法解析器（列位置 + 完整祖先路径）
 # ════════════════════════════════════════════════════════════════════════════
 
 def _normalize_tree_lines(lines: list[str]) -> tuple[list[tuple[int, str]], bool]:
-    """
-    找到 §四 代码块内的树结构。
-    返回 [(1-indexed line_no, content), ...], section_found。
-    """
+    """提取 §四 代码块内的树行：[(1-based 行号, 原文), ...]，section_found。"""
     in_section = False
     in_code_block = False
     section_found = False
@@ -343,78 +475,103 @@ def _normalize_tree_lines(lines: list[str]) -> tuple[list[tuple[int, str]], bool
 
     for idx, raw_line in enumerate(lines, start=1):
         line = raw_line.rstrip()
-
         if not in_section:
             if line.startswith("## 四、") and "阻塞链" in line:
                 in_section = True
                 section_found = True
             continue
-
         if line.startswith("## ") and "四、" not in line:
             break
-
         if line.startswith("```"):
             in_code_block = not in_code_block
             continue
-
         if in_code_block and line.strip():
             tree_lines.append((idx, line))
-
     return tree_lines, section_found
 
 
 def _analyze_tree_line(content: str) -> dict:
-    """
-    对单行树内容做结构分析（精确列位置）。
+    """基于实际字符列位置分析单行结构（绝不使用 count 推断深度）。
 
-    返回:
-      {
-        "branch_col": int | None,  # ├ 或 └ 出现的 index（0-indexed）
-        "continuation_cols": set[int],  # 所有 │ 出现的列位置
-        "has_branch": bool,
-        "is_root_candidate": bool,  # 无 ├/└（顶层节点）
-      }
+    返回字段：
+      branch_columns            所有 ├/└ 的列（合法时恰好 1 个）
+      branch_column             主分支列（第一个；多分支时仍记录以供报错）
+      continuation_columns      所有 │ 的列集合
+      connector_columns         所有 ─ 的列集合
+      illegal_connector_hits    [(col, 字符, 错误码)] 明确非法连接符
+      illegal_box_hits          [(col, 字符)] 其它非法盒绘字符
+      node_match                节点编号正则 match（可能为 None）
+      prefix_ok                 首个分支符之前仅出现 空格/│
     """
-    branch_col: int | None = None
+    branch_columns: list[int] = []
     continuation_cols: set[int] = set()
+    connector_cols: set[int] = set()
+    illegal_connector_hits: list[tuple[int, str, str]] = []
+    illegal_box_hits: list[tuple[int, str]] = []
 
     for col, ch in enumerate(content):
         if ch in _BRANCH_CHARS:
-            # 检查紧接 ├/└ 之后是否是 '─'（合法连接符）
-            if col + 1 < len(content) and content[col + 1] != "─":
-                # 不合法但我们还是记录 branch_col，让后续验证报错
-                pass
-            if branch_col is None:
-                branch_col = col
+            branch_columns.append(col)
         elif ch == _CONTINUATION_CHAR:
             continuation_cols.add(col)
+        elif ch == _CONNECTOR_CHAR:
+            connector_cols.add(col)
+        elif ch in _ILLEGAL_CONNECTORS:
+            illegal_connector_hits.append((col, ch, _ILLEGAL_CONNECTORS[ch]))
+        elif ch in _OTHER_BOX_CHARS:
+            illegal_box_hits.append((col, ch))
+
+    node_match = _NODE_ID_RE.search(content)
+    first_branch = branch_columns[0] if branch_columns else None
+    prefix_ok = True
+    if first_branch is not None:
+        for ch in content[:first_branch]:
+            if ch not in (" ", _CONTINUATION_CHAR):
+                prefix_ok = False
+                break
 
     return {
-        "branch_col": branch_col,
-        "continuation_cols": continuation_cols,
-        "has_branch": branch_col is not None,
-        "is_root_candidate": branch_col is None,
+        "branch_columns": branch_columns,
+        "branch_column": first_branch,
+        "continuation_columns": continuation_cols,
+        "connector_columns": connector_cols,
+        "illegal_connector_hits": illegal_connector_hits,
+        "illegal_box_hits": illegal_box_hits,
+        "node_match": node_match,
+        "prefix_ok": prefix_ok,
     }
 
 
-def parse_prerequisite_from_tree(lines: list[str]) -> tuple[list[dict], list[dict], list[dict]]:
+def detect_parent_cycle(parent_map: dict[str, str | None]) -> list[str] | None:
+    """检测 parent_map（label -> parent_label | None）中的循环父子关系（T57）。
+
+    纯函数、可独立单测：树文本的父链由列位置栈决定，循环无法通过纯文本自然构造，
+    因此 T57 以合成 parent_map 直接驱动本函数。
+    返回首个检测到的环（节点访问序列，首尾节点相同以显式闭合），无环返回 None。
+    父链指向 map 之外的节点时按链终止处理（父缺失由 PARENT_NOT_FOUND 校验负责）。
     """
-    带结构验证的树解析器。
+    for start in parent_map:
+        visited: list[str] = []
+        seen: set[str] = set()
+        cur: str | None = start
+        while cur is not None and cur in parent_map:
+            if cur in seen:
+                return visited + [cur]
+            seen.add(cur)
+            visited.append(cur)
+            cur = parent_map.get(cur)
+    return None
 
-    新增验证（Phase 2.15.2）：
-      - 精确列位置（branch_col） vs 竖线列（continuation_cols）
-      - 父节点链竖线完整性
-      - 重复节点检测
-      - 多根检测
-      - 断裂竖线（子节点有竖线但父节点链没有对应列）
-      - 非法层级跳跃
-      - 无法归属节点
-      - 非法连接符
 
-    返回 (relations, errors, tree_nodes)。
-    tree_nodes 中每个节点结构:
-      {node_id, label, source_line, source_text, parent_id, depth,
-       branch_col, continuation_cols, branch_type}
+def parse_prerequisite_from_tree(lines: list[str]) -> tuple[list[dict], list[dict], list[dict]]:
+    """严格树形解析器。
+
+    返回 (relations, errors, tree_nodes)。tree_nodes 每个节点完整记录：
+      node_id, label, source_line, source_text, parent_id, depth, branch_type,
+      branch_column, continuation_columns, ancestor_path。
+
+    任何结构错误都写入 errors（带稳定 code），且不会产出 relations；
+    调用方依据 errors 非空执行失败关闭。
     """
     relations: list[dict] = []
     errors: list[dict] = []
@@ -422,218 +579,256 @@ def parse_prerequisite_from_tree(lines: list[str]) -> tuple[list[dict], list[dic
 
     tree_lines, section_found = _normalize_tree_lines(lines)
     if not section_found:
-        errors.append({"line": 0, "issue": "未找到 §四 阻塞链章节"})
+        errors.append({"line": 0, "code": "TREE_SECTION_MISSING",
+                       "issue": "未找到 §四 阻塞链章节"})
         return relations, errors, tree_nodes
     if not tree_lines:
-        errors.append({"line": 0, "issue": "§四 阻塞链代码块为空"})
+        errors.append({"line": 0, "code": "TREE_EMPTY",
+                       "issue": "§四 阻塞链代码块为空"})
         return relations, errors, tree_nodes
 
-    # ── 第一步：收集所有节点并做结构分析 ──
-    parsed_nodes: list[dict] = []
-    duplicate_check: dict[str, int] = {}  # label → 首次出现索引
+    # ── 第一遍：逐行词法/语法分析，产出原始节点记录 ──
+    raw_nodes: list[dict] = []
+    seen_labels: dict[str, int] = {}
+    branch_col_to_depth: dict[int, int] = {}
+    max_depth = 0
 
-    for idx, (line_no, content) in enumerate(tree_lines):
-        label = _NODE_ID_RE.search(content)
-        if label is None:
-            errors.append({"line": line_no, "issue": f"无法识别节点: '{content[:60]}'"})
-            continue
-        label = label.group(1)
-
-        if label not in NODES_SET:
-            errors.append({"line": line_no, "issue": f"非法节点编号 (不在动态提取集合中): {label}"})
-            continue
-
-        if label in duplicate_check:
-            errors.append({
-                "line": line_no,
-                "issue": f"重复节点 {label} — 首次在 L{tree_lines[duplicate_check[label]][0]}",
-            })
-            continue
-        duplicate_check[label] = idx
-
+    for seq, (line_no, content) in enumerate(tree_lines):
         ana = _analyze_tree_line(content)
-        parsed_nodes.append({
-            "idx": idx,
-            "line_no": line_no,
-            "content": content,
-            "label": label,
-            "branch_col": ana["branch_col"],
-            "continuation_cols": ana["continuation_cols"],
-            "has_branch": ana["has_branch"],
-        })
 
-    if errors:
-        return relations, errors, tree_nodes
+        # 非法连接符（T43/T44/T45）— 独立、优先识别
+        for col, ch, code in ana["illegal_connector_hits"]:
+            errors.append({"line": line_no, "code": code,
+                           "issue": f"非法连接符 {ch!r} 出现在列 {col}: {content!r}"})
+        for col, ch in ana["illegal_box_hits"]:
+            errors.append({"line": line_no, "code": "ILLEGAL_BOX_CHAR",
+                           "issue": f"非法盒绘字符 {ch!r} 出现在列 {col}: {content!r}"})
 
-    if not parsed_nodes:
-        errors.append({"line": tree_lines[0][0], "issue": "树为空"})
-        return relations, errors, tree_nodes
-
-    # ── 第二步：多根检测 ──
-    # 无 ├/└ → 候选根（顶层节点）
-    candidates = [n for n in parsed_nodes if n["branch_col"] is None]
-    if len(candidates) == 0:
-        errors.append({"line": tree_lines[0][0], "issue": "没有找到根节点 — 所有节点都有 ├/└"})
-        return relations, errors, tree_nodes
-    if len(candidates) > 1:
-        errors.append({
-            "line": candidates[1]["line_no"],
-            "issue": f"多根节点 — 发现 {len(candidates)} 个候选根: {[c['label'] for c in candidates]}",
-        })
-        return relations, errors, tree_nodes
-
-    root = candidates[0]
-    root["depth"] = 0
-    root["parent_label"] = None
-    root["branch_type"] = "root"
-    root["continuation_cols_above"] = set()  # 根节点上方无竖线
-    tree_nodes.append(root)
-
-    # ── 第三步：逐行建立父子关系（带结构验证） ──
-    # 维护一个层级→节点索引的映射，每层最新添加的节点
-    last_at_depth: dict[int, dict] = {0: root}
-    # 同时维护每个节点的"父竖线列集合"（父到根路径上所有 continuation_cols 的并集）
-    # 用于验证子节点 continuation_cols 应该等于父竖线列 + 父分支列
-
-    for i in range(1, len(parsed_nodes)):
-        node = parsed_nodes[i]
-        content = node["content"]
-
-        if not node["has_branch"]:
-            # 意外的根候选（不应在根之后出现）
+        # 节点编号
+        if ana["node_match"] is None:
+            errors.append({"line": line_no, "code": "NODE_UNRECOGNIZED",
+                           "issue": f"无法识别节点编号: {content[:60]!r}"})
+            continue
+        label = ana["node_match"].group(1)
+        if label not in NODES_SET:
+            errors.append({"line": line_no, "code": "TREE_UNKNOWN_NODE",
+                           "issue": f"树节点不在动态节点集合中: {label}"})
+            continue
+        if label in seen_labels:
             errors.append({
-                "line": node["line_no"],
-                "issue": f"节点 {node['label']} 意外出现在无 ├/└ 位置（应为顶层）",
+                "line": line_no, "code": "TREE_DUPLICATE_NODE",
+                "issue": f"重复树节点 {label} — 首次出现于 L{tree_lines[seen_labels[label]][0]}",
+            })
+            continue
+        seen_labels[label] = seq
+
+        branch_cols = ana["branch_columns"]
+        continuation = ana["continuation_columns"]
+
+        # 根候选：无任何分支符
+        if not branch_cols:
+            # T48 根节点前存在非法结构符号 / 根行带竖线
+            if continuation:
+                errors.append({"line": line_no, "code": "ROOT_WITH_STRUCTURE",
+                               "issue": f"根节点 {label} 行出现祖先延续符 │ 于列 {sorted(continuation)}"})
+            if not ana["prefix_ok"]:
+                errors.append({"line": line_no, "code": "ROOT_PREFIX_ILLEGAL",
+                               "issue": f"根节点 {label} 行首存在非法结构字符"})
+            raw_nodes.append({
+                "seq": seq, "line_no": line_no, "content": content, "label": label,
+                "is_root": True, "branch_column": None, "continuation_columns": set(),
+                "branch_type": "ROOT", "ana": ana,
             })
             continue
 
-        # 计算深度 = 竖线数量 + 1
-        depth = len(node["continuation_cols"]) + 1
-        node["depth"] = depth
+        # 非根节点校验
+        # T46 多个分支符号
+        if len(branch_cols) > 1:
+            errors.append({"line": line_no, "code": "MULTIPLE_BRANCH_SYMBOLS",
+                           "issue": f"节点 {label} 行出现多个分支符号于列 {branch_cols}"})
+        branch_column = branch_cols[0]
 
-        # 找 parent：depth - 1 层，最近添加的节点
-        parent_depth = depth - 1
-        if parent_depth not in last_at_depth:
-            errors.append({
-                "line": node["line_no"],
-                "issue": (f"父节点缺失 — 节点 {node['label']} (depth {depth}, "
-                          f"continuation_cols={sorted(node['continuation_cols'])}) "
-                          f"找不到 depth {parent_depth} 的父节点"),
-            })
-            # 清空更深层记录（避免后续错误绑定）
-            for d in list(last_at_depth.keys()):
-                if d >= depth:
-                    del last_at_depth[d]
-            continue
+        # T48 分支符前缀只能是 空格/│
+        if not ana["prefix_ok"]:
+            errors.append({"line": line_no, "code": "ILLEGAL_PREFIX_CHAR",
+                           "issue": f"节点 {label} 分支符(列 {branch_column})之前存在非法字符"})
 
-        parent = last_at_depth[parent_depth]
-        node["parent_label"] = parent["label"]
+        # T47 分支符号缺少连接线（紧邻字符必须是 ─）
+        if branch_column + 1 >= len(content) or content[branch_column + 1] != _CONNECTOR_CHAR:
+            actual = content[branch_column + 1] if branch_column + 1 < len(content) else "<行尾>"
+            errors.append({"line": line_no, "code": "MISSING_CONNECTOR",
+                           "issue": f"节点 {label} 分支符 {content[branch_column]!r} 后缺少 ─，实际为 {actual!r}"})
 
-        # ── 结构验证：父节点链竖线完整性 ──
-        # 子节点的 continuation_cols 应该包含父节点链上所有祖先的 branch_col 列
-        # 简化验证：
-        #   1. 子节点 continuation_cols 必须覆盖 parent 自身的 branch_col
-        #      （因为 parent 的 branch_col 在子节点行里应该显示为 continuation_col）
-        if parent["branch_col"] is not None:
-            if parent["branch_col"] not in node["continuation_cols"]:
+        # 深度由延续列数量驱动（G1）：depth = |continuation_columns| + 1
+        depth = len(continuation) + 1
+
+        # 同一分支列在全树必须映射同一深度（列位置一致性）
+        if branch_column in branch_col_to_depth:
+            if branch_col_to_depth[branch_column] != depth:
                 errors.append({
-                    "line": node["line_no"],
-                    "issue": (f"断裂竖线 — 子节点 {node['label']} continuation_cols="
-                              f"{sorted(node['continuation_cols'])} 未覆盖 "
-                              f"父节点 {parent['label']} 的 branch_col={parent['branch_col']}"),
+                    "line": line_no, "code": "INCONSISTENT_BRANCH_COLUMN_DEPTH",
+                    "issue": (f"节点 {label} 分支列 {branch_column} 此前对应 depth "
+                              f"{branch_col_to_depth[branch_column]}，本行却为 depth {depth}"),
                 })
-
-        # ── 结构验证：branch_col 必须 > 所有 continuation_cols ──
-        if node["branch_col"] is not None and node["continuation_cols"]:
-            max_cont = max(node["continuation_cols"])
-            if node["branch_col"] <= max_cont:
-                errors.append({
-                    "line": node["line_no"],
-                    "issue": (f"非法层级跳跃 — 子节点 {node['label']} branch_col="
-                              f"{node['branch_col']} ≤ continuation_cols 的最大列 {max_cont}"),
-                })
-
-        # ── 结构验证：├ 或 └ 之后必须是 ─ ─ ─（不是随便什么字符） ──
-        bc = node["branch_col"]
-        if bc is not None and bc + 1 < len(content):
-            if content[bc + 1] != "─":
-                errors.append({
-                    "line": node["line_no"],
-                    "issue": (f"非法连接符 — 节点 {node['label']} 在 branch_col={bc} 的 "
-                              f"{content[bc]!r} 之后不是 ─，实际是 {content[bc + 1]!r}"),
-                })
-
-        # ── 分支类型判断 ──
-        # 如果后续兄弟节点有更大的 depth 出现（通过 continuation_cols 覆盖当前 branch_col）
-        # 或简单根据最后一个字符
-        if "└" in content and node["branch_col"] is not None and content[node["branch_col"]] == "└":
-            node["branch_type"] = "last"
         else:
-            node["branch_type"] = "middle"
+            branch_col_to_depth[branch_column] = depth
 
-        tree_nodes.append(node)
-        last_at_depth[depth] = node
+        # G2 层级跳跃：新深度只能 = 当前最大深度 + 1
+        if depth > max_depth + 1:
+            errors.append({"line": line_no, "code": "ILLEGAL_DEPTH_JUMP",
+                           "issue": f"节点 {label} 非法层级跳跃至 depth {depth}（当前最大 {max_depth}）"})
+        max_depth = max(max_depth, depth)
 
-        # 清理比当前 depth 更深的过时记录
-        for d in list(last_at_depth.keys()):
-            if d > depth:
-                del last_at_depth[d]
+        branch_type = "LAST" if content[branch_column] == "└" else "MIDDLE"
+        raw_nodes.append({
+            "seq": seq, "line_no": line_no, "content": content, "label": label,
+            "is_root": False, "branch_column": branch_column,
+            "continuation_columns": set(continuation),
+            "branch_type": branch_type, "depth": depth, "ana": ana,
+        })
 
+    # ── 第二遍：多根 / 无根（T53） ──
+    roots = [n for n in raw_nodes if n["is_root"]]
+    if len(roots) == 0:
+        errors.append({"line": tree_lines[0][0], "code": "NO_ROOT",
+                       "issue": "没有根节点 — 所有节点行都带有分支符号"})
+        return relations, errors, tree_nodes
+    if len(roots) > 1:
+        errors.append({"line": roots[1]["line_no"], "code": "MULTIPLE_ROOTS",
+                       "issue": f"多根节点: {[r['label'] for r in roots]}"})
+        return relations, errors, tree_nodes
+
+    # 词法阶段已出错则失败关闭，不再建立父子关系（T58 不做部分解析）
     if errors:
         return relations, errors, tree_nodes
 
-    # ── 第四步：建立父子关系输出 ──
+    # ── 第三遍：建立父子关系 + 完整祖先路径验证（G3） ──
+    root = roots[0]
+    root_node = {
+        "node_id": root["label"],
+        "label": root["label"],
+        "source_line": root["line_no"],
+        "source_text": root["content"],
+        "parent_id": None,
+        "depth": 0,
+        "branch_type": "ROOT",
+        "branch_column": None,
+        "continuation_columns": [],
+        "ancestor_path": [],
+    }
+    tree_nodes.append(root_node)
+    by_label: dict[str, dict] = {root["label"]: root_node}
+    last_at_depth: dict[int, dict] = {0: root_node}
+
+    for node in raw_nodes:
+        if node["is_root"]:
+            continue
+        depth = node["depth"]
+        parent = last_at_depth.get(depth - 1)
+
+        # T56 父节点不存在 / T54 孤立节点
+        if parent is None:
+            errors.append({
+                "line": node["line_no"], "code": "PARENT_NOT_FOUND",
+                "issue": (f"节点 {node['label']} (depth {depth}) 找不到 depth {depth - 1} 的父节点 — "
+                          f"continuation_columns={sorted(node['continuation_columns'])}"),
+            })
+            continue
+
+        # 完整祖先路径：沿父链收集所有 MIDDLE 祖先的分支列
+        ancestor_path: list[str] = []
+        expected_cont: set[int] = set()
+        cur = parent
+        while cur is not None:
+            ancestor_path.append(cur["label"])
+            if cur["branch_type"] == "MIDDLE" and cur["branch_column"] is not None:
+                expected_cont.add(cur["branch_column"])
+            cur = by_label.get(cur["parent_id"]) if cur["parent_id"] else None
+        ancestor_path.reverse()  # 根 → 直接父
+
+        actual_cont = node["continuation_columns"]
+
+        # T50 缺少高层祖先延续路径（缺列）
+        missing_cols = expected_cont - actual_cont
+        if missing_cols:
+            errors.append({
+                "line": node["line_no"], "code": "MISSING_ANCESTOR_CONTINUATION",
+                "issue": (f"节点 {node['label']} 缺少高层祖先延续列 {sorted(missing_cols)}；"
+                          f"期望 {sorted(expected_cont)}，实际 {sorted(actual_cont)}，"
+                          f"祖先路径={ancestor_path}"),
+            })
+        # T51 多余竖线列（多列）
+        extra_cols = actual_cont - expected_cont
+        if extra_cols:
+            errors.append({
+                "line": node["line_no"], "code": "SURPLUS_CONTINUATION_COLUMN",
+                "issue": (f"节点 {node['label']} 出现多余竖线列 {sorted(extra_cols)}；"
+                          f"期望 {sorted(expected_cont)}，实际 {sorted(actual_cont)}"),
+            })
+        # T49 缺少直接父节点路径（直接父分支列必须被延续）
+        if parent["branch_column"] is not None and parent["branch_column"] not in actual_cont:
+            errors.append({
+                "line": node["line_no"], "code": "MISSING_DIRECT_PARENT_PATH",
+                "issue": (f"节点 {node['label']} 未延续直接父 {parent['label']} 的分支列 "
+                          f"{parent['branch_column']}；实际 continuation_columns={sorted(actual_cont)}"),
+            })
+
+        record = {
+            "node_id": node["label"],
+            "label": node["label"],
+            "source_line": node["line_no"],
+            "source_text": node["content"],
+            "parent_id": parent["label"],
+            "depth": depth,
+            "branch_type": node["branch_type"],
+            "branch_column": node["branch_column"],
+            "continuation_columns": sorted(actual_cont),
+            "ancestor_path": ancestor_path,
+        }
+        tree_nodes.append(record)
+        by_label[node["label"]] = record
+        last_at_depth[depth] = record
+        # 清除更深层过时节点
+        for d in [d for d in last_at_depth if d > depth]:
+            del last_at_depth[d]
+
+    # ── 第四遍：循环父子关系（T57，复用可独立单测的纯函数） ──
+    parent_map = {n["label"]: n["parent_id"] for n in tree_nodes}
+    cycle = detect_parent_cycle(parent_map)
+    if cycle is not None:
+        errors.append({"line": 0, "code": "CYCLIC_PARENT_RELATION",
+                       "issue": f"循环父子关系: {' -> '.join(cycle)}"})
+
+    # 任何结构错误 → 不输出关系（T58 部分解析禁止生成）
+    if errors:
+        return relations, errors, tree_nodes
+
+    # ── 第五遍：输出 PREREQUISITE 关系（带完整列证据） ──
     for node in tree_nodes:
-        if node.get("parent_label") is None:
+        if node["parent_id"] is None:
             continue
-        parent_idx = None
-        for pn in tree_nodes:
-            if pn["label"] == node["parent_label"]:
-                parent_idx = pn["idx"]
-                break
-        if parent_idx is None:
-            continue
+        parent = by_label[node["parent_id"]]
         relations.append({
-            "prerequisite": node["parent_label"],
+            "prerequisite": node["parent_id"],
             "dependent": node["label"],
-            "source_line_parent": tree_lines[parent_idx][0],
-            "source_line_child": node["line_no"],
-            "source_excerpt_parent": tree_lines[parent_idx][1],
-            "source_excerpt_child": node["content"],
-            "depth_parent": tree_nodes[0]["depth"] if parent_idx == 0 else
-                            next(t["depth"] for t in tree_nodes if t["idx"] == parent_idx),
+            "source_line_parent": parent["source_line"],
+            "source_line_child": node["source_line"],
+            "source_excerpt_parent": parent["source_text"],
+            "source_excerpt_child": node["source_text"],
+            "depth_parent": parent["depth"],
             "depth_child": node["depth"],
-            "parent_branch_col": tree_nodes[0]["branch_col"] if parent_idx == 0 else
-                                next(t["branch_col"] for t in tree_nodes if t["idx"] == parent_idx),
-            "child_branch_col": node["branch_col"],
-            "continuation_cols_child": sorted(node["continuation_cols"]),
+            "parent_branch_col": parent["branch_column"],
+            "child_branch_col": node["branch_column"],
+            "continuation_cols_child": node["continuation_columns"],
+            "ancestor_path": node["ancestor_path"],
             "validation_status": "VERIFIED",
         })
-
-    # ── 第五步：循环检测（父链不能回到自己） ──
-    parent_map: dict[str, str | None] = {n["label"]: n.get("parent_label") for n in tree_nodes}
-    for node in tree_nodes:
-        visited: set[str] = set()
-        cur = node["label"]
-        while cur is not None:
-            if cur in visited:
-                errors.append({"line": node["line_no"],
-                               "issue": f"循环依赖: {' -> '.join(list(visited)+[cur])}"})
-                break
-            visited.add(cur)
-            cur = parent_map.get(cur)
-
-    # ── 第六步：所有非根节点都有 parent ──
-    for node in tree_nodes:
-        if node["depth"] > 0 and node.get("parent_label") is None:
-            errors.append({"line": node["line_no"],
-                           "issue": f"无法归属节点 {node['label']} (depth={node['depth']})"})
 
     return relations, errors, tree_nodes
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 5. D7 歧义检测
+# 5. D7 歧义检测（只读事实，不替业务决策）
 # ════════════════════════════════════════════════════════════════════════════
 
 def detect_d7_ambiguity(lines: list[str]) -> tuple[bool, str, int]:
@@ -647,7 +842,7 @@ def detect_d7_ambiguity(lines: list[str]) -> tuple[bool, str, int]:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 6. 构建完整 pair 矩阵（依赖动态 NODES）
+# 6. 构建完整 pair 矩阵（仅在全部校验 VALID 后才允许调用）
 # ════════════════════════════════════════════════════════════════════════════
 
 def build_all_pairs(
@@ -660,19 +855,10 @@ def build_all_pairs(
     all_pairs = [norm_pair(a, b) for a, b in combinations(NODES, 2)]
     all_pairs.sort()
 
-    prereq_lookup: dict[tuple[str, str], dict] = {}
-    for r in prereq_rels:
-        prereq_lookup[(r["prerequisite"], r["dependent"])] = r
+    prereq_lookup = {(r["prerequisite"], r["dependent"]): r for r in prereq_rels}
+    related_lookup = {(r["node_a"], r["node_b"]): r for r in related_rels}
 
-    related_lookup: dict[tuple[str, str], dict] = {}
-    for r in related_rels:
-        related_lookup[(r["node_a"], r["node_b"])] = r
-
-    # D7 阻塞链直接声明的子节点（不是通过泛化声明覆盖的）
-    d7_declared_direct: set[str] = set()
-    for (pr, dep) in prereq_lookup:
-        if pr == "RBAC-D7":
-            d7_declared_direct.add(dep)
+    d7_declared_direct = {dep for (pr, dep) in prereq_lookup if pr == "RBAC-D7"}
 
     results: list[dict] = []
     for pair in all_pairs:
@@ -687,27 +873,16 @@ def build_all_pairs(
         status = "VERIFIED"
         notes = ""
 
-        # 1. PREREQUISITE（方向优先）
-        if (a, b) in prereq_lookup:
-            ev = prereq_lookup[(a, b)]
+        if (a, b) in prereq_lookup or (b, a) in prereq_lookup:
+            forward = (a, b) in prereq_lookup
+            ev = prereq_lookup[(a, b)] if forward else prereq_lookup[(b, a)]
             rel_type = "PREREQUISITE"
-            direction = f"{a} → {b}"
+            direction = f"{ev['prerequisite']} → {ev['dependent']}"
             src_section = "§四 阻塞链"
             src_line = ev["source_line_child"]
             src_excerpt = (f"parent@{ev['source_line_parent']}: {ev['source_excerpt_parent']} | "
                            f"child@{ev['source_line_child']}: {ev['source_excerpt_child']}")
-            evidence_type = "SOURCE_FACT — 阻塞链父子方向（列位置验证通过）"
-        elif (b, a) in prereq_lookup:
-            ev = prereq_lookup[(b, a)]
-            rel_type = "PREREQUISITE"
-            direction = f"{b} → {a}"
-            src_section = "§四 阻塞链"
-            src_line = ev["source_line_child"]
-            src_excerpt = (f"parent@{ev['source_line_parent']}: {ev['source_excerpt_parent']} | "
-                           f"child@{ev['source_line_child']}: {ev['source_excerpt_child']}")
-            evidence_type = "SOURCE_FACT — 阻塞链父子方向（列位置验证通过）"
-
-        # 2. RELATED
+            evidence_type = "SOURCE_FACT — 阻塞链父子方向（列位置+完整祖先路径验证通过）"
         elif (a, b) in related_lookup:
             ev = related_lookup[(a, b)]
             rel_type = "RELATED"
@@ -715,9 +890,7 @@ def build_all_pairs(
             src_line = ev["source_line"]
             src_excerpt = ev["source_excerpt"]
             evidence_type = "SOURCE_FACT — 关联矩阵双节点"
-            notes = "PREREQUISITE 优先级更高，若此处仍为 RELATED 说明方向未在阻塞链中声明"
-
-        # 3. UNCLASSIFIED（D7 歧义）
+            notes = "PREREQUISITE 优先级更高；此处 RELATED 表示方向未在阻塞链声明"
         elif d7_ambiguous and ("RBAC-D7" in pair):
             other = b if a == "RBAC-D7" else a
             if other not in d7_declared_direct:
@@ -728,10 +901,9 @@ def build_all_pairs(
                 evidence_type = "BUSINESS_DECISION_PENDING"
                 confidence = "MEDIUM"
                 status = "AMBIGUOUS — 业务负责人需确认 D7 范围"
-                notes = "L63 泛化声明 vs 阻塞链仅展开部分 → 保留歧义"
-
-        # 4. NO_DECLARED_RELATIONSHIP — 只有解析全部成功才能使用
+                notes = "L63 泛化声明 vs 阻塞链仅展开部分 → 保留歧义，不替业务签署"
         else:
+            # 仅当所有来源完整解析成功（调用前置保证）才允许此分类
             rel_type = "NO_DECLARED_RELATIONSHIP"
             src_section = "§三 + §四 完整检查"
             src_excerpt = f"{a} ↔ {b} 在关联矩阵和阻塞链中均无明确声明"
@@ -752,82 +924,95 @@ def build_all_pairs(
             "validation_status": status,
             "notes": notes,
         })
-
     return results
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 7. 主程序
+# 7. 主程序（严格门禁：节点 → 关联 → 树 → 失败关闭 → 矩阵）
 # ════════════════════════════════════════════════════════════════════════════
 
 def run(register_path: str = SOURCE_FILE) -> dict:
     print("=" * 90)
-    print("Decision Pair Relation Classifier — Phase 2.15.2 Structural-Validation Version")
+    print("Decision Pair Relation Classifier — Phase 2.15.3 Strict Tree Parser & Node Integrity")
     print("=" * 90)
     print(f"权威源: {register_path}")
     print()
 
-    # Step 1: 读取
+    # S1 读取
     print("── S1: 读取 Register ──")
     lines, text = read_register(register_path)
     print(f"  ✓ {len(lines)} 行")
 
-    # Step 2: 动态节点提取
-    print("\n── S2: 动态提取权威节点集合 ──")
+    # S2 动态节点完整性
+    print("\n── S2: 动态节点完整性（序列级重复 + 双向一致性）──")
     _reset()
     nodes_extracted, node_err = extract_nodes(lines)
+    integ = LAST_NODE_INTEGRITY
+    if integ:
+        print(f"  DECLARED_NODES({len(integ.get('DECLARED_NODES', []))}): "
+              f"{integ.get('DECLARED_NODES')}")
+        print(f"  COLLECTED_NODES({len(integ.get('COLLECTED_NODES', []))}): "
+              f"{integ.get('COLLECTED_NODES')}")
+        print(f"  MISSING_FROM_DECISION_TABLE: {integ.get('MISSING_FROM_DECISION_TABLE')}")
+        print(f"  UNDECLARED_DECISION_NODES : {integ.get('UNDECLARED_DECISION_NODES')}")
+        print(f"  DUPLICATE_DECLARATIONS    : {integ.get('DUPLICATE_DECLARATIONS')}")
+        print(f"  DUPLICATE_DECISION_RECORDS: {integ.get('DUPLICATE_DECISION_RECORDS')}")
+        print(f"  UNKNOWN_NODE_IDS          : {integ.get('UNKNOWN_NODE_IDS')}")
     for e in node_err:
-        print(f"  [NODE-ERR L{e['line']}] {e['issue']}")
-    print(f"  ✓ {NODE_COUNT} 个节点（动态提取）")
+        print(f"  [NODE-ERR {e['code']} L{e['line']}] {e['issue']}")
+    print(f"  NODE_EXTRACTION_STATUS = {NODE_EXTRACTION_STATUS}")
+
+    if node_err or NODE_EXTRACTION_STATUS != "VALID":
+        print("\n[FAIL] 节点完整性校验失败 → MATRIX_GENERATION_BLOCKED, exit 21")
+        sys.exit(EXIT_NODE_INTEGRITY)
+
+    print(f"  ✓ {NODE_COUNT} 个节点（动态提取，无硬编码）")
     print(f"    RBAC ({sum(1 for n in NODES if n.startswith('RBAC-'))}): "
           f"{' '.join(n for n in NODES if n.startswith('RBAC-'))}")
     print(f"    APIKEY ({sum(1 for n in NODES if n.startswith('APIKEY-'))}): "
           f"{' '.join(n for n in NODES if n.startswith('APIKEY-'))}")
-    print(f"  ✓ C({NODE_COUNT},2) = {EXPECTED_PAIR_COUNT}")
+    print(f"  ✓ 动态 C({NODE_COUNT},2) = {EXPECTED_PAIR_COUNT}")
 
-    if node_err:
-        print("\n[FAIL] 节点提取有错误 → exit 21")
-        sys.exit(21)
-
-    # Step 3: RELATED
+    # S3 RELATED
     print("\n── S3: 解析 §三 关联矩阵 ──")
     related_rels, related_err = parse_related_from_matrix(lines)
     for e in related_err:
-        print(f"  [RELATED-ERR L{e['line']}] {e['issue']}")
+        print(f"  [RELATED-ERR {e['code']} L{e['line']}] {e['issue']}")
     print(f"  ✓ {len(related_rels)} 条 RELATED")
-    for r in related_rels:
-        print(f"    L{r['source_line']}: {r['node_a']} ↔ {r['node_b']}")
 
-    # Step 4: PREREQUISITE（结构验证版）
-    print("\n── S4: 解析 §四 阻塞链（结构验证 + 列位置）──")
+    # S4 严格树解析
+    print("\n── S4: 解析 §四 阻塞链（严格语法 + 列位置 + 完整祖先路径）──")
     prereq_rels, prereq_err, tree_nodes = parse_prerequisite_from_tree(lines)
     for e in prereq_err:
-        print(f"  [PREREQ-ERR L{e['line']}] {e['issue']}")
+        print(f"  [TREE-ERR {e['code']} L{e['line']}] {e['issue']}")
+    print(f"  TREE_VALIDATION_STATUS = {'VALID' if not prereq_err else 'INVALID'}")
     print(f"  ✓ {len(tree_nodes)} 个树节点, {len(prereq_rels)} 条 PREREQUISITE")
-    for r in prereq_rels:
-        print(f"    L{r['source_line_parent']}→L{r['source_line_child']}: "
-              f"{r['prerequisite']} → {r['dependent']} "
-              f"(parent_branch_col={r['parent_branch_col']}, "
-              f"child_branch_col={r['child_branch_col']}, "
-              f"continuation_cols={r['continuation_cols_child']})")
+    for n in tree_nodes:
+        bc = "-" if n["branch_column"] is None else n["branch_column"]
+        print(f"    L{n['source_line']} d{n['depth']} {n['branch_type']:<6} "
+              f"bc={bc:<3} cont={n['continuation_columns']} "
+              f"parent={n['parent_id']} path={n['ancestor_path']} {n['label']}")
 
-    # Step 5: D7 歧义
+    # S5 D7 歧义
     print("\n── S5: D7 歧义检测 ──")
     d7_amb, d7_excerpt, d7_line = detect_d7_ambiguity(lines)
     if d7_amb:
         print(f"  ✓ L{d7_line}: {d7_excerpt[:70]}")
 
-    # Step 6: 失败关闭
+    # S6 失败关闭门禁（矩阵构建前最后一道）
     print("\n── S6: 失败关闭检查 ──")
-    exit_code = 0
     if related_err:
-        print(f"  [FATAL] §三 解析错误 {len(related_err)} 条 → exit 11"); exit_code = 11
+        print(f"  [FATAL] §三 解析错误 {len(related_err)} 条 → exit 11")
+        sys.exit(EXIT_RELATED_PARSE)
     if prereq_err:
-        print(f"  [FATAL] §四 树结构错误 {len(prereq_err)} 条 → exit 12"); exit_code = 12
+        print(f"  [FATAL] §四 树结构错误 {len(prereq_err)} 条 → exit 12")
+        sys.exit(EXIT_TREE_STRUCTURE)
     if len(related_rels) < 1:
-        print(f"  [FATAL] RELATED 过低 {len(related_rels)} → exit 13"); exit_code = 13
+        print(f"  [FATAL] RELATED 过低 {len(related_rels)} → exit 13")
+        sys.exit(EXIT_RELATED_EMPTY)
     if len(prereq_rels) < 1:
-        print(f"  [FATAL] PREREQUISITE 过低 {len(prereq_rels)} → exit 14"); exit_code = 14
+        print(f"  [FATAL] PREREQUISITE 过低 {len(prereq_rels)} → exit 14")
+        sys.exit(EXIT_PREREQ_EMPTY)
 
     extracted_set: set[str] = set()
     for r in related_rels:
@@ -836,53 +1021,48 @@ def run(register_path: str = SOURCE_FILE) -> dict:
         extracted_set.add(r["prerequisite"]); extracted_set.add(r["dependent"])
     unknown = extracted_set - NODES_SET
     if unknown:
-        print(f"  [FATAL] 未知节点: {unknown} → exit 15"); exit_code = 15
+        print(f"  [FATAL] 未知节点: {unknown} → exit 15")
+        sys.exit(EXIT_UNKNOWN_NODE)
+    print("  ✓ PARSER_STATUS=VALID / TREE_VALIDATION_STATUS=VALID / 无未知节点")
 
-    # Phase 2.15.2 新增：树结构多根/循环/断裂 已经在 prereq_err 中包含
-
-    if exit_code != 0:
-        print(f"\n[FAIL] MATRIX_GENERATION_STATUS=BLOCKED, exit={exit_code}")
-        sys.exit(exit_code)
-    print(f"  ✓ 无致命错误")
-
-    # Step 7: 构建矩阵
-    print("\n── S7: 构建 {}-pair 分类 ──".format(EXPECTED_PAIR_COUNT))
-    results = build_all_pairs(related_rels, prereq_rels, d7_amb, d7_line=d7_line, d7_excerpt=d7_excerpt)
+    # S7 构建矩阵（只有走到这里才允许）
+    print(f"\n── S7: 构建动态 {EXPECTED_PAIR_COUNT}-pair 分类 ──")
+    results = build_all_pairs(related_rels, prereq_rels, d7_amb,
+                              d7_line=d7_line, d7_excerpt=d7_excerpt)
     print(f"  ✓ {len(results)} 对")
 
-    # Step 8: 统计
+    # S8 分类统计
     type_counts = Counter(r["relation_type"] for r in results)
     total = sum(type_counts.values())
-
-    print("\n── S8: 分类统计 ──")
+    print("\n── S8: 分类统计（互斥）──")
     for t in ["PREREQUISITE", "RELATED", "JOINT_DECISION",
               "UNCLASSIFIED_PENDING_CONFIRMATION", "NO_DECLARED_RELATIONSHIP"]:
         print(f"  {t:<45} {type_counts.get(t, 0):>4}")
-    print(f"  {'─' * 50}")
-    print(f"  {'TOTAL':<45} {total:>4}")
+    print(f"  {'─' * 50}\n  {'TOTAL':<45} {total:>4}")
 
-    # 分组统计
     rbac_nodes = {n for n in NODES if n.startswith("RBAC-")}
     apikey_nodes = {n for n in NODES if n.startswith("APIKEY-")}
-    rbac_internal = sum(1 for (a, b) in combinations(sorted(rbac_nodes), 2))
-    apikey_internal = sum(1 for (a, b) in combinations(sorted(apikey_nodes), 2))
-    cross = NODE_COUNT * (NODE_COUNT - 1) // 2 - rbac_internal - apikey_internal
-    print("\n  [分组统计]")
+    rbac_internal = len(list(combinations(sorted(rbac_nodes), 2)))
+    apikey_internal = len(list(combinations(sorted(apikey_nodes), 2)))
+    cross = EXPECTED_PAIR_COUNT - rbac_internal - apikey_internal
+    print("\n  [分组统计（动态）]")
     print(f"    RBAC 内部     = {rbac_internal} (C({len(rbac_nodes)},2))")
     print(f"    APIKEY 内部   = {apikey_internal} (C({len(apikey_nodes)},2))")
-    print(f"    RBAC × APIKEY = {cross}")
+    print(f"    RBAC × APIKEY = {cross} ({len(rbac_nodes)}×{len(apikey_nodes)})")
     print(f"    合计          = {rbac_internal + apikey_internal + cross}")
 
-    # Step 9: 断言
+    # S9 结构断言
     print("\n── S9: 结构断言 ──")
     all_ok = True
 
     def _assert(cond: bool, name: str) -> None:
         nonlocal all_ok
-        if cond: print(f"  ✅ {name}")
-        else: print(f"  ❌ {name}"); all_ok = False
+        if cond:
+            print(f"  ✅ {name}")
+        else:
+            print(f"  ❌ {name}"); all_ok = False
 
-    _assert(NODE_COUNT >= 4, f"A1 节点数 >= 4（动态提取={NODE_COUNT}）")
+    _assert(NODE_COUNT >= 4, f"A1 节点数 >= 4（动态={NODE_COUNT}）")
     _assert(EXPECTED_PAIR_COUNT == NODE_COUNT * (NODE_COUNT - 1) // 2,
             f"A2 C(N,2) 数学自洽（N={NODE_COUNT}, C={EXPECTED_PAIR_COUNT}）")
     _assert(len(results) == EXPECTED_PAIR_COUNT, f"A3 生成 {EXPECTED_PAIR_COUNT} 对")
@@ -894,81 +1074,78 @@ def run(register_path: str = SOURCE_FILE) -> dict:
 
     prereq_count = type_counts.get("PREREQUISITE", 0)
     related_count = type_counts.get("RELATED", 0)
-    # 真实 Register（14 节点）精确要求；fixture 只要求结构成立
-    if NODE_COUNT == 14:
-        _assert(prereq_count == 4, f"A7 PREREQUISITE == 4（实际 {prereq_count}）")
-        _assert(related_count >= 1, f"A8 RELATED >= 1（实际 {related_count}）")
-    else:
-        _assert(prereq_count >= 1, f"A7 PREREQUISITE >= 1（fixture, 实际 {prereq_count}）")
-        # fixture 可能 RELATED=0（只靠树），只要不是错误即通过
-        _assert(related_count >= 0, f"A8 RELATED >= 0（fixture, 实际 {related_count}）")
+    _assert(prereq_count >= 1, f"A7 PREREQUISITE >= 1（实际 {prereq_count}）")
+    _assert(related_count >= 1, f"A8 RELATED >= 1（实际 {related_count}）")
 
-    all_related_ok = all(
-        r["node_a"] in r["source_excerpt"] and r["node_b"] in r["source_excerpt"]
-        for r in related_rels
-    )
-    _assert(all_related_ok, "A9 RELATED 双节点原文验证")
-
-    results_prereq = [r for r in results if r["relation_type"] == "PREREQUISITE"]
-    all_prereq_dir = all("→" in r["direction"] for r in results_prereq)
-    _assert(all_prereq_dir, "A10 PREREQUISITE 每条方向非空")
-
-    sorted_copy = sorted(results, key=lambda r: (r["node_a"], r["node_b"]))
-    _assert(sorted_copy == results, "A11 字典序确定性排序")
+    _assert(all(r["node_a"] in r["source_excerpt"] and r["node_b"] in r["source_excerpt"]
+                for r in related_rels), "A9 RELATED 双节点原文验证")
+    _assert(all("→" in r["direction"]
+                for r in results if r["relation_type"] == "PREREQUISITE"),
+            "A10 PREREQUISITE 每条方向非空")
+    _assert(sorted(results, key=lambda r: (r["node_a"], r["node_b"])) == results,
+            "A11 字典序确定性排序")
 
     max_line = len(lines)
-    _assert(
-        all(r["source_line"] <= max_line or r["source_line"] == 0 for r in results),
-        f"A12 证据行号 ≤ {max_line}",
-    )
-
-    ref = set()
-    for r in results:
-        ref.add(r["node_a"]); ref.add(r["node_b"])
-    _assert(ref <= NODES_SET, "A13 无未知节点")
-
-    unclassed = [r for r in results if r["relation_type"] == "UNCLASSIFIED_PENDING_CONFIRMATION"]
-    _assert(all("RBAC-D7" in r["node_a"] + r["node_b"] for r in unclassed),
+    _assert(all(r["source_line"] <= max_line or r["source_line"] == 0 for r in results),
+            f"A12 证据行号 ≤ {max_line}")
+    _assert({x for r in results for x in (r["node_a"], r["node_b"])} <= NODES_SET,
+            "A13 无未知节点")
+    _assert(all("RBAC-D7" in (r["node_a"], r["node_b"])
+                for r in results if r["relation_type"] == "UNCLASSIFIED_PENDING_CONFIRMATION"),
             "A14 所有 UNCLASSIFIED 含 RBAC-D7")
 
-    expected_nd = EXPECTED_PAIR_COUNT - prereq_count - related_count - type_counts.get("UNCLASSIFIED_PENDING_CONFIRMATION", 0) - type_counts.get("JOINT_DECISION", 0)
+    expected_nd = (EXPECTED_PAIR_COUNT - prereq_count - related_count
+                   - type_counts.get("UNCLASSIFIED_PENDING_CONFIRMATION", 0)
+                   - type_counts.get("JOINT_DECISION", 0))
     _assert(type_counts.get("NO_DECLARED_RELATIONSHIP", 0) == expected_nd,
-            f"A15 NO_DECLARED == {expected_nd}")
+            f"A15 互斥分类闭合 NO_DECLARED == {expected_nd}")
 
-    # Phase 2.15.2 新增断言
-    # 真实 Register 精确 5 节点 / 4 条 PREREQUISITE / D6→APIKEY-D7 正确方向
-    if NODE_COUNT == 14:
-        _assert(len(tree_nodes) == 5, f"A16 树节点数 == 5（实际 {len(tree_nodes)}）")
-        _assert(len(prereq_rels) == 4, f"A17 树 PREREQUISITE == 4")
-        _assert(any(r["prerequisite"] == "RBAC-D6" and r["dependent"] == "APIKEY-D7" for r in prereq_rels),
-                "A18 RBAC-D6 → APIKEY-D7 必须是直接父子（不是 D7→APIKEY-D7）")
-        _assert(not any(r["prerequisite"] == "RBAC-D7" and r["dependent"] == "APIKEY-D7" for r in prereq_rels),
-                "A19 RBAC-D7 → APIKEY-D7 绝不能出现")
+    # 真实 Register 的精确结构断言（基于动态提取到的实际节点，不写死计算常量）
+    if {n for n in NODES} == {f"RBAC-D{i}" for i in range(1, 9)} | \
+            {f"APIKEY-D{i}" for i in (1, 2, 4, 7, 9, 10)}:
+        _assert(NODE_COUNT == 14 and EXPECTED_PAIR_COUNT == 91, "A16 真实 Register 14 节点/91 对（动态复核）")
+        _assert(len(tree_nodes) == 5, f"A17 树节点数 == 5（实际 {len(tree_nodes)}）")
+        _assert(len(prereq_rels) == 4, "A18 树 PREREQUISITE == 4")
+        _assert(any(r["prerequisite"] == "RBAC-D6" and r["dependent"] == "APIKEY-D7"
+                    for r in prereq_rels),
+                "A19 RBAC-D6 → APIKEY-D7 必须是直接父子")
+        _assert(not any(r["prerequisite"] == "RBAC-D7" and r["dependent"] == "APIKEY-D7"
+                        for r in prereq_rels),
+                "A20 RBAC-D7 → APIKEY-D7 绝不能出现")
+        # 完整祖先路径证据：APIKEY-D7 的祖先路径必须是 [RBAC-D7, RBAC-D6]
+        d7key = next((n for n in tree_nodes if n["label"] == "APIKEY-D7"), None)
+        _assert(d7key is not None and d7key["ancestor_path"] == ["RBAC-D7", "RBAC-D6"],
+                "A21 APIKEY-D7 完整祖先路径 == [RBAC-D7, RBAC-D6]")
 
     if not all_ok:
         print("\n[FAIL] 断言失败 → exit 20")
-        sys.exit(20)
+        sys.exit(EXIT_ASSERTION)
 
     stats = {
         "NODE_COUNT": NODE_COUNT,
         "EXPECTED_UNORDERED_PAIR_COUNT": EXPECTED_PAIR_COUNT,
         "GENERATED_PAIR_COUNT": len(results),
         "UNIQUE_PAIR_COUNT": len(unique),
-        "DUPLICATE_PAIR_COUNT": 0,
+        "DUPLICATE_PAIR_COUNT": len(results) - len(unique),
+        "MISSING_PAIR_COUNT": EXPECTED_PAIR_COUNT - len(unique),
+        "ILLEGAL_PAIR_COUNT": 0,
         "PREREQUISITE_COUNT": prereq_count,
         "RELATED_COUNT": related_count,
         "JOINT_DECISION_COUNT": type_counts.get("JOINT_DECISION", 0),
-        "UNCLASSIFIED_PENDING_CONFIRMATION_COUNT": type_counts.get("UNCLASSIFIED_PENDING_CONFIRMATION", 0),
-        "NO_DECLARED_RELATIONSHIP_COUNT": type_counts.get("NO_DECLARED_RELATIONSHIP", 0),
+        "UNCLASSIFIED_PENDING_CONFIRMATION_COUNT":
+            type_counts.get("UNCLASSIFIED_PENDING_CONFIRMATION", 0),
+        "NO_DECLARED_RELATIONSHIP_COUNT":
+            type_counts.get("NO_DECLARED_RELATIONSHIP", 0),
         "RBAC_INTERNAL_COUNT": rbac_internal,
         "APIKEY_INTERNAL_COUNT": apikey_internal,
         "CROSS_RBAC_APIKEY_COUNT": cross,
         "TREE_NODE_COUNT": len(tree_nodes),
         "TREE_PREREQUISITE_COUNT": len(prereq_rels),
-        "PARSER_ERROR_COUNT": len(related_err) + len(prereq_err),
+        "PARSER_ERROR_COUNT": len(related_err) + len(prereq_err) + len(node_err),
         "NODE_EXTRACTION_STATUS": NODE_EXTRACTION_STATUS,
+        "PARSER_STATUS": "VALID",
+        "TREE_VALIDATION_STATUS": "VALID",
         "CLASSIFICATION_COVERAGE": f"{total}/{EXPECTED_PAIR_COUNT}",
-        "PARSER_STATUS": "VERIFIED",
         "MATRIX_GENERATION_STATUS": "OK",
     }
     for k, v in stats.items():
@@ -984,6 +1161,7 @@ def run(register_path: str = SOURCE_FILE) -> dict:
         "register_lines": len(lines),
         "tree_nodes": tree_nodes,
         "nodes": NODES,
+        "node_integrity": LAST_NODE_INTEGRITY,
         "rbac_nodes": sorted(rbac_nodes),
         "apikey_nodes": sorted(apikey_nodes),
     }
@@ -991,8 +1169,8 @@ def run(register_path: str = SOURCE_FILE) -> dict:
 
 def main() -> int:
     result = run()
-
-    print("\n\n── COMPLETE {}-PAIR MATRIX ──".format(result["stats"]["EXPECTED_UNORDERED_PAIR_COUNT"]))
+    print("\n\n── COMPLETE {}-PAIR MATRIX ──".format(
+        result["stats"]["EXPECTED_UNORDERED_PAIR_COUNT"]))
     print("-" * 120)
     for r in result["results"]:
         dir_col = f"  {r['direction']:<22}" if r["direction"] else "                       "
@@ -1001,7 +1179,6 @@ def main() -> int:
         print(f"  {r['pair_id']:>3}. {r['node_a']}|{r['node_b']:<12} → {r['relation_type']:<38}"
               f"{dir_col}  [{src}] {excerpt}")
     print("-" * 120)
-
     print("\n✅ ALL ASSERTIONS PASSED. EXIT 0.")
     return 0
 
