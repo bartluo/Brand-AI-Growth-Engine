@@ -132,5 +132,39 @@
 
 ## 10. 提交与 CI 证据
 
-（推送完成后在本节追加：本轮提交 SHA、最新远程 HEAD、CI run ID、`head_sha`、
-`Backend Tests` / `Database Migrations` / `Frontend Checks` 三 Job 结果。）
+### 10.1 审计交付提交
+
+| 项 | 值 |
+|---|---|
+| 提交信息 | `docs(security): complete full backend tenant attack surface audit` |
+| 提交 SHA | `63f8da8b36af9af072fdae6615240d376948f473` |
+| 推送后远程 master HEAD | `63f8da8b36af9af072fdae6615240d376948f473` |
+| 提交内容 | `backend/tests/security_audit/test_p1_05_attack_surface.py` + 本目录 6 份报告（7 files, +1264） |
+| 业务源码改动 | 无 |
+
+### 10.2 GitHub Actions（提交 `63f8da8`）
+
+| 项 | 值 |
+|---|---|
+| Workflow | `master CI` |
+| Run ID | **`47784962290`** |
+| `head_sha` | `63f8da8b36af9af072fdae6615240d376948f473`（与实际提交一致） |
+| 总体结论 | **success** |
+| Database Migrations (Alembic + pgvector) | **success**（1m3s） |
+| Backend Tests (pytest) | **success**（2m49s） |
+| Frontend Checks (tsc + Next build) | **success**（1m3s） |
+
+### 10.3 本地回归证据（提交前）
+
+| 套件 | 结果 |
+|---|---|
+| `tests/security_audit/test_p1_05_attack_surface.py` | **6 passed** |
+| P0 + P1 + P1-04 + API Key 回归 | **99 passed** |
+| 全量 `pytest` | **333 passed, 28 warnings in 91.74s** |
+| `pytest --collect-only` | **333 collected，0 error** |
+
+### 10.4 说明
+
+- 本节 CI 证据对应审计交付提交 `63f8da8`，未使用任何历史提交的 CI 成功记录替代。
+- 后续仅追加本报告“CI 证据”文字的文档提交，不改变测试与业务代码；其 CI 结果在交付说明中单独核对。
+
