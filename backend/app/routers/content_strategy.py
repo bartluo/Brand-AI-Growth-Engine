@@ -81,7 +81,9 @@ def api_recognize_intent(payload: IntentRecognizeRequest):
 # ============================================================
 @router.get("/strategies", response_model=list[StrategyOut],
             dependencies=[Depends(require_permission("content.view"))])
-def list_strategies(brand_id: uuid.UUID, db: Session = Depends(get_db)):
+def list_strategies(brand_id: uuid.UUID, db: Session = Depends(get_db),
+                    ctx: AuthContext = Depends(get_auth_context)):
+    assert_brand_access(ctx, brand_id, "GET /content/m12/strategies")
     rows = db.execute(
         select(ContentStrategy).where(ContentStrategy.brand_id == brand_id)
         .order_by(ContentStrategy.priority.desc(), ContentStrategy.coverage.desc())
@@ -91,7 +93,8 @@ def list_strategies(brand_id: uuid.UUID, db: Session = Depends(get_db)):
 
 @router.post("/strategies/analyze", response_model=list[StrategyDraftOut],
              dependencies=[Depends(require_permission("content.strategy"))])
-def analyze_strategies(brand_id: uuid.UUID):
+def analyze_strategies(brand_id: uuid.UUID, ctx: AuthContext = Depends(get_auth_context)):
+    assert_brand_access(ctx, brand_id, "POST /content/m12/strategies/analyze")
     try:
         return analyze_brand_strategy(str(brand_id))
     except FileNotFoundError as exc:
@@ -100,7 +103,9 @@ def analyze_strategies(brand_id: uuid.UUID):
 
 @router.post("/strategies/generate", response_model=list[StrategyOut],
              dependencies=[Depends(require_permission("content.strategy"))])
-def generate_strategies(brand_id: uuid.UUID, db: Session = Depends(get_db)):
+def generate_strategies(brand_id: uuid.UUID, db: Session = Depends(get_db),
+                        ctx: AuthContext = Depends(get_auth_context)):
+    assert_brand_access(ctx, brand_id, "POST /content/m12/strategies/generate")
     brand = db.get(Brand, brand_id)
     if not brand:
         raise NotFoundError("品牌", str(brand_id))
@@ -113,13 +118,16 @@ def generate_strategies(brand_id: uuid.UUID, db: Session = Depends(get_db)):
 # ============================================================
 @router.get("/clusters/analyze", response_model=list[ClusterAnalysisOut],
             dependencies=[Depends(require_permission("content.view"))])
-def get_cluster_analysis(brand_id: uuid.UUID):
+def get_cluster_analysis(brand_id: uuid.UUID, ctx: AuthContext = Depends(get_auth_context)):
+    assert_brand_access(ctx, brand_id, "GET /content/m12/clusters/analyze")
     return analyze_clusters(str(brand_id))
 
 
 @router.get("/clusters", response_model=list[ClusterOut],
             dependencies=[Depends(require_permission("content.view"))])
-def list_clusters(brand_id: uuid.UUID, db: Session = Depends(get_db)):
+def list_clusters(brand_id: uuid.UUID, db: Session = Depends(get_db),
+                  ctx: AuthContext = Depends(get_auth_context)):
+    assert_brand_access(ctx, brand_id, "GET /content/m12/clusters")
     rows = db.execute(
         select(ContentCluster).where(ContentCluster.brand_id == brand_id)
         .order_by(ContentCluster.coverage_score.asc())
@@ -129,7 +137,9 @@ def list_clusters(brand_id: uuid.UUID, db: Session = Depends(get_db)):
 
 @router.post("/clusters/analyze-and-save", response_model=list[ClusterOut],
              dependencies=[Depends(require_permission("content.strategy"))])
-def save_clusters(brand_id: uuid.UUID, db: Session = Depends(get_db)):
+def save_clusters(brand_id: uuid.UUID, db: Session = Depends(get_db),
+                  ctx: AuthContext = Depends(get_auth_context)):
+    assert_brand_access(ctx, brand_id, "POST /content/m12/clusters/analyze-and-save")
     brand = db.get(Brand, brand_id)
     if not brand:
         raise NotFoundError("品牌", str(brand_id))
@@ -141,7 +151,8 @@ def save_clusters(brand_id: uuid.UUID, db: Session = Depends(get_db)):
 # ============================================================
 @router.get("/gaps", response_model=list[GapOut],
             dependencies=[Depends(require_permission("content.view"))])
-def get_gaps(brand_id: uuid.UUID):
+def get_gaps(brand_id: uuid.UUID, ctx: AuthContext = Depends(get_auth_context)):
+    assert_brand_access(ctx, brand_id, "GET /content/m12/gaps")
     return find_content_gaps(str(brand_id))
 
 
@@ -209,10 +220,14 @@ def get_platforms():
 
 @router.post("/adapt", response_model=AdaptResultOut,
              dependencies=[Depends(require_permission("content.edit"))])
-def adapt_content(payload: AdaptRequest, db: Session = Depends(get_db)):
+def adapt_content(payload: AdaptRequest, db: Session = Depends(get_db),
+                  ctx: AuthContext = Depends(get_auth_context)):
     asset = db.get(ContentAsset, payload.asset_id)
     if not asset:
         raise NotFoundError("内容资产", str(payload.asset_id))
+    # P1-04：以 ContentAsset 数据库真实 brand_id 授权，先授权再读取正文/来源、
+    # 调用适配引擎、写入 ContentPlatformVersion。禁止先适配后校验。
+    assert_brand_access(ctx, asset.brand_id, "POST /content/m12/adapt")
     if payload.platform not in [p["platform"] for p in list_platforms()]:
         raise ValidationError(f"未知平台: {payload.platform}")
 
