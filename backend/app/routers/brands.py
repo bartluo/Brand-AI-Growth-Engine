@@ -2,16 +2,16 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_auth_context, get_current_user, require_permission
 from app.auth.context import AuthContext
-from app.auth.resolver import ResolvedUser
+from app.auth.resolver import TENANT_ROLE_CODES, ResolvedUser
 from app.core.exceptions import ConflictError, NotFoundError
 from app.db.session import get_db
-from app.models import Brand, UserBrandPermission
+from app.models import Brand, UserBrandPermission, UserOrgMember
 from app.schemas.brand import BrandCreate, BrandOut, BrandUpdate
 from app.schemas.common import Page
 
@@ -41,6 +41,41 @@ def list_brands(
     return Page(items=[BrandOut.model_validate(r) for r in rows], total=total, page=page, page_size=page_size)
 
 
+def _resolve_creator_org_id(db: Session, ctx: AuthContext) -> uuid.UUID | None:
+    """P1-10E：品牌组织归属只能来自可信 JWT 用户的唯一组织成员关系。
+
+    - super_admin：保持既有平台级语义（org_id 为空），不改变其管理能力；
+    - API Key / 匿名 / 无 user_id 的非 super_admin：禁止创建品牌（关闭 U10 孤儿品牌入口）；
+    - 非 super_admin JWT：必须恰好一条可信 UserOrgMember；0 条或多条一律 fail-closed，
+      禁止 next(iter(org_roles)) 式随机选择，也不允许留下 org_id=NULL 作为降级成功路径。
+    """
+    if ctx.is_super_admin:
+        return None
+    if ctx.auth_type != "jwt" or ctx.user_id is None:
+        raise HTTPException(
+            status_code=403,
+            detail="仅 JWT 登录用户可创建品牌；API Key/匿名主体禁止创建品牌",
+        )
+    resolved = ResolvedUser(ctx.user_id)
+    resolved.load()
+    if resolved.is_super_admin:
+        return None
+    org_ids = db.execute(
+        select(UserOrgMember.org_id).where(
+            UserOrgMember.user_id == ctx.user_id,
+            UserOrgMember.role_code.in_(TENANT_ROLE_CODES),
+        )
+    ).scalars().all()
+    if not org_ids:
+        raise HTTPException(status_code=403, detail="当前用户没有组织成员关系，禁止创建品牌")
+    if len(org_ids) > 1:
+        raise HTTPException(
+            status_code=403,
+            detail="当前用户属于多个组织且请求未指定组织，禁止创建品牌",
+        )
+    return org_ids[0]
+
+
 @router.post("", response_model=BrandOut, status_code=201,
             dependencies=[Depends(require_permission("brand.create"))])
 def create_brand(
@@ -48,25 +83,21 @@ def create_brand(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(get_auth_context),
 ) -> BrandOut:
+    # P1-10E：身份与组织归属判定先于任何数据库写入，拒绝不产生半成品数据
+    org_id = _resolve_creator_org_id(db, ctx)
     if db.execute(select(Brand).where(Brand.slug == payload.slug)).scalar_one_or_none():
         raise ConflictError(f"品牌标识 slug 已存在: {payload.slug}")
     brand = Brand(**payload.model_dump())
+    brand.org_id = org_id
     db.add(brand)
-    # M15 归属：仅在已登录（JWT）时写入 org 归属与创建者品牌权限。
-    user_id = ctx.user_id
-    if user_id is not None:
-        resolved = ResolvedUser(user_id)
-        resolved.load()
-        if not resolved.is_super_admin and resolved.org_roles:
-            brand.org_id = next(iter(resolved.org_roles))
-        db.flush()
-        # 创建者自动获得 brand_manager 直接品牌权限（UserBrandPermission）
-        db.add(UserBrandPermission(
-            user_id=resolved.user_id,
-            brand_id=brand.id,
-            role_code="brand_manager",
-            granted_by=resolved.user_id,
-        ))
+    db.flush()
+    # 创建者自动获得 brand_manager 直接品牌权限（UserBrandPermission）
+    db.add(UserBrandPermission(
+        user_id=ctx.user_id,
+        brand_id=brand.id,
+        role_code="brand_manager",
+        granted_by=ctx.user_id,
+    ))
     db.commit()
     db.refresh(brand)
     return BrandOut.model_validate(brand)

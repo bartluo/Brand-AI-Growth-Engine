@@ -11,11 +11,22 @@ client = TestClient(app)
 
 
 def _create_brand() -> str:
+    # P1-10E：U10 关闭后，匿名主体不得创建品牌；改用真实 JWT 用户创建。
+    uname = f"factapi_{uuid.uuid4().hex[:10]}"
+    reg = client.post("/api/v1/auth/register", json={
+        "username": uname,
+        "email": f"{uname}@factapi.test.local",
+        "password": "Passw0rd@2026!",
+        "full_name": uname,
+        "org_name": f"FactAPI Org {uname}",
+    })
+    assert reg.status_code == 200, reg.text
     resp = client.post(
         "/api/v1/brands",
         json={"name": f"测试品牌-{uuid.uuid4().hex[:6]}", "slug": f"test-{uuid.uuid4().hex[:8]}"},
+        headers={"Authorization": f"Bearer {reg.json()['access_token']}"},
     )
-    assert resp.status_code == 201
+    assert resp.status_code == 201, resp.text
     return resp.json()["id"]
 
 

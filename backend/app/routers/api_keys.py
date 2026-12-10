@@ -18,7 +18,7 @@ from sqlalchemy import select
 from app.auth.api_key_service import create_api_key, revoke_api_key
 from app.auth.dependencies import get_auth_context, require_permission
 from app.auth.context import AuthContext
-from app.auth.resolver import TENANT_ROLE_CODES, role_rank
+from app.auth.resolver import TENANT_ROLE_CODES, ResolvedUser, role_rank
 from app.db.session import SessionLocal
 from app.models import ApiKey, Brand, UserOrgMember
 
@@ -106,6 +106,62 @@ def _accessible_brands_in_org(db, brand_ids: set[uuid.UUID], org_id: uuid.UUID) 
     ).scalars().all())
 
 
+def _jwt_delegation_ceiling(ctx: AuthContext, body: ApiKeyCreate, db) -> int:
+    """P1-10E：JWT 请求者在本次委派目标范围内可授予的最高角色等级。
+
+    只采信目标组织/目标品牌上的真实角色（Resolver 权威优先级），
+    不接受 ctx.permission_codes 聚合或无关组织/品牌的最高角色替代。
+    """
+    if body.brand_scope_mode == "organization_all":
+        # 已由 _org_admin_membership 证明目标组织真实 org_admin
+        return role_rank("org_admin")
+    resolved = ResolvedUser(ctx.user_id)
+    resolved.load()
+    if body.scoped_brand_ids:
+        ranks = []
+        for brand_id in body.scoped_brand_ids:
+            code = resolved.brand_role(brand_id)
+            ranks.append(role_rank(code) if code else 0)
+        # 逐个目标品牌取最低权限：不得用品牌 B 的高角色为品牌 A 委派
+        return min(ranks) if ranks else 0
+    # 空品牌范围：以目标组织内的真实最高租户角色为上限
+    ranks: list[int] = []
+    org_role = db.execute(
+        select(UserOrgMember.role_code).where(
+            UserOrgMember.user_id == ctx.user_id,
+            UserOrgMember.org_id == body.org_id,
+        )
+    ).scalar_one_or_none()
+    if org_role in TENANT_ROLE_CODES:
+        ranks.append(role_rank(org_role))
+    org_brand_ids = db.execute(
+        select(Brand.id).where(Brand.org_id == body.org_id)
+    ).scalars().all()
+    for brand_id in org_brand_ids:
+        code = resolved.brand_role(brand_id)
+        if code:
+            ranks.append(role_rank(code))
+    return max(ranks) if ranks else 0
+
+
+def _assert_delegation_role_allowed(ctx: AuthContext, body: ApiKeyCreate, db) -> None:
+    """P1-10E：新 Key 角色不得高于请求者在目标授权范围内的真实角色。"""
+    if ctx.is_super_admin:
+        return
+    if ctx.auth_type == "api_key":
+        ceiling = role_rank(ctx.role_code or "")
+    else:
+        ceiling = _jwt_delegation_ceiling(ctx, body, db)
+    if role_rank(body.role_code) > ceiling:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"新 Key 角色 {body.role_code} 高于请求者在本次授权范围内的实际角色，"
+                "禁止向上委派"
+            ),
+        )
+
+
 def _authorize_key_creation(ctx: AuthContext, body: ApiKeyCreate, db) -> None:
     """确认请求者能否代表目标组织授权（路由层职责）。
 
@@ -127,6 +183,7 @@ def _authorize_key_creation(ctx: AuthContext, body: ApiKeyCreate, db) -> None:
             raise HTTPException(status_code=403, detail="API Key 不能创建组织级全量授权 Key")
         if any(not ctx.can_access_brand(b) for b in requested):
             raise HTTPException(status_code=403, detail="请求者无权授权所提交的品牌")
+        _assert_delegation_role_allowed(ctx, body, db)
         return
 
     # JWT：以目标组织的真实成员关系为准（多组织用户不使用单一 ctx.org_id）
@@ -141,10 +198,12 @@ def _authorize_key_creation(ctx: AuthContext, body: ApiKeyCreate, db) -> None:
     if body.brand_scope_mode == "organization_all":
         if not is_org_admin:
             raise HTTPException(status_code=403, detail="仅组织管理员可创建全量授权 Key")
+        _assert_delegation_role_allowed(ctx, body, db)
         return
 
     if any(not ctx.can_access_brand(b) for b in requested):
         raise HTTPException(status_code=403, detail="请求者无权授权所提交的品牌")
+    _assert_delegation_role_allowed(ctx, body, db)
 
 
 @router.post("", response_model=ApiKeyCreated, status_code=201,
