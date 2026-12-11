@@ -6,12 +6,20 @@
   3. fail-closed：缺少 brand_id / user_id / source 或校验失败 → 拒绝执行，不降级
   4. 兼容历史无 auth 参数的任务：Worker 收到旧格式（只有 entity_id 字符串）时拒绝执行
      （重试/重复执行也不绕过授权，旧任务若未入队将不会产生影响）
+
+阶段 P1-10F（风险 U11）：新增第三种可信 source = "api_key"
+  - 入队：source 由已认证 AuthContext 推导，api_key_id 只取自 ctx.api_key_id；
+    source="system" 只允许未认证的内部调用，持证主体不得冒充。
+  - 执行：Worker 用独立 Session 重新加载 ApiKey 记录，以数据库当前状态
+    （status / revoked_at / expires_at / org_id / brand_scope_mode）重新授权，
+    队列参数中的身份快照不作为授权依据；撤销或过期后已入队任务同样被拒绝。
+  - JWT（source="user"）与可信 system 任务行为保持不变。
 """
 from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from arq import create_pool
 from arq.connections import RedisSettings
@@ -23,6 +31,9 @@ from app.db.session import SessionLocal
 
 logger = logging.getLogger("worker.queue")
 
+# P1-10F：唯一允许的可信任务来源
+_ALLOWED_SOURCES = frozenset({"user", "api_key", "system"})
+
 
 def get_redis_settings() -> RedisSettings:
     return RedisSettings.from_dsn(settings.redis_url)
@@ -32,23 +43,65 @@ def get_redis_settings() -> RedisSettings:
 # 入队阶段（路由层调用 → Redis 队列）
 # ============================================================
 
+def _resolve_source(ctx: AuthContext | None, source: str, entity_label: str) -> str:
+    """根据已认证身份推导可信 source（不信任调用方传入的字符串）。
+
+    - system：仅允许无可信身份的内部调用，持证主体不得冒充；
+    - api_key：来自数据库 API Key 的 AuthContext，必须带 api_key_id；
+    - user：JWT 用户，必须带 user_id。
+    """
+    if source not in _ALLOWED_SOURCES:
+        raise PermissionError(f"[{entity_label}] 未知 source={source}，拒绝入队")
+    if source == "system":
+        if ctx is not None and ctx.is_authenticated:
+            raise PermissionError(
+                f"[{entity_label}] 已认证主体不得使用 system source，拒绝入队"
+            )
+        return "system"
+    if ctx is None or not ctx.is_authenticated:
+        raise PermissionError(f"[{entity_label}] 缺少可信授权上下文，拒绝入队")
+    if ctx.auth_type == "api_key":
+        # 静态 .env Key 无数据库记录，Worker 无法在执行期复核 → fail-closed
+        if ctx.is_static_env_key or ctx.api_key_id is None:
+            raise PermissionError(
+                f"[{entity_label}] 该 API Key 无数据库身份，拒绝入队"
+            )
+        return "api_key"
+    if ctx.auth_type == "jwt":
+        if source == "api_key":
+            raise PermissionError(f"[{entity_label}] JWT 身份不得伪造 api_key source，拒绝入队")
+        if ctx.user_id is None:
+            raise PermissionError(f"[{entity_label}] JWT 上下文缺少 user_id，拒绝入队")
+        return "user"
+    raise PermissionError(f"[{entity_label}] 未知 auth_type={ctx.auth_type}，拒绝入队")
+
+
 def _build_job_params(entity_id: str, brand_id: uuid.UUID,
                       ctx: AuthContext | None,
-                      source: str = "user") -> dict:
-    """构建 Worker 安全执行参数（不含任何敏感凭据）。"""
+                      source: str = "user",
+                      entity_label: str = "enqueue") -> dict:
+    """构建 Worker 安全执行参数（不含任何明文/Hash 等敏感凭据）。"""
+    resolved = _resolve_source(ctx, source, entity_label)
     params: dict = {
         "entity_id": entity_id,
         "brand_id": str(brand_id),
-        "source": source,  # user | system
+        "source": resolved,  # user | api_key | system
         "enqueued_at": datetime.utcnow().isoformat(),
     }
-    if ctx is not None and ctx.is_authenticated:
+    if resolved == "api_key":
+        # 只传身份标识；角色/作用域等授权依据由 Worker 从数据库实时加载
         params.update({
-            "user_id": str(ctx.user_id) if ctx.user_id else None,
-            "org_id": str(ctx.org_id) if ctx.org_id else None,
-            "role_code": ctx.role_code,
-            "auth_type": ctx.auth_type,
-            "is_super_admin": ctx.is_super_admin,
+            "api_key_id": str(ctx.api_key_id),  # type: ignore[union-attr]
+            "org_id": str(ctx.org_id) if ctx and ctx.org_id else None,  # type: ignore[union-attr]
+            "auth_type": "api_key",
+        })
+    elif resolved == "user":
+        params.update({
+            "user_id": str(ctx.user_id) if ctx and ctx.user_id else None,  # type: ignore[union-attr]
+            "org_id": str(ctx.org_id) if ctx and ctx.org_id else None,  # type: ignore[union-attr]
+            "role_code": ctx.role_code if ctx else None,
+            "auth_type": "jwt",
+            "is_super_admin": bool(ctx.is_super_admin) if ctx else False,
         })
     return params
 
@@ -92,10 +145,12 @@ async def enqueue_document_processing(
         finally:
             db.close()
 
-    if source == "user":
+    if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_document_processing")
 
-    params = _build_job_params(document_id, brand_id, ctx, source)
+    params = _build_job_params(
+        document_id, brand_id, ctx, source, "enqueue_document_processing"
+    )
     redis = await create_pool(get_redis_settings())
     try:
         await redis.enqueue_job("process_document", params)
@@ -121,10 +176,12 @@ async def enqueue_website_audit(
         finally:
             db.close()
 
-    if source == "user":
+    if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_website_audit")
 
-    params = _build_job_params(audit_id, brand_id, ctx, source)
+    params = _build_job_params(
+        audit_id, brand_id, ctx, source, "enqueue_website_audit"
+    )
     redis = await create_pool(get_redis_settings())
     try:
         await redis.enqueue_job("run_website_audit", params)
@@ -150,10 +207,10 @@ async def enqueue_ai_test(
         finally:
             db.close()
 
-    if source == "user":
+    if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_ai_test")
 
-    params = _build_job_params(run_id, brand_id, ctx, source)
+    params = _build_job_params(run_id, brand_id, ctx, source, "enqueue_ai_test")
     redis = await create_pool(get_redis_settings())
     try:
         await redis.enqueue_job("run_ai_test_task", params)
@@ -179,10 +236,12 @@ async def enqueue_content_generation(
         finally:
             db.close()
 
-    if source == "user":
+    if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_content_generation")
 
-    params = _build_job_params(asset_id, brand_id, ctx, source)
+    params = _build_job_params(
+        asset_id, brand_id, ctx, source, "enqueue_content_generation"
+    )
     redis = await create_pool(get_redis_settings())
     try:
         await redis.enqueue_job("generate_content_asset", params)
@@ -208,10 +267,10 @@ async def enqueue_agent_run(
         finally:
             db.close()
 
-    if source == "user":
+    if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_agent_run")
 
-    params = _build_job_params(run_id, brand_id, ctx, source)
+    params = _build_job_params(run_id, brand_id, ctx, source, "enqueue_agent_run")
     redis = await create_pool(get_redis_settings())
     try:
         await redis.enqueue_job("run_growth_agent", params)
@@ -257,19 +316,109 @@ def _validate_job_params(job_params: dict | str, job_name: str) -> dict:
         )
         raise PermissionError(f"[{job_name}] 任务缺少关键字段，拒绝执行")
 
+    if source not in _ALLOWED_SOURCES:
+        logger.error("[%s] 未知 source=%s，拒绝执行", job_name, source)
+        raise PermissionError(f"[{job_name}] 未知 source={source}，拒绝执行")
+
+    try:
+        brand_uuid = uuid.UUID(str(brand_id_str))
+    except (ValueError, TypeError, AttributeError) as exc:
+        logger.error("[%s] brand_id 非法：%s", job_name, brand_id_str)
+        raise PermissionError(f"[{job_name}] brand_id 非法，拒绝执行") from exc
+
+    api_key_id = job_params.get("api_key_id")
     return {
         "entity_id": str(entity_id),
-        "brand_id": uuid.UUID(brand_id_str),
+        "brand_id": brand_uuid,
         "source": source,
         "user_id": job_params.get("user_id"),
-        "is_super_admin": job_params.get("is_super_admin", False),
+        # 仅作为身份标识；授权状态必须由 Worker 重新查库（P1-10F）
+        "api_key_id": str(api_key_id) if api_key_id else None,
     }
+
+
+def _parse_job_uuid(value, entity_label: str, field_name: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise PermissionError(
+            f"[{entity_label}] {field_name} 非法：{value!r}"
+        ) from exc
+
+
+def _verify_api_key_authorization(expected_brand_id: uuid.UUID,
+                                   api_key_id_str: str | None,
+                                   entity_label: str) -> None:
+    """Worker 执行期 API Key 授权复核（P1-10F / U11）。
+
+    权威来源是数据库当前记录，Redis 参数里的 org_id / role_code / 作用域快照一律不采信。
+    fail-closed：缺失、格式错误、撤销、过期、跨组织、越作用域、未知 scope 模式 → 拒绝。
+    """
+    if not api_key_id_str:
+        raise PermissionError(f"[{entity_label}] api_key 任务缺少 api_key_id，拒绝执行")
+    key_id = _parse_job_uuid(api_key_id_str, entity_label, "api_key_id")
+
+    from app.models import ApiKey, Brand
+
+    with SessionLocal() as db:
+        record = db.get(ApiKey, key_id)
+        if record is None:
+            raise PermissionError(f"[{entity_label}] API Key {key_id} 不存在，拒绝执行")
+        if record.status != "active":
+            raise PermissionError(
+                f"[{entity_label}] API Key {key_id} 状态为 {record.status}，拒绝执行"
+            )
+        if record.revoked_at is not None:
+            raise PermissionError(f"[{entity_label}] API Key {key_id} 已撤销，拒绝执行")
+        if record.expires_at is not None:
+            expires_at = record.expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if expires_at < datetime.now(timezone.utc):
+                raise PermissionError(f"[{entity_label}] API Key {key_id} 已过期，拒绝执行")
+        if record.org_id is None:
+            raise PermissionError(f"[{entity_label}] API Key {key_id} 缺少组织归属，拒绝执行")
+
+        brand = db.get(Brand, expected_brand_id)
+        if brand is None:
+            raise PermissionError(
+                f"[{entity_label}] 品牌 {expected_brand_id} 不存在，拒绝执行"
+            )
+        # 组织边界：目标 Brand 必须真实属于 Key 的组织
+        if brand.org_id != record.org_id:
+            raise PermissionError(
+                f"[{entity_label}] 品牌 {expected_brand_id} 不属于 API Key 的组织，拒绝执行"
+            )
+
+        mode = record.brand_scope_mode
+        if mode == "organization_all":
+            # 组织已在上方校验一致，组织内全部品牌放行
+            return
+        if mode == "restricted":
+            raw_scoped = record.scoped_brand_ids or []
+            if not isinstance(raw_scoped, list):
+                raise PermissionError(
+                    f"[{entity_label}] API Key {key_id} 品牌作用域字段异常，拒绝执行"
+                )
+            scoped = {
+                _parse_job_uuid(item, entity_label, "scoped_brand_ids")
+                for item in raw_scoped
+            }
+            if expected_brand_id not in scoped:
+                raise PermissionError(
+                    f"[{entity_label}] 品牌 {expected_brand_id} 不在 API Key 作用域内，拒绝执行"
+                )
+            return
+        raise PermissionError(
+            f"[{entity_label}] 未知 brand_scope_mode={mode}，拒绝执行"
+        )
 
 
 def _verify_entity_and_authorize(entity_brand_id: uuid.UUID, expected_brand_id: uuid.UUID,
                                   source: str, user_id_str: str | None,
-                                  entity_label: str) -> None:
-    """Worker 执行前的二次校验：实体归属 + 用户授权（授权可能已撤销）。
+                                  entity_label: str,
+                                  api_key_id_str: str | None = None) -> None:
+    """Worker 执行前的二次校验：实体归属 + 主体授权（授权可能已撤销）。
 
     fail-closed：任何校验失败都拒绝执行。
     """
@@ -279,7 +428,7 @@ def _verify_entity_and_authorize(entity_brand_id: uuid.UUID, expected_brand_id: 
             f"[{entity_label}] 实体 brand_id {entity_brand_id} 与任务参数 {expected_brand_id} 不匹配"
         )
 
-    # 2. 用户触发任务：反查用户是否仍有权访问该品牌
+    # 2. 按主体类型复核授权
     if source == "user":
         if not user_id_str:
             raise PermissionError(f"[{entity_label}] 用户触发任务缺少 user_id")
@@ -293,6 +442,9 @@ def _verify_entity_and_authorize(entity_brand_id: uuid.UUID, expected_brand_id: 
             raise PermissionError(
                 f"[{entity_label}] 用户 {user_id_str} 已无权访问品牌 {expected_brand_id}"
             )
+    elif source == "api_key":
+        # 数据库当前 Key 记录是执行期身份与授权状态的唯一权威来源
+        _verify_api_key_authorization(expected_brand_id, api_key_id_str, entity_label)
     elif source == "system":
         # 系统任务：仅需 brand_id 明确（已在上面校验），不做用户授权检查
         pass
@@ -322,7 +474,7 @@ async def process_document(ctx: dict, job_params: dict | str) -> dict:
             _verify_entity_and_authorize(
                 doc.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
-                "process_document",
+                "process_document", parsed["api_key_id"],
             )
         except PermissionError as exc:
             logger.warning("process_document 授权失败: %s", exc)
@@ -358,7 +510,7 @@ async def run_website_audit(ctx: dict, job_params: dict | str) -> dict:
             _verify_entity_and_authorize(
                 audit.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
-                "run_website_audit",
+                "run_website_audit", parsed["api_key_id"],
             )
         except PermissionError as exc:
             logger.warning("run_website_audit 授权失败: %s", exc)
@@ -394,7 +546,7 @@ async def run_ai_test_task(ctx: dict, job_params: dict | str) -> dict:
             _verify_entity_and_authorize(
                 run.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
-                "run_ai_test_task",
+                "run_ai_test_task", parsed["api_key_id"],
             )
         except PermissionError as exc:
             logger.warning("run_ai_test_task 授权失败: %s", exc)
@@ -430,7 +582,7 @@ async def generate_content_asset(ctx: dict, job_params: dict | str) -> dict:
             _verify_entity_and_authorize(
                 asset.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
-                "generate_content_asset",
+                "generate_content_asset", parsed["api_key_id"],
             )
         except PermissionError as exc:
             logger.warning("generate_content_asset 授权失败: %s", exc)
@@ -466,7 +618,7 @@ async def run_growth_agent(ctx: dict, job_params: dict | str) -> dict:
             _verify_entity_and_authorize(
                 run.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
-                "run_growth_agent",
+                "run_growth_agent", parsed["api_key_id"],
             )
         except PermissionError as exc:
             logger.warning("run_growth_agent 授权失败: %s", exc)
