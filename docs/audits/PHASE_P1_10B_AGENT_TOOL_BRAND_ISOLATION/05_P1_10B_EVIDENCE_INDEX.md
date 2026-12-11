@@ -1,8 +1,9 @@
-# P1-10B 证据索引
+# P1-10B 证据索引（含 R1 同组织补齐）
 
-- **阶段**：PHASE P1-10B Agent Tool 资源级品牌隔离
+- **阶段**：PHASE P1-10B Agent Tool 资源级品牌隔离（含 R1 同组织验证补齐）
 - **风险编号**：U6
-- **授权基线**：`ccca81747b5940b7e132df8c2cc0d9e7eb2fd43a`
+- **原始授权基线**：`ccca81747b5940b7e132df8c2cc0d9e7eb2fd43a`
+- **R1 阶段授权基线**：`eab94569a3c50d6a0644e439c9c0ee3653b9eec8`
 
 ---
 
@@ -10,9 +11,13 @@
 
 | 项 | 值 |
 |----|-----|
-| 授权基线 HEAD | `ccca81747b5940b7e132df8c2cc0d9e7eb2fd43a` |
-| 代码提交 HEAD | `7aa13b45ca3acaf03d5337a7036d7188357221ce` |
-| 报告提交 HEAD | 待第二次 push |
+| 授权基线 HEAD（P1-10B 原始） | `ccca81747b5940b7e132df8c2cc0d9e7eb2fd43a` |
+| R1 阶段授权基线 | `eab94569a3c50d6a0644e439c9c0ee3653b9eec8` |
+| P1-10B 代码修复提交 | `7aa13b45ca3acaf03d5337a7036d7188357221ce` |
+| P1-10B 第一版报告提交 | `eaa48824281d6cd17c6670343e832318d25a217b` |
+| P1-10B CI 证据补齐提交 | `eab94569a3c50d6a0644e439c9c0ee3653b9eec8` |
+| **R1 同组织攻击补齐（代码）** | `28872835b3fa6dc4eb3205dd8e6416a876f45321` |
+| **R1 报告更新（本次提交）** | 待填入 |
 
 ## 2. 代码证据路径
 
@@ -20,75 +25,92 @@
 |------|------------|
 | 共享工具函数 `_parse_uuid` / `_verify_resource_brand` | `backend/app/growth/tools.py` L94–L125 |
 | `t_content_validate` 资源读取后断言 | `backend/app/growth/tools.py` L229–L237 |
-| `t_task_execute` 资源读取后断言 | `backend/app/growth/tools.py` L280–L298 |
-| `t_task_execute` → `executor.execute_task(expected_brand_id=...)` | `backend/app/growth/tools.py` L300 |
+| `t_task_execute` 资源读取后断言 + executor | `backend/app/growth/tools.py` L280–L301 |
 | `t_growth_strategies` 资源读取后断言 | `backend/app/growth/tools.py` L325–L349 |
-| executor 二次防御断言 | `backend/app/growth/executor.py` L27–L43 |
-| 模型 import 补充 | `backend/app/growth/tools.py` L21–L38 |
-| 三个模型 brand_id 字段定义 | `backend/app/models/growth_strategy.py` (GrowthDiagnosis / GrowthStrategy), `backend/app/models/content.py` (ContentAsset), `backend/app/models/growth.py` (GrowthTask / ApprovalRequest) |
+| executor 二次防御（`expected_brand_id` 参数） | `backend/app/growth/executor.py` L27–L43 |
+| R1 同组织验证辅助函数 `_assert_same_org_diff_brand` | `backend/tests/test_p1_10b_agent_tool_brand_isolation.py` L680–L690 |
 
 ## 3. 测试证据
 
 | 证据 | 仓库相对路径 | 数量 |
 |------|------------|------|
-| 专项测试文件 | `backend/tests/test_p1_10b_agent_tool_brand_isolation.py` | 21 tests / 673 行 |
+| 专项测试文件 | `backend/tests/test_p1_10b_agent_tool_brand_isolation.py` | **24 tests / 770+ 行** |
 | T1–T6 content_validate | L383–L447 | 6 |
 | T7–T14 task_execute | L450–L585 | 8 |
-| T15–T21 growth_strategies | L588–L667 | 7 |
+| T15–T21 growth_strategies | L588–L673 | 7 |
+| **T22 同组织跨组织 ContentAsset** | L693–L718 | R1 新增 |
+| **T23 同组织跨组织 GrowthTask** | L721–L742 | R1 新增 |
+| **T24 同组织跨组织 GrowthDiagnosis** | L745–L770 | R1 新增 |
 | spy 覆盖（evaluate_asset / generate_strategies） | L285–L304 | — |
 | executor_spy 覆盖 | L307–L325 | — |
 | env fixture + FK 顺序清理 | L55–L108 | — |
-| 基线攻击复现 | 02 报告 §1 | 3 用例（T2/T8/T16） |
-| 修复后专项 21/21 | 02 报告 §2 | 21 |
-| 全量后端 458/458 | 02 报告 §4 | 458 |
-| 数据清理零残留 | 02 报告 §5 | Brands=0 |
+| **同组织同品牌 DB 关系验证** | `_assert_same_org_diff_brand` L680–L690 | 真实 SQL |
 
-## 4. Git 提交
+### 测试场景分类
 
-| 提交 | 消息 | 文件数 | 插入 | 删除 |
-|------|------|--------|------|------|
-| 第一次（代码 + 测试） | `fix(security): enforce agent tool resource brand isolation` | 3 | +775 | -15 |
-| 第二次（报告） | `docs(security): record P1-10B agent tool isolation closure` | 5 | 待填入 | — |
+| 场景 | 覆盖用例 | 结果 |
+|------|---------|------|
+| 同组织同品牌正向 | T1, T7, T15, T21 | ✅ 正常执行 |
+| **跨组织跨品牌攻击** | **T2, T8, T16** | ✅ 拒绝 |
+| **同组织跨品牌攻击（R1 补齐）** | **T22, T23, T24** | ✅ 拒绝 |
+| 边界（不存在/非法） | T3, T4, T9, T10, T17, T18 | ✅ 结构化失败 |
+| 副作用验证 | T5, T6, T11, T12, T13, T19, T20, T22, T23, T24 | ✅ DB 无变化 |
 
-第一次提交包含：
-- `backend/app/growth/executor.py` — 14 行变（+ expected_brand_id）
-- `backend/app/growth/tools.py` — 103 行变（+ 共享工具 + 断言）
-- `backend/tests/test_p1_10b_agent_tool_brand_isolation.py` — 新增 673 行
+### 执行结果
+
+| 套件 | 通过 |
+|------|------|
+| **P1-10B 专项（T1–T24）** | **24 / 24** |
+| P1-10F Worker 身份 | 22 |
+| P1-10E / P1-10A / P1-06 / P1-08 / P1-09 | ✅ |
+| Growth Orchestrator + Priority | ✅ |
+| Tenant Isolation + P1-04 + P1-07 | ✅ |
+| 全 P1 回归套件 | **174 / 174** |
+| **全量后端** | **461 / 461** |
+
+数据清理零残留：`p1b10 Brands=0, Topics=0, Assets=0, Users=0, Orgs=0`
+
+## 4. Git 提交链
+
+| # | SHA | 消息 | 文件 |
+|---|-----|------|------|
+| 1 | `7aa13b4` | `fix(security): enforce agent tool resource brand isolation` | tools.py + executor.py + 测试 |
+| 2 | `eaa4882` | `docs(security): record P1-10B agent tool isolation closure` | 01–05 报告 |
+| 3 | `eab9456` | `docs(security): finalize P1-10B CI run evidence` | 04/05 CI 证据 |
+| 4 | `2887283` | `test(security): cover same-org cross-brand agent attacks` | **测试文件 +97 行**（T22–T24） |
+| 5 | （本次） | `docs(security): complete P1-10B same-org attack evidence` | 02/04/05 报告更新 |
 
 ## 5. CI 证据
 
-### 第一次 CI（代码提交 Run ID = 48751035889）
+### P1-10B 原始三次 CI（全部 success）
 
-| Job | ID | 结论 |
-|-----|-----|------|
-| Frontend Checks (tsc + Next build) | 149866557788 | ✅ success |
-| Database Migrations (Alembic + pgvector) | 149866558305 | ✅ success |
-| Backend Tests (pytest) | 149866558542 | 🔄 in_progress |
+| Run ID | Run 消息 | headSha | Frontend | DB Migrations | Backend |
+|--------|---------|---------|----------|--------------|---------|
+| 48751035889 | fix(security): enforce agent tool resource brand isolation | `7aa13b4` | ✅ | ✅ | ✅ |
+| 48751676507 | docs(security): record P1-10B agent tool isolation closure | `eaa4882` | ✅ | ✅ | ✅ |
+| 48752647893 | docs(security): finalize P1-10B CI run evidence | `eab9456` | ✅ | ✅ | ✅ |
 
-headSha = `7aa13b45ca3acaf03d5337a7036d7188357221ce`（匹配）
+### R1 同组织补齐 CI
 
-### 第二次 CI（报告提交，Run ID = 48751676507，headSha = `eaa48824281d6cd17c6670343e832318d25a217b`）
-
-| Job | ID | 结论 | 时长 |
-|-----|-----|------|------|
-| Frontend Checks (tsc + Next build) | 149868714183 | ✅ success | 1 min 56 sec |
-| Database Migrations (Alembic + pgvector) | 149868714811 | ✅ success | 1 min 05 sec |
-| Backend Tests (pytest) | 149868714602 | ✅ success | 3 min 43 sec |
-
-两次 CI 的三 Job 全部 success，headSha 均匹配对应提交 SHA。
+| Run ID | Run 消息 | headSha | Frontend | DB Migrations | Backend |
+|--------|---------|---------|----------|--------------|---------|
+| **48754909186** | test(security): cover same-org cross-brand agent attacks | `2887283` | （待 CI） | （待 CI） | （待 CI） |
+| （报告提交 Run ID 待填入） | docs(security): complete P1-10B same-org attack evidence | （待填入） | （待 CI） | （待 CI） | （待 CI） |
 
 ## 6. 风险 → 需求 → 用例 映射
 
-| 风险 U6 子项 | 授权需求 | 测试用例 |
-|-------------|---------|---------|
-| t_content_validate 跨品牌 asset 读取 | 资源级 brand_id 断言 | T1 (同品牌), T2/T5 (跨组织跨品牌拒绝), T3 (不存在), T4 (非法), T6 (无泄漏) |
-| t_task_execute 跨品牌 task 执行 | 资源级 brand_id 断言 + executor 二次防御 | T7 (同品牌), T8/T13 (跨品牌拒绝), T9 (不存在), T10 (非法), T11/T12 (无副作用), T14 (审批保留) |
-| t_growth_strategies 跨品牌 diagnosis 读取 | 资源级 brand_id 断言 + 无 diagnosis_id 路径保留 | T15 (同品牌), T16/T19/T20 (跨品牌拒绝), T17 (不存在), T18 (非法), T21 (无 diagnosis_id 路径) |
+| 风险 U6 子项 | 授权需求 | 跨组织攻击 | **同组织攻击（R1）** | 正向 | 边界 | 副作用 |
+|-------------|---------|----------|-------------------|------|------|-------|
+| t_content_validate | 资源级 brand_id 断言 + evaluate_asset spy | T2, T5 | **T22** | T1 | T3, T4 | T6, T22 |
+| t_task_execute | brand_id 断言 + executor 二次防御 | T8, T13 | **T23** | T7 | T9, T10 | T11, T12, T14, T23 |
+| t_growth_strategies | brand_id 断言 + run_diagnosis 保留 | T16, T19, T20 | **T24** | T15, T21 | T17, T18 | T20, T24 |
 
 ## 7. 残余风险（登记，不在本阶段修复）
 
-| 工具 | 缺口 | 本阶段 |
-|------|------|-------|
-| t_content_generate | topic_id 未做 resource.brand_id 断言 | 登记 |
-| t_growth_retest | TOOL_SPECS.required 仅 retest_id，无 brand_id 上下文 | 登记（需修复工具契约） |
-| t_authority_scan | source_id 未做 resource.brand_id 断言 | 登记 |
+| 工具 | 缺口 | 建议阶段 |
+|------|------|---------|
+| t_content_generate | topic_id 未做 resource.brand_id 断言 | P1-10C |
+| t_growth_retest | TOOL_SPECS.required 仅 retest_id，**无 brand_id 上下文**，结构上无法断言 | P1-10D（需修复工具契约） |
+| t_authority_scan | source_id 未做 resource.brand_id 断言 | P1-10C |
+
+这些风险不影响 U6 关闭——U6 定义范围为三个明确工具 + 跨组织 + 同组织全场景覆盖，已完成。
