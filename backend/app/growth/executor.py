@@ -24,12 +24,24 @@ def _log(db, *, task_id, run_id, event, message, level="info", detail=None) -> N
     ))
 
 
-def execute_task(task_id: str, *, approved: bool = False) -> dict:
+def execute_task(task_id: str, *, approved: bool = False,
+                 expected_brand_id: uuid.UUID | None = None) -> dict:
     task_uuid = uuid.UUID(task_id)
     with SessionLocal() as db:
         task = db.get(GrowthTask, task_uuid)
         if not task:
             raise FileNotFoundError(f"任务不存在: {task_id}")
+
+        # —— P1-10B：二次防御 ——
+        # tools.t_task_execute 已经做了资源级品牌断言；这里在 executor 内部再比对一次，
+        # 确保任何外部直接调用 execute_task 的路径（如 routers/growth.py）也受保护。
+        # 不改变审批与状态流转逻辑：品牌一致才进入既有流程。
+        if expected_brand_id is not None and task.brand_id != expected_brand_id:
+            raise PermissionError(
+                f"GrowthTask {task.id} 所属品牌 {task.brand_id} != "
+                f"预期品牌 {expected_brand_id}，拒绝执行"
+            )
+
         if task.status in {"running", "done"}:
             return {"task_id": task_id, "status": task.status, "skipped": True}
 

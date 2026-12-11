@@ -21,17 +21,20 @@ from app.db.session import SessionLocal
 from app.models import (
     AITestRun,
     AIPlatform,
+    ApprovalRequest,
     BrandFact,
     AuthoritySource,
     Brand,
     ContentAsset,
     ContentTopic,
+    Competitor,
+    GrowthDiagnosis,
+    GrowthStrategy,
+    GrowthTask,
     KnowledgeChunk,
     KnowledgeDocument,
     QueryQuestion,
     WebsiteAudit,
-    AITestRun,
-    Competitor,
 )
 
 
@@ -85,6 +88,32 @@ def _validate(tool: str, payload: dict) -> str | None:
     missing = [key for key in spec.required if not payload.get(key)]
     if missing:
         return f"缺少必填参数: {', '.join(missing)}"
+    return None
+
+
+def _parse_uuid(value: Any, label: str, entity_label: str) -> uuid.UUID | None:
+    """把 payload 中的字符串解析为 UUID；非法格式返回 None（调用方返回 _fail）。"""
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, TypeError, AttributeError):
+        logger = logging.getLogger("agent.tools")
+        logger.warning("[%s] %s 非法 UUID: %r", label, entity_label, value)
+        return None
+
+
+def _verify_resource_brand(resource_brand_id: uuid.UUID | None,
+                           expected_brand_id: uuid.UUID | None,
+                           entity_label: str, tool: str) -> str | None:
+    """比较资源真实 brand_id 与 payload.brand_id；不一致返回 _fail 消息。
+
+    调用方须保证两个值都是 UUID 对象（调用前用 _parse_uuid 归一）。
+    """
+    if resource_brand_id is None or expected_brand_id is None:
+        # 资源已不存在/brand_id 未提供 —— 不存在错误在调用方处理；此处不吞
+        return None
+    if resource_brand_id != expected_brand_id:
+        return (f"{entity_label} 所属品牌与 payload.brand_id 不匹配："
+                f"资源品牌 {resource_brand_id} != 目标品牌 {expected_brand_id}")
     return None
 
 
@@ -190,15 +219,28 @@ def t_content_generate(payload: dict) -> dict:
 def t_content_validate(payload: dict) -> dict:
     from app.content_factory.pipeline import evaluate_asset
 
+    brand_uuid = _parse_uuid(payload.get("brand_id"), "content_validate", "payload.brand_id")
+    asset_uuid = _parse_uuid(payload.get("asset_id"), "content_validate", "payload.asset_id")
+    if asset_uuid is None:
+        return _fail("content_validate", "asset_id 非法")
+    if brand_uuid is None:
+        return _fail("content_validate", "brand_id 非法")
+
     with SessionLocal() as db:
-        asset = db.get(ContentAsset, uuid.UUID(payload["asset_id"]))
+        asset = db.get(ContentAsset, asset_uuid)
         if not asset:
             return _fail("content_validate", "内容不存在")
+        # —— P1-10B 新增：资源级品牌断言 ——
+        mismatch = _verify_resource_brand(asset.brand_id, brand_uuid,
+                                          "ContentAsset", "content_validate")
+        if mismatch:
+            return _fail("content_validate", mismatch)
+
         sources = asset.generation_meta.get("sources", [])
         existing = db.execute(select(ContentAsset.body).where(
             ContentAsset.brand_id == asset.brand_id, ContentAsset.id != asset.id)).scalars().all()
-        fact_report, scores = evaluate_asset(asset, sources, list(existing))
-        return _ok("content_validate", {"fact_check": fact_report, "scores": scores})
+    fact_report, scores = evaluate_asset(asset, sources, list(existing))
+    return _ok("content_validate", {"fact_check": fact_report, "scores": scores})
 
 
 def t_authority_scan(payload: dict) -> dict:
@@ -238,8 +280,28 @@ def t_growth_plan(payload: dict) -> dict:
 def t_task_execute(payload: dict) -> dict:
     from app.growth.executor import execute_task
 
+    brand_uuid = _parse_uuid(payload.get("brand_id"), "task_execute", "payload.brand_id")
+    task_uuid = _parse_uuid(payload.get("task_id"), "task_execute", "payload.task_id")
+    if task_uuid is None:
+        return _fail("task_execute", "task_id 非法")
+    if brand_uuid is None:
+        return _fail("task_execute", "brand_id 非法")
+
+    # —— P1-10B 新增：资源级品牌断言（先于 executor 任何审批/状态操作）——
+    with SessionLocal() as db:
+        task = db.get(GrowthTask, task_uuid)
+        if not task:
+            return _fail("task_execute", "任务不存在")
+        mismatch = _verify_resource_brand(task.brand_id, brand_uuid,
+                                          "GrowthTask", "task_execute")
+        if mismatch:
+            return _fail("task_execute", mismatch)
+
     approved = payload.get("approved", False)
-    return _ok("task_execute", execute_task(payload["task_id"], approved=approved))
+    # executor.execute_task 额外接收 expected_brand_id 做二次防御
+    return _ok("task_execute",
+               execute_task(str(task_uuid), approved=approved,
+                            expected_brand_id=brand_uuid))
 
 
 def t_growth_report(payload: dict) -> dict:
@@ -259,25 +321,38 @@ def t_growth_diagnose(payload: dict) -> dict:
 def t_growth_strategies(payload: dict) -> dict:
     from app.growth.diagnoser import run_diagnosis
     from app.growth.strategy_generator import generate_strategies
-    from app.db.session import SessionLocal
-    from app.models import GrowthDiagnosis
-    import uuid as _uuid
 
-    brand_id = str(payload["brand_id"])
+    brand_uuid = _parse_uuid(payload.get("brand_id"), "growth_strategies", "payload.brand_id")
+    if brand_uuid is None:
+        return _fail("growth_strategies", "brand_id 非法")
+    brand_id_str = str(brand_uuid)
+
     diagnosis_id = payload.get("diagnosis_id")
     if not diagnosis_id:
-        diag = run_diagnosis(brand_id, persist=True, trigger="agent_strategies")
+        # 无 diagnosis_id → 内部 run_diagnosis，run_diagnosis 本身以 brand_id 入参，
+        # 生成的 GrowthDiagnosis.brand_id 自然是目标品牌；此路径不读外部 diagnosis，安全
+        diag = run_diagnosis(brand_id_str, persist=True, trigger="agent_strategies")
         problems, opportunities = diag["problems"], diag["opportunities"]
         diagnosis_id = diag.get("diagnosis_id")
     else:
+        # —— P1-10B 新增：先查真实 GrowthDiagnosis，再做品牌断言 ——
+        diag_uuid = _parse_uuid(diagnosis_id, "growth_strategies", "payload.diagnosis_id")
+        if diag_uuid is None:
+            return _fail("growth_strategies", "diagnosis_id 非法")
         with SessionLocal() as db:
-            d = db.get(GrowthDiagnosis, _uuid.UUID(str(diagnosis_id)))
+            d = db.get(GrowthDiagnosis, diag_uuid)
             if not d:
                 return _fail("growth_strategies", f"诊断不存在: {diagnosis_id}")
+            mismatch = _verify_resource_brand(d.brand_id, brand_uuid,
+                                               "GrowthDiagnosis", "growth_strategies")
+            if mismatch:
+                return _fail("growth_strategies", mismatch)
             problems, opportunities = d.problems or [], d.opportunities or []
-    drafts = generate_strategies(brand_id, problems, opportunities,
+
+    drafts = generate_strategies(brand_id_str, problems, opportunities,
                                   diagnosis_id=str(diagnosis_id), persist=True)
-    return _ok("growth_strategies", {"strategies_count": len(drafts), "diagnosis_id": diagnosis_id})
+    return _ok("growth_strategies",
+               {"strategies_count": len(drafts), "diagnosis_id": diagnosis_id})
 
 
 def t_growth_plan_create(payload: dict) -> dict:
