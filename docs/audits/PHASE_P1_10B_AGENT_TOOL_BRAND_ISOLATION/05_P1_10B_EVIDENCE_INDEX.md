@@ -67,13 +67,15 @@
 
 headSha = `7aa13b45ca3acaf03d5337a7036d7188357221ce`（匹配）
 
-### 第二次 CI（报告提交，Run ID 待填入）
+### 第二次 CI（报告提交，Run ID = 48751676507，headSha = `eaa48824281d6cd17c6670343e832318d25a217b`）
 
-| Job | 结论 |
-|-----|------|
-| Backend Tests | — |
-| Database Migrations | — |
-| Frontend Checks | — |
+| Job | ID | 结论 | 时长 |
+|-----|-----|------|------|
+| Frontend Checks (tsc + Next build) | 149868714183 | ✅ success | 1 min 56 sec |
+| Database Migrations (Alembic + pgvector) | 149868714811 | ✅ success | 1 min 05 sec |
+| Backend Tests (pytest) | 149868714602 | ✅ success | 3 min 43 sec |
+
+两次 CI 的三 Job 全部 success，headSha 均匹配对应提交 SHA。
 
 ## 6. 风险 → 需求 → 用例 映射
 

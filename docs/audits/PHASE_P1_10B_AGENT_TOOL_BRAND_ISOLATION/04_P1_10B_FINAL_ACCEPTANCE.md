@@ -90,19 +90,19 @@
 
 **U6 该工具风险关闭。**
 
-## 4. CI Run 结果（待填入）
+## 4. CI Run 结果
 
-### 第一次 CI（代码提交 `7aa13b4`）
-
-| Run ID | Status | Backend Tests | DB Migrations | Frontend Checks | Head SHA 匹配 |
-|--------|--------|--------------|--------------|----------------|--------------|
-| 48751035889 | in_progress | 待 | 待 | 待 | 待 |
-
-### 第二次 CI（报告提交，SHA 待填入）
+### 第一次 CI（代码提交，Run ID = 48751035889）
 
 | Run ID | Status | Backend Tests | DB Migrations | Frontend Checks | Head SHA 匹配 |
 |--------|--------|--------------|--------------|----------------|--------------|
-| 待填入 | — | — | — | — | — |
+| 48751035889 | ✅ success | ✅ success (149866558542, 3:51) | ✅ success (149866558305, 1:59) | ✅ success (149866557788, 2:07) | ✅ `7aa13b4...ce` |
+
+### 第二次 CI（报告提交，Run ID = 48751676507）
+
+| Run ID | Status | Backend Tests | DB Migrations | Frontend Checks | Head SHA 匹配 |
+|--------|--------|--------------|--------------|----------------|--------------|
+| 48751676507 | ✅ success | ✅ success (149868714602, 3:43) | ✅ success (149868714811, 1:05) | ✅ success (149868714183, 1:56) | ✅ `eaa4882...7b` |
 
 ## 5. U6 关闭声明
 
