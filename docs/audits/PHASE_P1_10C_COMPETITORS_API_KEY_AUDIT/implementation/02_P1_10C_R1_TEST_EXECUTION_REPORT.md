@@ -84,11 +84,13 @@
 
 | 项目 | 值 |
 |---|---|
-| 代码提交 SHA | 见 `04_P1_10C_R1_FINAL_ACCEPTANCE_REPORT.md`（提交后回填） |
-| CI Run ID | 见 04（提交后回填） |
-| Backend Tests (pytest) | 见 04 |
-| Database Migrations (Alembic + pgvector) | 见 04 |
-| Frontend Checks (tsc + Next build) | 见 04 |
+| 代码提交 SHA | `d77043475e9445fd932bcc41731447206ba21bca` |
+| CI Run ID | `48813594232`（status=completed，conclusion=success） |
+| Backend Tests (pytest) | success（2026-12-11T15:26:46Z → 15:30:12Z） |
+| Database Migrations (Alembic + pgvector) | success（2026-12-11T15:26:47Z → 15:27:48Z） |
+| Frontend Checks (tsc + Next build) | success（2026-12-11T15:26:47Z → 15:27:43Z） |
+
+以上为 GitHub Actions 真实结果，不是本地结果；本地前端检查因缺少 Node.js 未执行（见 §1）。
 
 **变更前**基线 CI（仅作基线证据，不代表本轮修改后的结果）：
 

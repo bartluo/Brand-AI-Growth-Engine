@@ -74,11 +74,15 @@
 
 ## 5. CI 证据
 
-| 项目 | 位置 |
+| 项目 | 值 / 位置 |
 |---|---|
 | 基线 CI Run `48808082494`（变更前，success） | 本文件 §1；`01_P1_10C_R1_IMPLEMENTATION_REPORT.md` §1 |
-| 本轮代码提交 SHA / 对应 CI Run / 三 Job 结果 | `04_P1_10C_R1_FINAL_ACCEPTANCE_REPORT.md` |
-| 报告提交 SHA / 最终 HEAD | `04_P1_10C_R1_FINAL_ACCEPTANCE_REPORT.md` |
+| 代码提交 SHA | `d77043475e9445fd932bcc41731447206ba21bca` |
+| 代码提交对应 CI Run | `48813594232`（completed / success） |
+| Backend Tests (pytest) | success，15:26:46Z → 15:30:12Z |
+| Database Migrations (Alembic + pgvector) | success，15:26:47Z → 15:27:48Z |
+| Frontend Checks (tsc + Next build) | success，15:26:47Z → 15:27:43Z |
+| 报告提交 SHA / 最终 HEAD | `04_P1_10C_R1_FINAL_ACCEPTANCE_REPORT.md` §2（SHA 由提交后交付回报记录） |
 
 ---
 
