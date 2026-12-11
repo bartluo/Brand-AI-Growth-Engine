@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.context import AuthContext
 from app.auth.dependencies import get_auth_context, require_permission
-from app.auth.resource_guard import require_resource_brand
+from app.auth.resource_guard import assert_brand_access, require_resource_brand
 from app.competitor.compare import compare_competitors, competitor_history
 from app.core.exceptions import NotFoundError
 from app.db.session import get_db
@@ -17,14 +17,6 @@ from app.schemas.common import Page
 from app.schemas.competitor import CompetitorCreate, CompetitorOut, CompetitorUpdate
 
 router = APIRouter(prefix="/api/v1/competitors", tags=["M09 竞品情报"])
-
-
-def _check_brand(ctx: AuthContext, brand_id: uuid.UUID, label: str) -> None:
-    """JWT 用户做品牌归属校验；API Key 走其作用域；宽松模式匿名跳过。"""
-    if ctx.user_id is not None and not ctx.is_super_admin:
-        if not ctx.can_access_brand(brand_id):
-            from fastapi import HTTPException
-            raise HTTPException(status_code=403, detail=f"无权限访问品牌 {brand_id}（{label}）")
 
 
 @router.get("", response_model=Page[CompetitorOut],
@@ -37,7 +29,7 @@ def list_competitors(
     db: Session = Depends(get_db),
     ctx: AuthContext = Depends(get_auth_context),
 ) -> Page[CompetitorOut]:
-    _check_brand(ctx, brand_id, "GET /competitors")
+    assert_brand_access(ctx, brand_id, "GET /competitors")
     stmt = select(Competitor).where(Competitor.brand_id == brand_id)
     total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
     rows = db.execute(
@@ -50,7 +42,7 @@ def list_competitors(
              dependencies=[Depends(require_permission("competitor.edit"))])
 def create_competitor(request: Request, payload: CompetitorCreate, db: Session = Depends(get_db),
                       ctx: AuthContext = Depends(get_auth_context)) -> CompetitorOut:
-    _check_brand(ctx, payload.brand_id, "POST /competitors")
+    assert_brand_access(ctx, payload.brand_id, "POST /competitors")
     if not db.get(Brand, payload.brand_id):
         raise NotFoundError("品牌", str(payload.brand_id))
     comp = Competitor(**payload.model_dump())
@@ -102,7 +94,7 @@ def update_competitor(competitor_id: uuid.UUID, payload: CompetitorUpdate,
             dependencies=[Depends(require_permission("competitor.view"))])
 def comparison(request: Request, brand_id: uuid.UUID,
                ctx: AuthContext = Depends(get_auth_context)) -> dict:
-    _check_brand(ctx, brand_id, "GET /competitors/compare")
+    assert_brand_access(ctx, brand_id, "GET /competitors/compare")
     return compare_competitors(str(brand_id))
 
 

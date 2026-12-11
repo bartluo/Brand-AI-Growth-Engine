@@ -7,7 +7,9 @@ from fastapi.responses import Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import require_permission
+from app.auth.context import AuthContext
+from app.auth.dependencies import get_auth_context, require_permission
+from app.auth.resource_guard import assert_brand_access
 from app.core.exceptions import ValidationError
 from app.dashboard.reports import PERIOD_DAYS, build_report, export_report
 from app.dashboard.service import build_dashboard
@@ -58,7 +60,11 @@ def get_report(
     brand_id: uuid.UUID,
     report_type: str = Query(pattern="^(growth|ai_visibility|website_diagnosis|competitor|content)$"),
     period: str = Query(default="weekly", pattern=f"^({'|'.join(PERIOD_DAYS)})$"),
+    ctx: AuthContext = Depends(get_auth_context),
 ) -> dict:
+    # P1-10C-R1：报告直接读取 Competitors 数据（report_type=competitor），
+    # 必须在 build_report 之前做端点级品牌授权（第二道防线）。
+    assert_brand_access(ctx, brand_id, "GET /reports")
     return build_report(str(brand_id), report_type, period)
 
 
@@ -69,7 +75,10 @@ def export(
     report_type: str = Query(pattern="^(growth|ai_visibility|website_diagnosis|competitor|content)$"),
     period: str = Query(default="weekly", pattern=f"^({'|'.join(PERIOD_DAYS)})$"),
     format: str = Query(default="markdown", pattern="^(markdown|csv|json)$"),
+    ctx: AuthContext = Depends(get_auth_context),
 ) -> Response:
+    # P1-10C-R1：导出与报告同源（competitor 报告读取竞品数据），先做品牌授权再构建。
+    assert_brand_access(ctx, brand_id, "GET /reports/export")
     report = build_report(str(brand_id), report_type, period)
     if report.get("error"):
         raise ValidationError(report["error"])
