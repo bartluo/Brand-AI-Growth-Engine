@@ -252,7 +252,11 @@ ZERO_RESIDUE
 | Backend Tests (pytest) | ✅ success（Job `149983689007`） |
 | Database Migrations (Alembic + pgvector) | ✅ success（Job `149983689527`） |
 | Frontend Checks (tsc + Next build) | ✅ success（Job `149983689192`） |
-| 本轮报告提交 | `docs(security): finalize P1-10B task log snapshot evidence`；自身 SHA 不写入（避免循环引用），其 SHA 与触发的 CI 在最终执行报告记录 |
+| 本轮报告提交（文档修订前） | `7943569b633f4832c097a3f1bf9838b23ef7ef7a` — `docs(security): finalize P1-10B task log snapshot evidence` |
+| 本轮报告提交 CI Run | `48799890470`，headSha = `7943569b633f4832c097a3f1bf9838b23ef7ef7a`（完全匹配） |
+| 该 Run 三 Job | Backend Tests ✅ `150034790418` / Database Migrations ✅ `150034789682` / Frontend Checks ✅ `150034790100` |
+| 本轮文档修订提交 | `docs(security): finalize P1-10B acceptance CI evidence`；其 SHA 提交前无法预知，由提交后 GitHub Actions 确认 |
+| 累计 CI | **10 次 Run / 30 个 Job 全部 success**（P1-10B 原始 3 + R1 3 + FINAL 2 + TaskLog 2） |
 | 改动范围 | 仅 `backend/tests/test_p1_10b_agent_tool_brand_isolation.py`（+29/-8，两处 hunk：`_db_snapshot` TaskLog 分支、T23 断言），**业务代码零改动** |
 
-说明：`9943cd6` 是本轮**测试代码证据截止 SHA**，本文全部测试数字（专项 24 / 回归 94 / 全量 461）均基于该 SHA 真实执行；报告提交仅追加文档，不改动任何代码或测试。
+说明：`9943cd6` 是本轮**测试代码证据截止 SHA**，本文全部测试数字（专项 24 / 回归 94 / 全量 461）均基于该 SHA 真实执行；报告提交 `7943569` 与本次文档修订提交仅追加文档，不改动任何代码或测试。两个报告提交对应的 Backend Tests CI Job 结论为 success，但本轮未读取其 JUnit 报告，因此不声称已独立核实 CI 中具体通过用例数量。
