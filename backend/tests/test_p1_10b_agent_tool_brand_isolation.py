@@ -39,6 +39,7 @@ from app.models import (
     User,
     UserBrandPermission,
     UserOrgMember,
+    TaskLog,
 )
 
 PREFIX = "p1b10"
@@ -67,7 +68,7 @@ def env():
     registry: dict[str, list] = {
         "users": [], "orgs": [], "brands": [], "growth_tasks": [],
         "growth_diagnoses": [], "content_assets": [], "content_topics": [],
-        "approvals": [],
+        "approvals": [], "task_logs": [],
     }
     yield registry
     with SessionLocal() as db:
@@ -336,6 +337,7 @@ def _assert_rejected(result: dict, *, spy: Spy | None = None, previous_count: in
 
 
 def _db_snapshot(g):
+    """按 env registry 中登记的 ID 集合，返回统一 DB 快照（用于拒绝路径副作用验证）。"""
     with SessionLocal() as db:
         items = {}
         if "growth_tasks" in g:
@@ -363,6 +365,20 @@ def _db_snapshot(g):
                     ContentAsset.id.in_(g["content_assets"]))
             ).all()
             items["assets"] = [(str(r[0]), r[1]) for r in rows]
+        if "content_topics" in g:
+            rows = db.execute(
+                select(ContentTopic.id, ContentTopic.title).where(
+                    ContentTopic.id.in_(g["content_topics"]))
+            ).all()
+            items["topics"] = [(str(r[0]), r[1]) for r in rows]
+        if "task_logs" in g:
+            rows = db.execute(
+                select(TaskLog.id, TaskLog.task_id, TaskLog.event, TaskLog.message).where(
+                    TaskLog.id.in_(g["task_logs"]))
+            ).all()
+            items["task_logs"] = [
+                (str(r[0]), str(r[1]) if r[1] else None, r[2], r[3]) for r in rows
+            ]
         return items
 
 
@@ -691,67 +707,99 @@ def _assert_same_org_diff_brand(db, brand_a_id: uuid.UUID, brand_a2_id: uuid.UUI
 
 
 def test_t22_same_org_cross_brand_content_asset_attack(env, brands, pipeline_spy) -> None:
-    """T22（同组织）：Brand A + Brand A2 asset（同 Organization X）→ 拒绝。"""
-    # 1) 证明同组织不同品牌（真实 DB）
+    """T22（同组织）：Brand A + Brand A2 asset（同 Organization X）→ 拒绝。
+
+    执行顺序：DB 验证同组织 → 造 asset_a2 → 攻击前快照 → 执行一次攻击 → 攻击后快照比较。
+    覆盖 ContentAsset + ContentTopic 两个相关业务实体的快照验证。
+    """
+    # 1) 真实 DB 验证：同组织不同品牌
     with SessionLocal() as db:
         _assert_same_org_diff_brand(db, brands["brand_a_org_x"], brands["brand_a2_org_x"])
-    # 2) Brand A2 的 ContentAsset
+    # 2) 造 Brand A2 的 ContentAsset（自动造 ContentTopic，env 自动登记两者 ID）
     asset_a2 = _make_content_asset(env, brands["brand_a2_org_x"], "t22-a2")
+    # 3) 攻击前：完整 DB 快照（包含 content_assets + content_topics）
     before = pipeline_spy["evaluate_asset"].calls
+    snap_before = _db_snapshot(env)
+    # 4) 执行一次跨品牌攻击
     result = call_tool("content_validate", {
         "brand_id": str(brands["brand_a_org_x"]),
         "asset_id": str(asset_a2),
     })
-    # 3) 安全断言
+    # 5) 安全断言（T22 真源）
     assert result["ok"] is False, f"T22 同组织跨品牌未被拒: {result}"
     assert result.get("data") is None, f"T22 data 应为 None: {result}"
     assert isinstance(result.get("error"), str) and result["error"].strip(), \
         f"T22 error 缺失: {result}"
     assert pipeline_spy["evaluate_asset"].calls == before, \
         f"T22 同组织跨品牌仍触发 evaluate_asset, {before}→{pipeline_spy['evaluate_asset'].calls}"
-    # 4) DB 快照：ContentAsset / ContentTopic 记录数不变
-    snap = _db_snapshot(env)
-    call_tool("content_validate", {
-        "brand_id": str(brands["brand_a_org_x"]),
-        "asset_id": str(asset_a2),
-    })
-    assert snap == _db_snapshot(env), "T22 同组织跨品牌后 DB 发生变化"
+    # 6) 攻击后快照，必须与攻击前一致
+    snap_after = _db_snapshot(env)
+    assert snap_before == snap_after, \
+        f"T22 同组织跨品牌后 DB 发生变化: before={snap_before} after={snap_after}"
 
 
 def test_t23_same_org_cross_brand_task_attack(env, brands, executor_spy) -> None:
-    """T23（同组织）：Brand A + Brand A2 task（同 Organization X）→ 拒绝。"""
+    """T23（同组织）：Brand A + Brand A2 task（同 Organization X）→ 拒绝。
+
+    覆盖：GrowthTask / ApprovalRequest / TaskLog 三个相关业务实体的快照验证。
+    拒绝路径发生在 tools.t_task_execute 的资源级品牌断言处，早于 executor.execute_task。
+    """
     with SessionLocal() as db:
         _assert_same_org_diff_brand(db, brands["brand_a_org_x"], brands["brand_a2_org_x"])
     task_a2 = _make_growth_task(env, brands["brand_a2_org_x"],
                                 suggested_action="authority_scan",
                                 requires_approval=True, approved=True)
     before = executor_spy["execute_task"].calls
-    # 1) DB snapshot before
+    # 1) 攻击前：GrowthTask / ApprovalRequest 快照
     snap_before = _db_snapshot(env)
+    # 2) 攻击前：TaskLog 数量（针对 task_a2）
+    with SessionLocal() as db:
+        tasklog_before = db.execute(
+            select(func.count()).select_from(TaskLog).where(TaskLog.task_id == task_a2)
+        ).scalar()
+    # 3) 执行一次攻击
     result = call_tool("task_execute", {
         "brand_id": str(brands["brand_a_org_x"]),
         "task_id": str(task_a2),
         "approved": True,
     })
-    # 2) 安全断言
+    # 4) 安全断言
     assert result["ok"] is False, f"T23 同组织跨品牌未被拒: {result}"
     assert result.get("data") is None, f"T23 data 应为 None: {result}"
     assert executor_spy["execute_task"].calls == before, \
         f"T23 同组织跨品牌仍触发 executor, {before}→{executor_spy['execute_task'].calls}"
-    # 3) DB 快照 after 必须不变
-    assert snap_before == _db_snapshot(env), "T23 同组织跨品牌后 DB 发生变化"
+    # 5) 攻击后：GrowthTask / ApprovalRequest 快照不变
+    snap_after = _db_snapshot(env)
+    assert snap_before == snap_after, \
+        f"T23 同组织跨品牌后 DB 发生变化: before={snap_before} after={snap_after}"
+    # 6) 攻击后：TaskLog 数量不变（executor 未被调用）
+    with SessionLocal() as db:
+        tasklog_after = db.execute(
+            select(func.count()).select_from(TaskLog).where(TaskLog.task_id == task_a2)
+        ).scalar()
+    assert tasklog_before == tasklog_after, \
+        f"T23 同组织跨品牌后 TaskLog 发生变化: {tasklog_before}→{tasklog_after}"
 
 
 def test_t24_same_org_cross_brand_diagnosis_attack(env, brands, pipeline_spy) -> None:
-    """T24（同组织）：Brand A + Brand A2 diagnosis（同 Organization X）→ 拒绝。"""
+    """T24（同组织）：Brand A + Brand A2 diagnosis（同 Organization X）→ 拒绝。
+
+    覆盖 Brand A 和 Brand A2 两个品牌下 GrowthStrategy 数量均不变。
+    同时覆盖 GrowthDiagnosis 快照不变。
+    """
     with SessionLocal() as db:
         _assert_same_org_diff_brand(db, brands["brand_a_org_x"], brands["brand_a2_org_x"])
-    # Brand A2 自己的 GrowthDiagnosis
     did_a2 = _make_diagnosis(env, brands["brand_a2_org_x"])
-    # DB 快照 before
+    # 攻击前：双品牌 GrowthStrategy 数量
     with SessionLocal() as db:
-        strats_before = db.execute(select(func.count()).select_from(GrowthStrategy)
-                                   .where(GrowthStrategy.brand_id == brands["brand_a_org_x"])).scalar()
+        strats_a_before = db.execute(
+            select(func.count()).select_from(GrowthStrategy)
+            .where(GrowthStrategy.brand_id == brands["brand_a_org_x"])).scalar()
+        strats_a2_before = db.execute(
+            select(func.count()).select_from(GrowthStrategy)
+            .where(GrowthStrategy.brand_id == brands["brand_a2_org_x"])).scalar()
+    # 攻击前：GrowthDiagnosis 快照
+    snap_before = _db_snapshot(env)
     before = pipeline_spy["generate_strategies"].calls
     result = call_tool("growth_strategies", {
         "brand_id": str(brands["brand_a_org_x"]),
@@ -762,9 +810,19 @@ def test_t24_same_org_cross_brand_diagnosis_attack(env, brands, pipeline_spy) ->
     assert result.get("data") is None, f"T24 data 应为 None: {result}"
     assert pipeline_spy["generate_strategies"].calls == before, \
         f"T24 同组织跨品牌仍触发 generate_strategies, {before}→{pipeline_spy['generate_strategies'].calls}"
-    # DB：Brand A 下的 GrowthStrategy 数量不变
+    # 攻击后：GrowthDiagnosis 快照不变
+    snap_after = _db_snapshot(env)
+    assert snap_before == snap_after, \
+        f"T24 同组织跨品牌后 DB 快照变化: before={snap_before} after={snap_after}"
+    # 攻击后：双品牌 GrowthStrategy 数量不变
     with SessionLocal() as db:
-        strats_after = db.execute(select(func.count()).select_from(GrowthStrategy)
-                                  .where(GrowthStrategy.brand_id == brands["brand_a_org_x"])).scalar()
-    assert strats_before == strats_after, \
-        f"T24 同组织跨品牌后为 Brand A 新增了 GrowthStrategy: {strats_before}→{strats_after}"
+        strats_a_after = db.execute(
+            select(func.count()).select_from(GrowthStrategy)
+            .where(GrowthStrategy.brand_id == brands["brand_a_org_x"])).scalar()
+        strats_a2_after = db.execute(
+            select(func.count()).select_from(GrowthStrategy)
+            .where(GrowthStrategy.brand_id == brands["brand_a2_org_x"])).scalar()
+    assert strats_a_before == strats_a_after, \
+        f"T24 Brand A GrowthStrategy 变化: {strats_a_before}→{strats_a_after}"
+    assert strats_a2_before == strats_a2_after, \
+        f"T24 Brand A2 GrowthStrategy 变化: {strats_a2_before}→{strats_a2_after}"
