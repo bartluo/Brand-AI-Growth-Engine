@@ -1,6 +1,6 @@
-# P1-10B 攻击与回归测试报告（R1 同组织补齐 + FINAL 快照校正）
+# P1-10B 攻击与回归测试报告（R1 同组织补齐 + FINAL 快照校正 + TaskLog 快照最终校正）
 
-- **测试文件**：`backend/tests/test_p1_10b_agent_tool_brand_isolation.py`（828 行）
+- **测试文件**：`backend/tests/test_p1_10b_agent_tool_brand_isolation.py`（849 行）
 - **环境**：本地回环 PostgreSQL（测试 DSN），拒绝 production
 - **测试数据前缀**：`p1b10`
 - **组织/品牌**：
@@ -8,7 +8,8 @@
   - Organization_Y（org_id_OY）→ Brand_B（id_B）
   - 关系验证：`Brand_A.org_id == Brand_A2.org_id`（真实 DB 查询），`Brand_A.id != Brand_A2.id`
 - **Spy 覆盖**：`evaluate_asset`、`generate_strategies`、`executor.execute_task`（原函数包裹 + 调用计数）
-- **DB 快照**：`_db_snapshot(env)` 统一快照函数，覆盖 GrowthTask / ApprovalRequest / GrowthDiagnosis / ContentAsset / **ContentTopic（R2 新增）** / **TaskLog（R3 新增）**
+- **DB 快照**：`_db_snapshot(env)` 统一快照函数（L339–L399），覆盖 GrowthTask / ApprovalRequest / GrowthDiagnosis / ContentAsset / ContentTopic / **TaskLog**
+- **TaskLog 快照机制（本轮最终校正）**：按已登记的 `growth_tasks` ID 反查 `TaskLog.task_id.in_(growth_tasks)`（L383），**不再依赖手动维护、实际恒为空的 `task_logs` ID registry**；含 id/task_id/event/message/level/created_at 六字段，按 `created_at, id` 稳定排序（L384）；`growth_tasks` 为空时返回空列表不做全表扫描（L397–L398）
 - **专项测试**：24 passed（T1–T21 + T22–T24 同组织补齐）
 
 ---
@@ -87,7 +88,7 @@ Brand_A.id        != Brand_A2.id        ✅ 真实 DB 验证
 |--------|----------|-------|
 | **T22 快照时机** | 先执行攻击、再建快照、再执行第二次攻击比较——无法证明**第一次**攻击前后的副作用 | **一次攻击**：snap_before → attack → snap_after → 比较 before == after |
 | **ContentTopic 快照** | `_db_snapshot` 只覆盖 ContentAsset，不覆盖 ContentTopic | **新增 ContentTopic 快照**（`topics` 键：id + title） |
-| **TaskLog 快照** | 无 TaskLog 验证 | **新增 TaskLog 专项验证**：task_a2 攻击前后 TaskLog 数量不变（executor 未调用 → 不写 TaskLog） |
+| **TaskLog 快照（查询集合缺陷 → 最终校正）** | 初版用 `TaskLog.id.in_(g["task_logs"])`，但 `task_logs` registry 只有初始化、从不登记 ID，查询集合恒为空，无法可靠捕获日志变化；仅有独立 count 断言 | **改为按 `TaskLog.task_id.in_(g["growth_tasks"])` 反查**（L383），覆盖该批 GrowthTask 的全部日志，六字段 + 稳定排序；T23 同时保留独立 count 断言作为额外防御 |
 | **T24 GrowthStrategy** | 只检查 Brand A 的 GrowthStrategy 数量 | **检查双品牌**：Brand A + Brand A2 GrowthStrategy 数量均不变 |
 
 #### 测试结果
@@ -95,12 +96,14 @@ Brand_A.id        != Brand_A2.id        ✅ 真实 DB 验证
 | 用例 | 攻击路径 | 快照覆盖 | 结果 |
 |------|---------|---------|------|
 | **T22** | Brand_A → Brand_A2 ContentAsset | ContentAsset + ContentTopic | ✅ 一次攻击后 snap_before == snap_after |
-| **T23** | Brand_A → Brand_A2 GrowthTask | GrowthTask + ApprovalRequest + **TaskLog（数量对比）** | ✅ snap_before == snap_after + tasklog_before == tasklog_after |
+| **T23** | Brand_A → Brand_A2 GrowthTask | GrowthTask 快照 + ApprovalRequest 快照 + **TaskLog 完整记录列表快照（按 GrowthTask ID 反查）** + **TaskLog count 独立断言** + executor spy 不调用 | ✅ 快照整体一致（含 `task_logs` 键存在性断言）+ tasklog_before == tasklog_after |
 | **T24** | Brand_A → Brand_A2 GrowthDiagnosis | GrowthDiagnosis 快照 + **双品牌 GrowthStrategy 数量** | ✅ 快照不变 + strats_a_before==after + strats_a2_before==after |
 
 每个测试通过辅助函数 `_assert_same_org_diff_brand(db, brand_a_id, brand_a2_id)` 执行真实 SQL 验证。
 
-### 2.5 TaskLog 真实模型说明（R3）
+### 2.5 TaskLog 真实模型说明与快照最终校正（R3）
+
+#### 2.5.1 TaskLog ORM 模型（业务代码，本阶段零改动）
 
 源码位置：`backend/app/models/growth.py` L95–L111
 
@@ -117,6 +120,28 @@ class TaskLog(Base):
     created_at  = DateTime
 ```
 
+#### 2.5.2 快照查询集合缺陷与最终校正
+
+- **缺陷事实**：FINAL 校正第一版的 `_db_snapshot` 使用 `TaskLog.id.in_(g["task_logs"])`，而 env fixture 中的 `task_logs` 列表仅在 L71 初始化为 `[]`，整个测试过程从不登记任何 TaskLog ID。因此该分支查询集合恒为空，只能得到空列表，**无法可靠捕获目标 GrowthTask 的 TaskLog 新增/修改/删除**。
+- **最终校正（本阶段唯一测试代码改动）**：`_db_snapshot`（L374–L398）改为按已登记的 GrowthTask ID 反查：
+  - 查询条件 `TaskLog.task_id.in_(g["growth_tasks"])`（L383）；
+  - 字段含 `id / task_id / event / message / level / created_at` 六列（L379–L382）；
+  - `order_by(TaskLog.created_at.asc(), TaskLog.id.asc())` 稳定排序（L384），保证 before/after 比较可靠；
+  - `growth_tasks` 为空时返回 `items["task_logs"] = []`，不执行无意义全表查询（L377、L397–L398）；
+  - 不再读取手动 registry `g["task_logs"]`（该空 key 保留在 fixture 中但已不参与查询）。
+- **探针实证（非提交脚本，验证后删除）**：构造一个 GrowthTask 并手动写入 2 条 TaskLog 后调用 `_db_snapshot`，确认：空任务时 `task_logs == []`；写入后捕获到 2 条、每条 6 字段、`task_id` 指向目标任务、`created_at` 非空、排序稳定、同状态两次快照完全一致；清理后回到空列表。证明新查询能**真实捕获**日志，而非空集恒等的假象。
+
+#### 2.5.3 T23 的五重证据
+
+T23（L758–L802）在攻击前后各调用一次 `_db_snapshot(env)` 并比较整个快照，且同时具备：
+1. **GrowthTask 快照一致**（`items["tasks"]`）；
+2. **ApprovalRequest 快照一致**（`items["approvals"]`）；
+3. **TaskLog 完整记录列表快照一致**（`items["task_logs"]`，且 L773 / L793 显式断言 `task_logs` 键存在、类型为 list）；
+4. **TaskLog count 独立断言保留**（L777 / L798，`count(TaskLog where task_id==task_a2)` before == after，作为额外防御，未被快照替代）；
+5. **executor spy 不增加**（L789–L790）。
+
+#### 2.5.4 拒绝路径为何不写 TaskLog
+
 正常 TaskLog 写入路径（均在 `executor.execute_task` 内部）：
 - **L61**：审批门拒 → `_log(event="approval_required", level="warning")` + commit
 - **L67**：开始执行 → `_log(event="start")` + commit
@@ -124,12 +149,12 @@ class TaskLog(Base):
 - **L85**：工具成功 → `_log(event="success")` + 复测日志
 - **L99**：工具失败 → `_log(event="failed", level="error")` + commit
 
-**关键**：executor.execute_task 的品牌断言（L39）在任何 TaskLog 写入之前。而 `t_task_execute`（tools.py L291–L298）在调用 executor 之前已经做了资源级品牌断言并返回 `_fail`。所以跨品牌拒绝路径**完全不会调用 executor**，自然也不会写入 TaskLog。
+**关键**：executor.execute_task 的品牌断言（L39）在任何 TaskLog 写入之前。而 `t_task_execute`（tools.py L290–L298）在调用 executor 之前已经做了资源级品牌断言并返回 `_fail`。所以跨品牌拒绝路径**完全不会调用 executor**，自然也不会写入 TaskLog。
 
 T23 中：
 - `tasklog_before = db.execute(count TaskLog where task_id==task_a2)` → 0（task 刚创建未执行）
 - 跨品牌攻击 → `t_task_execute` 断言失败 → `return _fail`（不调 executor）
-- `tasklog_after = ...` → 仍为 0
+- `tasklog_after = ...` → 仍为 0；同时统一快照的 `task_logs` 列表 before == after
 
 `before == after` 成立，拒绝路径不产生 TaskLog。
 
@@ -154,26 +179,22 @@ GrowthStrategy 有 `brand_id` 外键（直接关联 Brand），所以 GrowthStra
 | **副作用验证** | T5, T6, T11, T12, T13, T19, T20, **T22, T23, T24** | 拒绝路径无副作用 | DB 无变化 + spy count 不变 |
 | **审批保留** | T14 | requires_approval + 无批准记录 | blocked（审批机制未被削弱） |
 
-## 4. 回归套件（本轮真实执行，计数为各文件单独运行结果）
+## 4. 回归套件（本轮真实执行）
 
-本轮按授权清单逐文件单独执行 6 个安全回归文件，再执行全量后端。
+本轮（TaskLog 快照最终校正）执行口径：专项单独跑、6 个安全回归文件合并跑、全量后端跑。
 
-| 套件（单独运行） | 通过 | 失败 | 耗时 |
+| 套件（本轮执行方式） | 通过 | 失败 | 耗时 |
 |------|------|------|------|
-| **P1-10B 专项（T1–T24）** | **24** | 0 | 1.94s |
-| P1-10F Worker API Key 身份 | 21 | 0 | 8.23s |
-| P1-10E API Key 品牌归属 | 15 | 0 | 9.91s |
-| P1-10A Org List / Role Boundary | 15 | 0 | 10.91s |
-| P1-08 Growth Approval Tenant 隔离 | 12 | 0 | 6.02s |
-| P1-06 Content Generate Isolation | 8 | 0 | 4.33s |
-| P1-09 Indirect Reference Integrity | 23 | 0 | 10.75s |
-| **6 个安全回归文件合计** | **94** | **0** | 44.87s（合并运行） |
-| **全量后端 `pytest tests/`（本次重新真实执行）** | **461** | **0** | 165.14s |
+| **P1-10B 专项（T1–T24，单独运行）** | **24** | 0 | 1.87s |
+| **6 个安全回归文件（合并运行）**：P1-10F / 10E / 10A / P1-08 / 06 / 09 | **94** | 0 | 55.74s |
+| **全量后端 `pytest tests/`（重新真实执行）** | **461** | **0** | 140.42s |
+
+6 个安全回归文件的逐文件计数（在上一阶段 132df2a 已逐文件单独验证，本轮文件未改、合并结果同为 94，引用如下，非本轮单独重跑）：P1-10F=21、P1-10E=15、P1-10A=15、P1-08=12、P1-06=8、P1-09=23，合计 94。
 
 说明：
-- 上述 6 个安全回归文件的计数为**本轮逐文件单独运行**的真实数字；合并运行同样为 94 passed。
+- 本轮专项 24、合并回归 94、全量 461 均为**当前测试文件真实执行**结果，未沿用历史 461 充数；全量数字与上一阶段一致，因本阶段仅改动测试内部查询逻辑，无新增/删除用例。
 - Growth Orchestrator / Growth Priority / Tenant Isolation Baseline / P1-04 / P1-07 等其余历史回归套件，本轮未逐文件单独执行，**其覆盖已包含在全量后端 461 passed 内**，不重复宣称单独结果。
-- 全量 461 与本阶段开始前的历史总数一致，无新增/删除用例、无 skip/xfail/error。
+- 无 skip/xfail/error。
 
 **无新增 skip/xfail/error**。
 
@@ -220,3 +241,18 @@ ZERO_RESIDUE
 - 第 3 层确认无悬空 TaskLog（验证 CASCADE 生效）。
 
 结论：本阶段测试数据零残留。
+
+## 6. 本轮提交与 CI 证据
+
+| 项 | 值 |
+|----|-----|
+| 授权基线 | `132df2adf8a385510c9e5f7c27478ef883da6c09` |
+| 本轮代码提交（证据截止 SHA） | `9943cd62cc82da4302df674838ff537403830e5e` — `test(security): query task logs by growth task ids` |
+| 本轮代码提交 CI Run | `48785212737`，headSha = `9943cd62cc82da4302df674838ff537403830e5e`（完全匹配） |
+| Backend Tests (pytest) | ✅ success（Job `149983689007`） |
+| Database Migrations (Alembic + pgvector) | ✅ success（Job `149983689527`） |
+| Frontend Checks (tsc + Next build) | ✅ success（Job `149983689192`） |
+| 本轮报告提交 | `docs(security): finalize P1-10B task log snapshot evidence`；自身 SHA 不写入（避免循环引用），其 SHA 与触发的 CI 在最终执行报告记录 |
+| 改动范围 | 仅 `backend/tests/test_p1_10b_agent_tool_brand_isolation.py`（+29/-8，两处 hunk：`_db_snapshot` TaskLog 分支、T23 断言），**业务代码零改动** |
+
+说明：`9943cd6` 是本轮**测试代码证据截止 SHA**，本文全部测试数字（专项 24 / 回归 94 / 全量 461）均基于该 SHA 真实执行；报告提交仅追加文档，不改动任何代码或测试。

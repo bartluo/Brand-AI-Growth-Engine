@@ -1,9 +1,10 @@
-# P1-10B 证据索引（FINAL 快照校正版本）
+# P1-10B 证据索引（TaskLog 快照最终校正版本）
 
-- **阶段**：PHASE P1-10B Agent Tool 资源级品牌隔离 + R1 同组织补齐 + FINAL 快照校正
+- **阶段**：PHASE P1-10B Agent Tool 资源级品牌隔离 + R1 同组织补齐 + FINAL 快照校正 + TaskLog 快照最终校正
 - **风险编号**：U6
 - **原始授权基线**：`ccca81747b5940b7e132df8c2cc0d9e7eb2fd43a`
 - **R1 阶段授权基线**：`eab94569a3c50d6a0644e439c9c0ee3653b9eec8`
+- **TaskLog 校正阶段授权基线**：`132df2adf8a385510c9e5f7c27478ef883da6c09`
 
 ---
 
@@ -13,11 +14,16 @@
 |----|-----|
 | 原始授权基线 HEAD | `ccca81747b5940b7e132df8c2cc0d9e7eb2fd43a` |
 | R1 阶段授权基线 | `eab94569a3c50d6a0644e439c9c0ee3653b9eec8` |
+| TaskLog 校正阶段授权基线 | `132df2adf8a385510c9e5f7c27478ef883da6c09` |
 | P1-10B 代码修复提交 | `7aa13b45ca3acaf03d5337a7036d7188357221ce` |
 | R1 同组织攻击补齐（代码） | `28872835b3fa6dc4eb3205dd8e6416a876f45321` |
 | FINAL 快照校正（测试修正） | `c00c5cadf4e61352aef35bad983f77f4138f4fed` |
-| **FINAL 报告修正** | 即包含本报告的提交；提交内部不写自身 SHA（避免循环引用），其 SHA 见最终执行报告 |
-| **当前最终 HEAD** | 本报告提交推送后的 HEAD，见最终执行报告（截止提交前 HEAD = `c00c5ca`） |
+| FINAL 报告修正 | `132df2adf8a385510c9e5f7c27478ef883da6c09` |
+| **TaskLog 快照最终校正（测试修正，证据截止 SHA）** | `9943cd62cc82da4302df674838ff537403830e5e` |
+| **TaskLog 校正报告提交** | 即包含本报告的提交；提交内部不写自身 SHA（避免循环引用），其 SHA 见最终执行报告 |
+| **当前最终 HEAD** | 本报告提交推送后的 HEAD，见最终执行报告（截止提交前 HEAD = `9943cd6`） |
+
+> SHA 口径：`9943cd6` 是本轮**测试代码证据截止 SHA**，全部 24/94/461 测试结果与 Run `48785212737` 均基于该 SHA；本报告提交 SHA 仅追加文档。
 
 ## 2. 代码证据路径（业务代码零改动）
 
@@ -31,22 +37,22 @@
 | TaskLog 模型 | `backend/app/models/growth.py` L95–L111 |
 | executor 中 TaskLog 写入位置 | `backend/app/growth/executor.py` L20（_log 定义）, L61, L67, L75, L85, L90, L94, L99 |
 
-## 3. 测试证据（FINAL 校正后）
+## 3. 测试证据（TaskLog 快照最终校正后）
 
 ### 3.1 测试文件
 
-`backend/tests/test_p1_10b_agent_tool_brand_isolation.py`（828 行）
+`backend/tests/test_p1_10b_agent_tool_brand_isolation.py`（849 行）
 
 | 区块 | 行号 | 说明 |
 |------|------|------|
-| env fixture（含 task_logs registry，L68–L72） | L65–L109 | FK 依赖清理顺序，teardown 至 L109 |
-| `_db_snapshot`（FINAL 覆盖 ContentTopic + TaskLog） | L339–L382 | tasks / approvals / diagnoses / assets / **topics（L368–L373）** / **task_logs（L374–L381）** |
-| `_assert_same_org_diff_brand` | L696–L706 | 真实 DB SQL 验证同组织不同品牌 |
-| `_make_content_asset`（自动造 ContentTopic + 登记） | L177–L214 | ContentTopic ID 在 L194 进 env["content_topics"]，Asset ID 在 L213 进 env["content_assets"] |
-| `_make_growth_task`（含 ApprovalRequest 登记） | L217–L257 | 已批准时 ApprovalRequest.id 在 L253 进 env["approvals"]，reviewer 字段 L248 |
-| **T22** 同组织 ContentAsset（一次攻击前后 ContentAsset + ContentTopic 快照） | L709–L738 | **FINAL 校正**：snap_before（L722）→ 一次 attack（L724）→ snap_after（L736） |
-| **T23** 同组织 GrowthTask（GrowthTask + ApprovalRequest + **TaskLog count**） | L741–L781 | **FINAL 校正**：TaskLog 专项 count(task_id==target)，before L757 / after L777，断言 L780 |
-| **T24** 同组织 GrowthDiagnosis（A + A2 双品牌 GrowthStrategy 数量对比） | L784–L828 | **FINAL 校正**：strats_a + strats_a2 before（L795–L800）/ after（L819–L824），双断言 L825–L828 |
+| env fixture（`task_logs` registry 仍在 L71 初始化，但已不参与快照查询） | L65–L109 | FK 依赖清理顺序，teardown 至 L109 |
+| `_db_snapshot`（覆盖 tasks / approvals / diagnoses / assets / topics / task_logs） | L339–L399 | **TaskLog 分支 L374–L398**：`TaskLog.task_id.in_(g["growth_tasks"])`（L383）、六字段（L379–L382）、`order_by(created_at, id)`（L384）、空列表兜底（L397–L398） |
+| `_assert_same_org_diff_brand` | L713–L723 | 真实 DB SQL 验证同组织不同品牌 |
+| `_make_content_asset`（自动造 ContentTopic + 登记） | L177–L214 | ContentTopic ID 与 Asset ID 分别登记进 env |
+| `_make_growth_task`（含 ApprovalRequest 登记） | L217–L257 | 已批准时 ApprovalRequest.id 登记进 env["approvals"] |
+| **T22** 同组织 ContentAsset（一次攻击前后 ContentAsset + ContentTopic 快照） | L726–L755 | snap_before → 一次 attack → snap_after（L753）→ 比较（L754） |
+| **T23** 同组织 GrowthTask（**五重证据**） | L758–L802 | snap_before L771（含 task_logs 键断言 L773–L774）→ count before L777 → attack L781 → executor spy 断言 L789–L790 → snap_after L792（键断言 L793）→ 整体快照相等 L794 → count after L798 → count 断言 L801–L802 |
+| **T24** 同组织 GrowthDiagnosis（A + A2 双品牌 GrowthStrategy 数量对比） | L805–L849 | strats_a + strats_a2 before / after 双断言 |
 
 ### 3.2 测试场景分类
 
@@ -59,25 +65,20 @@
 | 副作用验证（FINAL 多维度） | T5, T6, T11, T12, T13, T19, T20, T22, T23, T24 | ✅ DB 无变化 |
 | 审批保留 | T14 | ✅ blocked（审批机制未被削弱） |
 
-### 3.3 测试数量（本轮真实执行）
+### 3.3 测试数量（本轮 `9943cd6` 真实执行）
 
-| 套件 | 通过 | 时间 |
+| 套件（本轮执行方式） | 通过 | 时间 |
 |------|------|------|
-| **P1-10B 专项（T1–T24）** | **24 / 24** | 1.94s |
-| P1-10F Worker API Key 身份（单独运行） | 21 / 21 | 8.23s |
-| P1-10E API Key 品牌归属（单独运行） | 15 / 15 | 9.91s |
-| P1-10A Org List / Role Boundary（单独运行） | 15 / 15 | 10.91s |
-| P1-08 Growth Approval 隔离（单独运行） | 12 / 12 | 6.02s |
-| P1-06 Content Generate 隔离（单独运行） | 8 / 8 | 4.33s |
-| P1-09 Indirect Reference Integrity（单独运行） | 23 / 23 | 10.75s |
-| 上述 6 个安全回归文件合计（合并运行） | 94 / 94 | 44.87s |
-| **全量后端 `pytest tests/`（重新真实执行）** | **461 / 461** | **165.14s** |
+| **P1-10B 专项（T1–T24，单独运行）** | **24 / 24** | 1.87s |
+| 6 个安全回归文件（P1-10F / 10E / 10A / P1-08 / 06 / 09，合并运行） | **94 / 94** | 55.74s |
+| **全量后端 `pytest tests/`（真实执行）** | **461 / 461** | **140.42s** |
 
+> 6 个文件的逐文件计数（10F=21、10E=15、10A=15、08=12、06=8、09=23，合计 94）来自上一阶段 `132df2a` 的逐文件单独验证；本轮文件未改动，故只做合并运行，不重复宣称逐文件结果。
 > Growth Orchestrator / Priority / Tenant Isolation Baseline / P1-04 / P1-07 等历史回归本轮未逐文件单独执行，其覆盖已包含在全量 461 内，不单列未经本轮验证的数字。
 
 数据清理零残留（独立三层扫描，详见 02 报告 §5）：p1b10 根实体全部 = 0；8 张 brand_id 子表孤儿全部 = 0；TaskLog 孤儿 = 0；结论 ZERO_RESIDUE。
 
-## 4. Git 提交链（P1-10B 相关 8 次提交）
+## 4. Git 提交链（P1-10B 相关 10 次提交）
 
 | # | SHA | 消息 | 类型 |
 |---|-----|------|------|
@@ -87,8 +88,10 @@
 | 4 | `2887283` | test(security): cover same-org cross-brand agent attacks | R1 测试补齐 |
 | 5 | `e7e7d0e` | docs(security): complete P1-10B same-org attack evidence | R1 报告 v1 |
 | 6 | `f35a8e6` | docs(security): finalize R1 same-org attack CI evidence | R1 报告 CI |
-| 7 | `c00c5ca` | test(security): strengthen P1-10B side-effect assertions | **FINAL 快照校正**（本次） |
-| 8 | 本报告所在提交（自身 SHA 不写入，避免循环引用，见最终执行报告） | docs(security): finalize P1-10B R1 acceptance evidence | **FINAL 报告校正**（本次） |
+| 7 | `c00c5ca` | test(security): strengthen P1-10B side-effect assertions | FINAL 快照校正 |
+| 8 | `132df2a` | docs(security): finalize P1-10B R1 acceptance evidence | FINAL 报告校正 |
+| 9 | `9943cd6` | test(security): query task logs by growth task ids | **TaskLog 快照最终校正（证据截止 SHA）** |
+| 10 | 本报告所在提交（自身 SHA 不写入，避免循环引用，见最终执行报告） | docs(security): finalize P1-10B task log snapshot evidence | **TaskLog 报告校正** |
 
 ## 5. CI 证据（FINAL 校正版本）
 
@@ -108,32 +111,45 @@
 | 48755378064 | `e7e7d0e` | ✅ 149881353949 | ✅ 149881353566 | ✅ 149881354210 |
 | 48756066822 | `f35a8e6` | ✅ | ✅ | ✅ |
 
-### FINAL 快照校正 CI（全部 success）
+### FINAL 快照校正 + TaskLog 快照最终校正 CI（全部 success）
 
-| Run ID | SHA | Frontend | DB Migrations | Backend Tests | 总耗时 |
-|--------|-----|----------|--------------|--------------|--------|
-| **48767540383** | `c00c5ca` | ✅ **149922998806** | ✅ **149922998495** | ✅ **149922998929** | 4min 2s |
-| 本报告提交自身（Run ID/head_sha 不写入，避免循环引用，见最终执行报告） | 本报告提交 | 见最终执行报告 | 见最终执行报告 | 见最终执行报告 | — |
+| Run ID | SHA | Frontend | DB Migrations | Backend Tests |
+|--------|-----|----------|--------------|--------------|
+| **48767540383** | `c00c5ca` | ✅ 149922998806 | ✅ 149922998495 | ✅ 149922998929 |
+| **48780677085** | `132df2a` | ✅ | ✅ | ✅ |
+| **48785212737（本轮）** | `9943cd6` | ✅ 149983689192 | ✅ 149983689527 | ✅ 149983689007 |
+| 本报告提交自身（Run ID/head_sha 不写入，避免循环引用，见最终执行报告） | 本报告提交 | 见最终执行报告 | 见最终执行报告 | 见最终执行报告 |
 
-**head_sha 匹配证明**：Run 48767540383 headSha = `c00c5cadf4e61352aef35bad983f77f4138f4fed`，与提交 SHA 完全一致。
+**head_sha 匹配证明**：
+- Run 48767540383 headSha = `c00c5cadf4e61352aef35bad983f77f4138f4fed` ✅
+- Run 48780677085 headSha = `132df2adf8a385510c9e5f7c27478ef883da6c09` ✅
+- Run 48785212737 headSha = `9943cd62cc82da4302df674838ff537403830e5e` ✅（与提交 SHA 完全一致）
 
-**已完成累计**：截至本报告提交前，7 次 CI Run（原始 3 + R1 3 + FINAL 测试修正 1），21 个 Job 全部 success。本报告提交触发的第 8 次 Run 在最终执行报告中补记。
+**已完成累计**：截至本报告提交前，9 次 CI Run（原始 3 + R1 3 + FINAL 3），27 个 Job 全部 success。本报告提交触发的第 10 次 Run 在最终执行报告中补记。
 
-## 6. R1 快照校正内容
+## 6. 快照校正内容
 
-| 实体 | 原版本 | FINAL 校正 | 证据 |
-|------|--------|-----------|------|
-| **ContentTopic（T22）** | ❌ 未快照 | ✅ `_db_snapshot` 新增 topics 键 | env["content_topics"] 自动登记 |
-| **TaskLog（T23）** | ❌ 未验证 | ✅ 专项 count(task_id==target) before==after | executor 未调用 → 不写 TaskLog |
-| **双品牌 GrowthStrategy（T24）** | ❌ 只查 Brand A | ✅ Brand A + Brand A2 同时对比 | strats_a_before==after + strats_a2_before==after |
-| **T22 快照时机** | ❌ 先攻后快照、再二次攻击 | ✅ 一次攻击前后对比 | snap_before → attack → snap_after |
+| 实体 | 原版本 | FINAL 校正 | **TaskLog 快照最终校正（本轮）** | 证据 |
+|------|--------|-----------|------------------------------|------|
+| **ContentTopic（T22）** | ❌ 未快照 | ✅ `_db_snapshot` 新增 topics 键 | ✅ 不变 | env["content_topics"] 自动登记 |
+| **TaskLog（T23）** | ❌ 未验证 | ⚠️ 仅 count 断言；快照用 `TaskLog.id.in_(g["task_logs"])`，而该 registry 恒为空 → 查询集合恒空 | ✅ **改为 `TaskLog.task_id.in_(g["growth_tasks"])` 反查**（L383），六字段 + 稳定排序，并**保留** count 断言 | 探针实证可捕获真实日志；executor 未调用 → 不写 TaskLog |
+| **双品牌 GrowthStrategy（T24）** | ❌ 只查 Brand A | ✅ Brand A + Brand A2 同时对比 | ✅ 不变 | strats_a_before==after + strats_a2_before==after |
+| **T22 快照时机** | ❌ 先攻后快照、再二次攻击 | ✅ 一次攻击前后对比 | ✅ 不变 | snap_before → attack → snap_after |
 
-## 7. 风险 → 需求 → 用例 映射（FINAL）
+### T23 五重证据（L758–L802）
 
-| 风险 U6 子项 | 跨组织 | 同组织（R1 + FINAL） | 正向 | 副作用覆盖 |
+1. GrowthTask 快照一致（`items["tasks"]`）
+2. ApprovalRequest 快照一致（`items["approvals"]`）
+3. TaskLog 完整记录列表快照一致（`items["task_logs"]`，键存在性断言 L773 / L793）
+4. TaskLog count 独立断言保留（L777 / L798，断言 L801–L802）
+5. executor spy 不增加（L789–L790）
+
+## 7. 风险 → 需求 → 用例 映射（最终版）
+
+| 风险 U6 子项 | 跨组织 | 同组织 | 正向 | 副作用覆盖 |
 |-------------|--------|-------------------|------|----------|
-| t_content_validate | T2, T5 | T22（含 ContentTopic 快照） | T1 | T6 + T22 |
-| t_task_execute | T8, T13 | T23（GrowthTask + ApprovalRequest + TaskLog） | T7 | T11, T12 + T23 |
+| t_content_validate | T2, T5 | T22（ContentAsset + ContentTopic 快照） | T1 | T6 + T22 |
+| t_task_execute | T8, T13 | T23（GrowthTask + ApprovalRequest + **TaskLog 完整记录 + count**） | T7 | T11, T12 + T23 |
 | t_growth_strategies | T16, T19, T20 | T24（GrowthDiagnosis 快照 + 双品牌 GrowthStrategy） | T15, T21 | T20 + T24 |
 
 ## 8. 残余风险（登记，不在本阶段修复）
