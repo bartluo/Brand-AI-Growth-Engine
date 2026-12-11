@@ -17,7 +17,8 @@
 | P1-10B 第一版报告提交 | `eaa48824281d6cd17c6670343e832318d25a217b` |
 | P1-10B CI 证据补齐提交 | `eab94569a3c50d6a0644e439c9c0ee3653b9eec8` |
 | **R1 同组织攻击补齐（代码）** | `28872835b3fa6dc4eb3205dd8e6416a876f45321` |
-| **R1 报告更新（本次提交）** | 待填入 |
+| **R1 报告更新（三次报告补 CI 结果）** | `e7e7d0e7bbcea7356f49fa225baab3960bf689ef` |
+| **最终 HEAD** | `e7e7d0e7bbcea7356f49fa225baab3960bf689ef` |
 
 ## 2. 代码证据路径
 
@@ -90,12 +91,12 @@
 | 48751676507 | docs(security): record P1-10B agent tool isolation closure | `eaa4882` | ✅ | ✅ | ✅ |
 | 48752647893 | docs(security): finalize P1-10B CI run evidence | `eab9456` | ✅ | ✅ | ✅ |
 
-### R1 同组织补齐 CI
+### R1 同组织补齐 CI（两次全部 success，六 Job 全绿）
 
-| Run ID | Run 消息 | headSha | Frontend | DB Migrations | Backend |
+| Run ID | Run 消息 | headSha | Frontend | DB Migrations | Backend Tests |
 |--------|---------|---------|----------|--------------|---------|
-| **48754909186** | test(security): cover same-org cross-brand agent attacks | `2887283` | （待 CI） | （待 CI） | （待 CI） |
-| （报告提交 Run ID 待填入） | docs(security): complete P1-10B same-org attack evidence | （待填入） | （待 CI） | （待 CI） | （待 CI） |
+| **48754909186** | test(security): cover same-org cross-brand agent attacks | `2887283` | ✅ (149879748290) | ✅ (149879748567) | ✅ (149879748687) |
+| **48755378064** | docs(security): complete P1-10B same-org attack evidence | `e7e7d0e` | ✅ (149881353949) | ✅ (149881353566) | ✅ (149881354210) |
 
 ## 6. 风险 → 需求 → 用例 映射
 
