@@ -371,14 +371,31 @@ def _db_snapshot(g):
                     ContentTopic.id.in_(g["content_topics"]))
             ).all()
             items["topics"] = [(str(r[0]), r[1]) for r in rows]
-        if "task_logs" in g:
+        # TaskLog：按已登记的 GrowthTask ID 反查这些任务的全部日志，
+        # 不再依赖手动维护 TaskLog ID registry（该 registry 永远为空，无法可靠捕获变化）。
+        # growth_tasks 为空时直接给空列表，避免无意义的全表扫描。
+        if g.get("growth_tasks"):
             rows = db.execute(
-                select(TaskLog.id, TaskLog.task_id, TaskLog.event, TaskLog.message).where(
-                    TaskLog.id.in_(g["task_logs"]))
+                select(
+                    TaskLog.id, TaskLog.task_id, TaskLog.event,
+                    TaskLog.message, TaskLog.level, TaskLog.created_at,
+                )
+                .where(TaskLog.task_id.in_(g["growth_tasks"]))
+                .order_by(TaskLog.created_at.asc(), TaskLog.id.asc())
             ).all()
             items["task_logs"] = [
-                (str(r[0]), str(r[1]) if r[1] else None, r[2], r[3]) for r in rows
+                (
+                    str(r[0]),
+                    str(r[1]) if r[1] else None,
+                    r[2],
+                    r[3],
+                    r[4],
+                    r[5].isoformat() if r[5] else None,
+                )
+                for r in rows
             ]
+        else:
+            items["task_logs"] = []
         return items
 
 
@@ -750,9 +767,12 @@ def test_t23_same_org_cross_brand_task_attack(env, brands, executor_spy) -> None
                                 suggested_action="authority_scan",
                                 requires_approval=True, approved=True)
     before = executor_spy["execute_task"].calls
-    # 1) 攻击前：GrowthTask / ApprovalRequest 快照
+    # 1) 攻击前：统一快照（tasks / approvals / task_logs 等全部实体）
     snap_before = _db_snapshot(env)
-    # 2) 攻击前：TaskLog 数量（针对 task_a2）
+    # 显式证明统一快照确实包含 TaskLog 记录列表（按 GrowthTask ID 反查，非空 registry）
+    assert "task_logs" in snap_before, "T23 统一快照缺少 task_logs 键"
+    assert isinstance(snap_before["task_logs"], list), "T23 task_logs 快照必须是记录列表"
+    # 2) 攻击前：TaskLog 数量（针对 task_a2，独立 count 断言，额外防御）
     with SessionLocal() as db:
         tasklog_before = db.execute(
             select(func.count()).select_from(TaskLog).where(TaskLog.task_id == task_a2)
@@ -768,11 +788,12 @@ def test_t23_same_org_cross_brand_task_attack(env, brands, executor_spy) -> None
     assert result.get("data") is None, f"T23 data 应为 None: {result}"
     assert executor_spy["execute_task"].calls == before, \
         f"T23 同组织跨品牌仍触发 executor, {before}→{executor_spy['execute_task'].calls}"
-    # 5) 攻击后：GrowthTask / ApprovalRequest 快照不变
+    # 5) 攻击后：统一快照整体不变（含 GrowthTask / ApprovalRequest / TaskLog 完整记录列表）
     snap_after = _db_snapshot(env)
+    assert "task_logs" in snap_after, "T23 攻击后快照缺少 task_logs 键"
     assert snap_before == snap_after, \
         f"T23 同组织跨品牌后 DB 发生变化: before={snap_before} after={snap_after}"
-    # 6) 攻击后：TaskLog 数量不变（executor 未被调用）
+    # 6) 攻击后：TaskLog 数量不变（独立 count 断言，executor 未被调用 → 不写日志）
     with SessionLocal() as db:
         tasklog_after = db.execute(
             select(func.count()).select_from(TaskLog).where(TaskLog.task_id == task_a2)
