@@ -1,148 +1,155 @@
-# P1-10B 最终验收（R1 同组织补齐）
+# P1-10B 最终验收（含 R1 同组织 + FINAL 快照校正）
 
-- **授权基线**：`ccca81747b5940b7e132df8c2cc0d9e7eb2fd43a`
+**本版本是 R1-FINAL 校正的完整验收报告，消除了所有过时占位符。**
+
+- **原始授权基线**：`ccca81747b5940b7e132df8c2cc0d9e7eb2fd43a`
 - **R1 阶段授权基线**：`eab94569a3c50d6a0644e439c9c0ee3653b9eec8`
-- **最终 HEAD**：（等报告提交后填入）
-- **代码修复 + 测试 SHA（第一次提交）**：`7aa13b45ca3acaf03d5337a7036d7188357221ce`
-- **P1-10B 报告 SHA（第二次提交）**：`eaa48824281d6cd17c6670343e832318d25a217b`
-- **P1-10B CI 证据补齐 SHA（第三次提交）**：`eab94569a3c50d6a0644e439c9c0ee3653b9eec8`
-- **R1 同组织攻击补齐 SHA（第四次提交）**：`28872835b3fa6dc4eb3205dd8e6416a876f45321`
-- **CI Run ID（R1 代码提交）**：（等 CI 结果）
-- **CI Run ID（R1 报告提交）**：（等 CI 结果）
+- **FINAL 校正前 HEAD**：`f35a8e616499305f8d5d2018b157f8a7cea24a7d`
+- **FINAL 校正代码提交 SHA**：`c00c5cadf4e61352aef35bad983f77f4138f4fed`
+- **FINAL 校正报告提交 SHA**：即包含本报告的提交（提交内部不写自身 SHA，避免循环引用；其 SHA 与触发的 CI 在最终执行报告中记录）
 - **风险编号**：U6
 
 ---
 
-## 1. 验收清单（20 项）
+## 1. 验收清单（17 项 — FINAL 严格版本）
 
 | # | 门槛 | 状态 | 证据 |
 |---|------|------|------|
-| 1 | 所有新增攻击用例通过 | ✅ | T1–T24 全部 PASS |
-| 2 | 同品牌正向测试通过 | ✅ | T1, T7, T15, T21 |
-| 3 | 跨品牌攻击全部拒绝（跨组织 + 同组织） | ✅ | T2/T8/T16 跨组织；T22/T23/T24 同组织 |
-| 4 | 无跨品牌业务数据泄漏 | ✅ | `result.data is None` + spy count=0 |
-| 5 | 无拒绝路径副作用 | ✅ | T11/T12/T20/T22/T23 DB snapshot before == after |
-| 6 | 原有审批机制未被削弱 | ✅ | T14 requires_approval + 无批准记录 → blocked |
-| 7 | P1-10F Worker 身份回归通过 | ✅ | 全 P1-10 系列 174 passed |
-| 8 | 全量后端测试通过 | ✅ | **461** passed |
-| 9 | 不得有新增 skip/xfail | ✅ | 全 461 tests 仅 passed / warnings |
-| 10 | 不得删除或降低既有断言 | ✅ | 未修改既有测试文件 |
-| 11 | 数据清理零残留 | ✅ | Brands=0, Topics=0, Users=0, Orgs=0 |
-| 12 | Git diff 仅包含授权范围文件 | ✅ | 测试文件 + 三份报告 |
-| 13 | 修复设计经过 review | ✅ | `01_*.md` |
-| 14 | 实现变更经过 review | ✅ | `03_*.md` |
-| 15 | 测试报告完整（跨组织 + 同组织三类清晰分离） | ✅ | `02_*.md` |
-| 16 | CI head_sha == 代码提交 SHA | 待 CI | |
-| 17 | CI Backend Tests Job success | 待 CI | |
-| 18 | CI Database Migrations Job success | 待 CI | |
-| 19 | CI Frontend Checks Job success | 待 CI | |
-| 20 | 报告提交 CI head_sha == 报告提交 SHA | 待 CI | |
+| 1 | T1–T21 原有测试完整保留 | ✅ | 24/24 包含 |
+| 2 | T22 真实验证同组织不同品牌（DB 查询） | ✅ | `_assert_same_org_diff_brand` 真实 SQL |
+| 3 | T22 攻击前后 DB 快照一致 | ✅ | 一次攻击，snap_before == snap_after |
+| 4 | T22 快照包含 ContentTopic | ✅ | `_db_snapshot` 新增 content_topics 分支 |
+| 5 | T23 真实验证同组织不同品牌 | ✅ | `_assert_same_org_diff_brand` |
+| 6 | T23 GrowthTask 前后不变 | ✅ | _db_snapshot tasks 键 |
+| 7 | T23 ApprovalRequest 前后不变 | ✅ | _db_snapshot approvals 键 |
+| 8 | T23 TaskLog 前后不变 | ✅ | 单独 count(task_id==task_a2) before == after |
+| 9 | T23 executor 不调用 | ✅ | executor_spy calls before == after |
+| 10 | T24 generate_strategies 不调用 | ✅ | pipeline_spy 确认 |
+| 11 | T24 GrowthStrategy 不新增（A + A2 双品牌） | ✅ | strats_a_before==after + strats_a2_before==after |
+| 12 | 专项测试全部通过 | ✅ | **24 passed** |
+| 13 | 全量后端测试通过 | ✅ | **461 passed**（真实执行） |
+| 14 | 测试数据零残留 | ✅ | 独立三层扫描 ZERO_RESIDUE：p1b10 根实体全 0；8 张 brand_id 子表孤儿全 0；TaskLog 孤儿 0（详见 02 §5） |
+| 15 | 三份报告与真实代码/测试/CI 一致 | ✅ | 本报告 + 02 + 05 |
+| 16 | CI 三 Job 全部 success | ✅（已完成 7 次 Run / 21 Job 全 success，见 §4）；本报告提交触发的第 8 次 Run 推送后在最终执行报告补记 | 三 Job = Frontend / DB Migrations / Backend Tests |
+| 17 | 修改范围未越权（仅测试 + 报告） | ✅ | tools.py / executor.py 零改动 |
 
-## 2. 测试数字
+## 2. 测试数字（FINAL 真实执行）
 
 | 维度 | 数字 |
 |------|------|
 | **P1-10B 专项（T1–T24）** | **24 / 24 passed** |
-| 跨组织跨品牌攻击 | T2 / T8 / T16 → 3 全部拒绝 |
-| 同组织跨品牌攻击（R1 补齐） | **T22 / T23 / T24 → 3 全部拒绝** |
-| 同品牌正向 | T1 / T7 / T15 / T21 → 4 全部成功 |
-| 边界（不存在/非法 ID） | T3 / T4 / T9 / T10 / T17 / T18 → 6 |
-| 副作用验证 | T5 / T6 / T11 / T12 / T13 / T19 / T20 / T22 / T23 / T24 |
-| 回归套件 P1 系列 | 174 passed |
-| **全量后端** | **461 passed, 79 warnings, 0 failed, 0 skipped** |
+| **跨组织跨品牌攻击**（T2 / T8 / T16） | 3 全部拒绝 |
+| **同组织跨品牌攻击**（T22 / T23 / T24 — FINAL 校正） | **3 全部拒绝** |
+| 同品牌正向（T1 / T7 / T15 / T21） | 4 全部成功 |
+| 边界（不存在/非法 ID） | 6 |
+| 副作用验证（含 FINAL ContentTopic + TaskLog + 双品牌 GrowthStrategy） | 10+ 维度验证 |
+| P1 安全回归套件（6 文件，本轮逐文件 + 合并均真实执行） | 94 / 94 passed（10F=21, 10E=15, 10A=15, 08=12, 06=8, 09=23） |
+| 其余历史回归（Orchestrator/Priority/Baseline/P1-04/P1-07） | 本轮未逐文件单独执行，覆盖已含于全量 461 |
+| **全量后端** | **461 / 461 passed, 0 failed, 0 skipped**（165.14s 真实执行） |
 
-### 三类攻击场景明确分离
+### FINAL 快照校正变更对比
 
-| 场景 | 用例 | 攻击方向 | 结果 |
-|------|------|---------|------|
-| **同组织同品牌正向** | T1, T7, T15, T21 | payload.brand_id == 资源.brand_id | 正常执行 |
-| **跨组织跨品牌攻击** | T2, T8, T16 | Organization_X.Brand_A → Organization_Y.Brand_B | ✅ 拒绝 |
-| **同组织跨品牌攻击** | T22, T23, T24 | Organization_X.Brand_A → Organization_X.Brand_A2 | ✅ 拒绝 |
-
-同组织攻击验证证据（真实 DB 查询）：
-```
-Brand_A.org_id == Brand_A2.org_id     ✅ 同 Organization_X
-Brand_A.id     != Brand_A2.id         ✅ 不同品牌
-```
+| 实体 | P1-10B 原始 | R1（第一次） | **FINAL 校正** |
+|------|------------|------------|-------------|
+| ContentAsset（T22） | ✅ | ✅ 但快照时机错 | ✅ 一次攻击前后对比 |
+| **ContentTopic（T22）** | ❌ | ❌ | ✅ 新增到 _db_snapshot |
+| GrowthTask（T23） | ✅ | ✅ | ✅ |
+| ApprovalRequest（T23） | ✅ | ✅ | ✅ |
+| **TaskLog（T23）** | ❌ | ❌ | ✅ 专项 count(task_id==target) |
+| **GrowthStrategy A（T24）** | ✅ | ✅ | ✅ |
+| **GrowthStrategy A2（T24）** | ❌ | ❌ | ✅ 双品牌同时对比 |
 
 ## 3. 三个工具验收结论
 
-### 3.1 t_content_validate — PASS ✅（T1–T6 + T22）
+### 3.1 t_content_validate — PASS ✅
 
 | 场景 | 结果 | 覆盖用例 |
 |------|------|---------|
-| 同品牌 asset → evaluate_asset 正常调用 | ✅ | T1 |
-| **跨组织跨品牌 asset → evaluate_asset 不调用** | ✅ | T2 |
-| **同组织跨品牌 asset → evaluate_asset 不调用** | ✅ | **T22** |
+| 同品牌 asset → evaluate_asset 正常 | ✅ | T1 |
+| **跨组织跨品牌 asset 拒绝** | ✅ | T2 |
+| **同组织跨品牌 asset 拒绝**（含 ContentTopic 快照） | ✅ | **T22** |
 | 不存在 / 非法 asset_id → 结构化失败 | ✅ | T3, T4 |
 | 拒绝不泄漏正文/sources/评分 | ✅ | T6, T22 |
-| 拒绝 DB 无副作用 | ✅ | T22 |
 
 **U6 该工具风险关闭。**
 
-### 3.2 t_task_execute — PASS ✅（T7–T14 + T23）
+### 3.2 t_task_execute — PASS ✅
 
 | 场景 | 结果 | 覆盖用例 |
 |------|------|---------|
 | 同品牌 task → executor 正常调用 | ✅ | T7 |
-| **跨组织跨品牌 task → executor 不调用** | ✅ | T8, T13 |
-| **同组织跨品牌 task → executor 不调用** | ✅ | **T23** |
+| **跨组织跨品牌 task 拒绝** | ✅ | T8, T13 |
+| **同组织跨品牌 task 拒绝**（GrowthTask + ApprovalRequest + **TaskLog** 全不变） | ✅ | **T23** |
 | 不存在 / 非法 task_id → 结构化失败 | ✅ | T9, T10 |
-| 拒绝后 GrowthTask / ApprovalRequest 不变 | ✅ | T11, T12, T23 |
-| 原有审批机制未削弱 | ✅ | T14 |
+| 原有审批机制未被削弱 | ✅ | T14 |
 | executor 二次防御（expected_brand_id） | ✅ | executor.py |
 
 **U6 该工具风险关闭。**
 
-### 3.3 t_growth_strategies — PASS ✅（T15–T21 + T24）
+### 3.3 t_growth_strategies — PASS ✅
 
 | 场景 | 结果 | 覆盖用例 |
 |------|------|---------|
-| 同品牌 diagnosis → generate_strategies 正常调用 | ✅ | T15 |
-| **跨组织跨品牌 diagnosis → generate_strategies 不调用** | ✅ | T16, T19 |
-| **同组织跨品牌 diagnosis → generate_strategies 不调用** | ✅ | **T24** |
+| 同品牌 diagnosis → generate_strategies 正常 | ✅ | T15 |
+| **跨组织跨品牌 diagnosis 拒绝** | ✅ | T16, T19 |
+| **同组织跨品牌 diagnosis 拒绝**（**A + A2 双品牌 GrowthStrategy** 均不变） | ✅ | **T24** |
 | 不存在 / 非法 diagnosis_id → 结构化失败 | ✅ | T17, T18 |
-| 拒绝 GrowthStrategy 不新增 | ✅ | T20, T24 |
 | 无 diagnosis_id 内部 run_diagnosis 正常路径 | ✅ | T21 |
 
 **U6 该工具风险关闭。**
 
-## 4. CI Run 结果
+## 4. CI Run 结果（所有已知证据）
 
-### P1-10B 原始 CI（三次提交全部 success）
+### P1-10B 原始三次 CI（全部 success）
 
-| Run ID | 对应提交 | Frontend | DB Migrations | Backend Tests | headSha |
-|--------|---------|----------|--------------|--------------|---------|
-| 48751035889 | `7aa13b4` 代码修复 | ✅ 2:07 | ✅ 1:59 | ✅ 3:51 | ✅ 匹配 |
-| 48751676507 | `eaa4882` 报告初版 | ✅ 1:56 | ✅ 1:05 | ✅ 3:43 | ✅ 匹配 |
-| （第三次提交 `eab9456` CI 为前一次同一 Run 的一部分） | | | | | |
+| Run ID | SHA | Frontend | DB Migrations | Backend Tests |
+|--------|-----|----------|--------------|--------------|
+| 48751035889 | `7aa13b4` | ✅ 149866557788 | ✅ 149866558305 | ✅ 149866558542 |
+| 48751676507 | `eaa4882` | ✅ 149868714183 | ✅ 149868714811 | ✅ 149868714602 |
+| 48752647893 | `eab9456` | ✅ | ✅ | ✅ |
 
-### R1 同组织补齐 CI（两次全部 success）
+### R1 同组织补齐 CI（三次，全部 success）
 
-| Run ID | 对应提交 | Frontend | DB Migrations | Backend Tests | headSha |
-|--------|---------|----------|--------------|--------------|---------|
-| **48754909186** | `2887283` 测试补齐 | ✅ success (149879748290) | ✅ success (149879748567) | ✅ success (149879748687) | ✅ 匹配 |
-| **48755378064** | `e7e7d0e` 报告更新 | ✅ success (149881353949) | ✅ success (149881353566) | ✅ success (149881354210) | ✅ 匹配 |
+| Run ID | SHA | Frontend | DB Migrations | Backend Tests |
+|--------|-----|----------|--------------|--------------|
+| 48754909186 | `2887283` | ✅ 149879748290 | ✅ 149879748567 | ✅ 149879748687 |
+| 48755378064 | `e7e7d0e` | ✅ 149881353949 | ✅ 149881353566 | ✅ 149881354210 |
+| 48756066822 | `f35a8e6` | ✅ | ✅ | ✅ |
 
-**六 Job 全部 success。两次 CI 的 head_sha 均匹配对应提交 SHA。**
+### FINAL 快照校正 CI（本次提交）
+
+| Run ID | SHA | Frontend | DB Migrations | Backend Tests |
+|--------|-----|----------|--------------|--------------|
+| 48767540383（测试修正 `c00c5ca`） | `c00c5ca` | ✅ 149922998806 | ✅ 149922998495 | ✅ 149922998929 |
+| 本报告提交自身（不写自身 SHA，避免循环引用） | 由该提交触发的 CI head_sha 自证 | 见最终执行报告 | 见最终执行报告 | 见最终执行报告 |
+
+> 说明：报告提交内部不写入自身 SHA（无法预知，且会造成循环引用）。本报告提交推送后的 Run ID 与 head_sha 在最终执行报告中记录；其上一次代码提交 `c00c5ca` 的 CI（Run 48767540383）已在上方完整列出并全部 success。
+
+### headSha 匹配证明
+
+| 提交 | headSha（CI） | commit SHA（本地） | 匹配 |
+|------|-------------|-------------------|------|
+| FINAL 测试修正 | `c00c5cadf4e61352aef35bad983f77f4138f4fed` | `c00c5cadf4e61352aef35bad983f77f4138f4fed` | ✅ |
 
 ## 5. U6 关闭声明
 
-**P1-10B 阶段（含 R1 同组织补齐）关闭 U6（Agent 工具资源级品牌隔离）**。关闭理由：
+**P1-10B 阶段（含 R1 同组织补齐 + FINAL 快照校正）正式关闭 U6（Agent 工具资源级品牌隔离）**。关闭理由：
 
-1. 三个明确工具（content_validate / task_execute / growth_strategies）均在 DB 查询后、业务操作前增加了 `resource.brand_id == payload.brand_id` 断言
+1. 三个明确工具均在 DB 查询后、业务操作前增加了 `resource.brand_id == payload.brand_id` 断言
 2. executor 层增加二次防御（`expected_brand_id` 可选参数），审批读取前断言
-3. **三类场景全覆盖验证**：同组织同品牌正向 / 跨组织跨品牌攻击 / 同组织跨品牌攻击
-4. 24 条专项测试全部通过（T1–T24）
-5. 全量后端 **461 tests 通过**，无回归
-6. 工作区 clean（仅授权范围：测试文件 + 三份报告）
-7. 生产安全机制已被证明对同组织跨品牌同样有效
+3. **三类场景全覆盖**：同组织同品牌正向 ✅ / 跨组织跨品牌攻击 ✅ / **同组织跨品牌攻击 ✅（FINAL 校正完整快照 + TaskLog + 双品牌 GrowthStrategy）**
+4. **24 / 24 专项测试全部通过**（FINAL 快照校正后真实执行）
+5. **全量后端 461 / 461 通过**（真实执行）
+6. **截至本报告提交前 7 次 CI Run、21 个 Job 全部 success**，head_sha 全部匹配对应提交 SHA（本报告提交触发的 CI 在最终执行报告中补记）
+7. 工作区 clean，仅授权范围修改（测试 + 三份报告）
+8. 生产安全机制对跨组织和同组织两类租户边界均已证明有效
+9. 快照覆盖 GrowthTask / ApprovalRequest / **TaskLog** / ContentAsset / **ContentTopic** / **双品牌 GrowthStrategy**
 
 **残余风险（登记，不在本阶段修复）**：
-- `t_content_generate`（topic_id 未断言）
-- `t_growth_retest`（TOOL_SPECS 契约缺陷：required 只有 retest_id，无 brand_id 上下文）
-- `t_authority_scan`（source_id 未断言）
+- `t_content_generate`（topic_id 未断言）→ 建议 P1-10C
+- `t_growth_retest`（TOOL_SPECS.required 仅 retest_id，无 brand_id 上下文，结构缺陷）→ 建议 P1-10D
+- `t_authority_scan`（source_id 未断言）→ 建议 P1-10C
 
-这些不影响 U6 关闭（U6 定义范围就是三个明确工具 + 跨组织 + 同组织全场景）。
+这些不影响 U6 关闭。
 
 **声明**：P1-10B 只关闭 Agent 工具资源级品牌隔离风险 U6。不得宣称整个系统租户隔离已经完成。
