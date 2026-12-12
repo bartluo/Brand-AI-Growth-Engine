@@ -1,12 +1,15 @@
 # P1-10D-R2 实施报告：`t_content_generate` 资源品牌一致性防御与专项安全测试
 
-**阶段：** PHASE P1-10D-R2（最终验收补证 R2-R1）
+**阶段：** PHASE P1-10D-R2（最终文档提交 CI 证据补录 R2-R2）
 **P1-10D-R2 授权基线 HEAD：** `b96e713d6b4ec5bb2668f2ed7df88d1a033bf8de`
 **P1-10D-R2-R1 授权基线 HEAD：** `68bdfa0fe28d545ad0fe436d009f6dc4905940ad`
+**P1-10D-R2-R2 授权基线 HEAD：** `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf`
 **代码实施提交 SHA：** `3467e2eb9caf1352818ae71351c92a917bba37d8`
-**最终 HEAD SHA：** `68bdfa0fe28d545ad0fe436d009f6dc4905940ad`
-**最终 CI Run ID：** `48950169054`（head_sha = `68bdfa0fe28d545ad0fe436d009f6dc4905940ad`）
-**状态：** 代码修改、T01–T11 专项测试、本地全量测试与最终 HEAD CI 均通过
+**代码验收 HEAD SHA：** `68bdfa0fe28d545ad0fe436d009f6dc4905940ad`
+**代码验收 HEAD CI Run ID：** `48950169054`（head_sha = `68bdfa0fe28d545ad0fe436d009f6dc4905940ad`）
+**最终文档补证提交 SHA：** `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf`
+**最终文档提交 CI Run ID：** `48953315628`（head_sha = `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf`）
+**状态：** 代码修改、T01–T11 专项测试、本地全量测试、代码验收 HEAD CI 与最终文档提交 CI 均通过
 
 ---
 
@@ -16,13 +19,16 @@
 - 实施前 `git status --porcelain` 无输出，工作区干净。
 - 实施前最近提交：`b96e713 docs(security): correct P1-10D audit status codes and reachability evidence (R1)`。
 - 未重新打开 P1-10B / U6、P1-10C-R1，未修改其任何报告或测试。
+- 本轮 R2-R2 实施前复验：本地 HEAD 与 `git ls-remote origin refs/heads/master` 均为 `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf`，与授权基线完全一致；`git status --porcelain` 无输出。
 
 ## 2. 实施提交 SHA
 
 - 首次提交（代码 + 专项测试 + 本报告初稿）：`3467e2eb9caf1352818ae71351c92a917bba37d8`。
-- 首次提交 CI Run `48949697318` 的 `head_sha` = `3467e2eb9caf1352818ae71351c92a917bba37d8`，三 Job 均 `success`；该 Run 只验证首次代码提交，**不是最终 HEAD 的验收 CI**。
-- 最终 HEAD（CI 证据补录提交后）：`68bdfa0fe28d545ad0fe436d009f6dc4905940ad`。
-- 最终 HEAD 对应 CI Run：`48950169054`，其 `head_sha` = `68bdfa0fe28d545ad0fe436d009f6dc4905940ad`，与最终 HEAD **完全一致**；该 Run 为本阶段最终验收证据（详见 §9）。
+- 首次提交 CI Run `48949697318` 的 `head_sha` = `3467e2eb9caf1352818ae71351c92a917bba37d8`，三 Job 均 `success`；该 Run 只验证首次代码提交，**不是代码验收 HEAD CI，也不是最终文档提交 CI**。
+- 最终代码 HEAD（CI 证据补录提交后）：`68bdfa0fe28d545ad0fe436d009f6dc4905940ad`。
+- 代码验收 HEAD CI Run：`48950169054`，其 `head_sha` = `68bdfa0fe28d545ad0fe436d009f6dc4905940ad`，与代码验收 HEAD **完全一致**；该 Run 为代码验收证据（详见 §9.1）。
+- 最终文档补证提交（本轮授权基线）：`6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf`。
+- 最终文档提交 CI Run：`48953315628`，其 `head_sha` = `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf`，与最终文档补证提交 SHA **完全一致**；该 Run 验证最终文档提交，不重新执行代码修改（详见 §9.3）。
 
 ## 3. 修改文件清单
 
@@ -120,12 +126,20 @@
 
 ## 9. CI Run ID 与各 Job 结果
 
-### 9.1 最终 HEAD 验收 CI（最终验收证据）
+三次 CI 证据边界如下，互不替代：
 
-- **最终 HEAD：** `68bdfa0fe28d545ad0fe436d009f6dc4905940ad`
-- **最终 CI Run ID：** `48950169054`（workflow: CI，push 触发）
+| 顺序 | 证据类别 | 对应提交 SHA | CI Run ID | 用途边界 |
+|---|---|---|---|---|
+| 1 | 首次代码提交 CI | `3467e2eb9caf1352818ae71351c92a917bba37d8` | `48949697318` | 历史记录，不是代码验收 HEAD CI |
+| 2 | 代码验收 HEAD CI | `68bdfa0fe28d545ad0fe436d009f6dc4905940ad` | `48950169054` | P1-10D-R2 代码验收证据 |
+| 3 | 最终文档提交 CI | `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf` | `48953315628` | 验证最终文档补证提交，不是新的代码安全测试结论 |
+
+### 9.1 代码验收 HEAD CI（代码验收证据）
+
+- **代码验收 HEAD：** `68bdfa0fe28d545ad0fe436d009f6dc4905940ad`
+- **代码验收 CI Run ID：** `48950169054`（workflow: CI，push 触发）
 - **CI Run 实际 `head_sha`：** `68bdfa0fe28d545ad0fe436d009f6dc4905940ad`
-- **一致性：** CI Run 的 `head_sha` 与最终 HEAD **完全一致**；该 Run 是最终 HEAD 对应的验证，是本阶段最终验收证据。
+- **一致性：** CI Run 的 `head_sha` 与代码验收 HEAD **完全一致**；该 Run 验证代码验收 HEAD，是 P1-10D-R2 的代码验收证据。
 - **Run 结论：** `success`
 - **三个 Job：**
   - Frontend Checks (tsc + Next build)：`success`
@@ -138,23 +152,37 @@
 - **`head_sha`：** `3467e2eb9caf1352818ae71351c92a917bba37d8`（首次代码提交）
 - **结论：** `success`
 - **三个 Job：** Frontend Checks (tsc + Next build)、Database Migrations (Alembic + pgvector)、Backend Tests (pytest) 均 `success`
-- **边界：** 该 Run 仅验证首次代码提交，**不得冒充最终 HEAD 的 CI**；最终验收以 §9.1 的 Run `48950169054` 为准。
+- **边界：** 该 Run 仅验证首次代码提交，**不得冒充代码验收 HEAD CI**；代码验收以 §9.1 的 Run `48950169054` 为准。
+
+### 9.3 最终文档提交 CI 验收记录
+
+- **最终文档补证提交 SHA（本轮授权基线）：** `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf`
+- **对应 CI Run ID：** `48953315628`
+- **CI 地址：** https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/48953315628
+- **CI Run 实际 `head_sha`：** `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf`
+- **一致性：** CI Run 的 `head_sha` 与最终文档补证提交 SHA **完全一致**。
+- **Run 结论：** `success`
+- **三个 Job：**
+  - Frontend Checks (tsc + Next build)：`success`
+  - Database Migrations (Alembic + pgvector)：`success`
+  - Backend Tests (pytest)：`success`
+- **验证边界：** 该 Run 验证的是最终文档提交 `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf`，不是重新执行代码修改，也不是新的代码安全测试结论；代码安全验收仍以 §9.1 的 Run `48950169054` 为准。
 
 区分：以上为 **CI** 结果，非本地结果；本地结果见 §8。**不得将本地通过写成 CI 通过。**
 
 ## 10. 是否存在未授权扩大范围
 
-**否。** 完整 diff 仅包含：
+**否。** P1-10D-R2 代码实施相对授权基线 `b96e713d6b4ec5bb2668f2ed7df88d1a033bf8de` 的完整 diff 仅包含：
 - `backend/app/growth/tools.py`：`import logging` + `t_content_generate` 函数体；
 - `backend/tests/test_p1_10d_content_generate_brand_isolation.py`：新增专项测试；
 - 本报告。
 
-未修改 `call_tool` 签名、`AuthContext`、认证中间件、API Key / Worker 授权、`orchestrator.py`、`executor.py`、`ACTION_TO_TOOL`、Agent 计划、动作映射、HTTP 路由、模型、迁移、前端、`t_authority_scan`、`t_growth_retest`，未重构其他工具。
+本轮 R2-R2 相对授权基线 `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf` 只修改本报告一处文件，未修改代码、测试、数据库模型或迁移、`AuthContext`、`call_tool` 签名、认证中间件、API Key / Worker 授权、`orchestrator.py`、`executor.py`、`ACTION_TO_TOOL`、Agent 计划、动作映射、HTTP 路由、前端、`t_authority_scan`、`t_growth_retest`，未重构其他工具。
 
 ## 11. 是否存在未完成事项
 
-- 无未完成事项。P1-10D-R2 的代码修改、T01–T11 专项测试、本地全量后端测试（**490 passed**）与最终 HEAD CI（Run `48950169054`，三 Job 全部 `success`，`head_sha` 与最终 HEAD 完全一致）均已完成并通过。
-- 本轮 R2-R1 只补充最终验收 CI 证据，未修改代码或测试。剩余的工具层可信身份授权属于独立架构问题，不在本轮授权范围内。
+- 无未完成事项。P1-10D-R2 的代码修改、T01–T11 专项测试、本地全量后端测试（**490 passed**）、代码验收 HEAD CI（Run `48950169054`，三 Job 全部 `success`，`head_sha` 与代码验收 HEAD 完全一致）与最终文档提交 CI（Run `48953315628`，三 Job 全部 `success`，`head_sha` 与最终文档补证提交 `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf` 完全一致）均已完成并通过。
+- R2-R1 只补充代码验收 HEAD CI 证据；本轮 R2-R2 只补充最终文档提交 CI 证据，均未修改代码或测试。剩余的工具层可信身份授权属于独立架构问题，不在本轮授权范围内。
 
 ## 12. 剩余风险（必须保留）
 
@@ -164,10 +192,12 @@
 4. **当前仓库生产调用路径是否可达，仍以实际仓库检索为准。** 本轮未扩大 `content_generate` 的可达面，未将其加入任何 Agent 计划或动作映射；可达性结论沿用 R1 审计的检索范围。
 5. **不得宣称整个系统的多租户隔离已经完成。** 本轮只修复 `t_content_generate` 的资源品牌一致性防御；其他工具、HTTP 路由、Worker 与数据层的完整隔离仍需独立审计与授权。
 
+本轮 R2-R2 仅补录文档提交 CI 证据，不改变上述任何剩余风险；文档提交 CI 的 `success` 不消除工具层身份授权缺口。
+
 ## 最终结论
 
-P1-10D-R2 的代码修改已完成；T01–T11 专项测试全部通过；本地全量后端测试为 **490 passed**；最终代码 HEAD `68bdfa0fe28d545ad0fe436d009f6dc4905940ad` 对应的 CI Run `48950169054` 已通过，`head_sha` 与最终 HEAD 完全一致，三个 Job（Frontend Checks、Database Migrations、Backend Tests）均为 `success`。本轮 R2-R1 只补充最终验收文档，未修改任何代码或测试。
+P1-10D-R2 的代码修改已完成；T01–T11 专项测试全部通过；本地全量后端测试为 **490 passed**；代码验收 HEAD `68bdfa0fe28d545ad0fe436d009f6dc4905940ad` 对应的 CI Run `48950169054` 已通过，`head_sha` 与该 HEAD 完全一致，三个 Job（Frontend Checks、Database Migrations、Backend Tests）均为 `success`。最终文档补证提交 `6d4e43aab9168bda2a552a0fcd6abeb1df6fe2bf` 对应的 CI Run `48953315628` 也已通过，`head_sha` 与该文档提交 SHA 完全一致，三个 Job 均为 `success`；该 Run 验证文档提交，不构成新的代码安全测试结论。R2-R1 只补充代码验收 HEAD CI 证据，本轮 R2-R2 只补充最终文档提交 CI 证据，均未修改任何代码或测试。
 
-工具层可信身份授权仍是独立剩余风险：`call_tool` 没有可信 `AuthContext`，`payload.brand_id` 不是可信身份凭据，资源品牌一致性不等于完整身份授权。
+工具层可信身份授权仍是独立剩余风险：`call_tool` 没有可信 `AuthContext`，`payload.brand_id` 不是可信身份凭据，资源品牌一致性不等于完整身份授权；不得宣称整个系统多租户隔离已经完成。
 
 **最终原则：** 只补证据，不动代码；只确认已验证事实，不扩大安全结论。
