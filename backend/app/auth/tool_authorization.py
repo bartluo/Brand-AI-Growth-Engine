@@ -226,6 +226,10 @@ def _check_run_binding(db, context: ToolExecutionContext, trusted: str,
     if trusted == "test":
         return None
     delegated = bool(context.delegated_by) or context.execution_source.startswith("worker_")
+    # fencing token 只能来自 Worker 任务领取结果，且必须与 run 绑定成对出现；
+    # HTTP/普通派生上下文凭空携带的 fencing token 一律拒绝。
+    if context.fencing_token and context.originating_run_id is None:
+        return "fencing token 缺少 run 绑定，拒绝执行"
     if delegated and not (context.fencing_token and (context.job_id or context.originating_run_id)):
         return "委托执行缺少 job/run 绑定与 fencing token"
     if context.originating_run_id is None:

@@ -15,6 +15,7 @@ import logging
 import uuid
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from sqlalchemy import delete, func, select
@@ -946,9 +947,10 @@ def test_18_audit_log_records_allowed_and_denied_operations(env, spies, queue_si
     job_id = "audit-fence-001"
     run_id = _make_agent_run(env, brand_id, job_id)
     allowed_ctx = bind_execution_source(
-        _http_ctx(owner, org_id), execution_source="orchestrator",
-        originating_run_id=run_id,
-    ).with_run_binding(run_id=run_id, fencing_token=job_id)
+        context_for_worker("jwt", owner["user_id"], originating_run_id=run_id,
+                           fencing_token=job_id, job_id=job_id),
+        execution_source="orchestrator",
+    )
     denied_ctx = _http_ctx(viewer, org_id)
     before = _snapshot()
 
@@ -1384,3 +1386,289 @@ def test_h1_16_direct_impl_and_t_star_calls_still_blocked(env):
     no_context = tools_module.IMPL["brand_scan"](payload)
     assert no_context["ok"] is False, no_context
     assert "绕过" in no_context["error"], no_context
+
+
+# --------------------------------------------------------------------------- #
+# P1-10E-R1-H2：封闭 with_run_binding 对 fencing token 的绕过路径
+# --------------------------------------------------------------------------- #
+def _worker_bound_ctx(user: dict, run_id: uuid.UUID, job_id: str) -> ToolExecutionContext:
+    """生产 Worker 工厂上下文：fencing token 只能由任务领取流程提供。"""
+    return context_for_worker(
+        "jwt", user["user_id"],
+        originating_run_id=run_id, fencing_token=job_id, job_id=job_id,
+    )
+
+
+def test_h2_01_http_context_cannot_set_fencing_token(env, spies, queue_sink, monkeypatch):
+    org_id = _make_org(env, "org-h2-http-fence")
+    brand_id = _make_brand(env, org_id, "brand-h2-http-fence")
+    owner = _make_user(env, "owner-h2-http-fence", org_id, org_role="org_admin")
+    http_ctx = _http_ctx(owner, org_id)
+    impl_calls = _impl_spy(monkeypatch)
+
+    assert not hasattr(ToolExecutionContext, "with_run_binding"), (
+        "可以任意设置 fencing token 的公开方法必须删除"
+    )
+    assert http_ctx.fencing_token is None
+    forged = replace(http_ctx, fencing_token="forged-fence")
+    before = _snapshot()
+
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=forged)
+
+    assert trust_level(forged) == "production"
+    _deny_result(result, keyword="fencing token 缺少 run 绑定")
+    assert impl_calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h2_02_worker_context_cannot_replace_fencing_token(env, spies, queue_sink, monkeypatch):
+    org_id = _make_org(env, "org-h2-replace-fence")
+    brand_id = _make_brand(env, org_id, "brand-h2-replace-fence")
+    owner = _make_user(env, "owner-h2-replace-fence", org_id, org_role="org_admin")
+    job_id = "h2-claim-001"
+    run_id = _make_agent_run(env, brand_id, job_id)
+    worker_ctx = _worker_bound_ctx(owner, run_id, job_id)
+    impl_calls = _impl_spy(monkeypatch)
+
+    with pytest.raises(PermissionError):
+        derive_context(worker_ctx, fencing_token="rotated-by-caller")
+
+    forged = replace(worker_ctx, fencing_token="forged-fence")
+    before = _snapshot()
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=forged)
+
+    _deny_result(result, keyword="fencing token 与 AgentRun 绑定不一致")
+    assert impl_calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h2_03_cannot_replace_bound_job_id(env):
+    org_id = _make_org(env, "org-h2-job-id")
+    brand_id = _make_brand(env, org_id, "brand-h2-job-id")
+    owner = _make_user(env, "owner-h2-job-id", org_id, org_role="org_admin")
+    job_id = "h2-claim-002"
+    run_id = _make_agent_run(env, brand_id, job_id)
+    worker_ctx = _worker_bound_ctx(owner, run_id, job_id)
+    http_ctx = _http_ctx(owner, org_id)
+
+    with pytest.raises(PermissionError):
+        derive_context(worker_ctx, job_id="replaced-job")
+    with pytest.raises(PermissionError):
+        derive_context(http_ctx, job_id="")
+
+    first_bound = derive_context(http_ctx, job_id="first-job")
+    assert first_bound.job_id == "first-job"
+    assert first_bound.fencing_token is None
+    assert trust_level(first_bound) == "production"
+
+
+def test_h2_04_cannot_rebind_originating_run_id(env):
+    org_id = _make_org(env, "org-h2-rebind-run")
+    brand_id = _make_brand(env, org_id, "brand-h2-rebind-run")
+    owner = _make_user(env, "owner-h2-rebind-run", org_id, org_role="org_admin")
+    job_id = "h2-claim-003"
+    run_a = _make_agent_run(env, brand_id, job_id)
+    run_b = _make_agent_run(env, brand_id, "h2-claim-003b")
+    worker_ctx = _worker_bound_ctx(owner, run_a, job_id)
+    http_ctx = _http_ctx(owner, org_id)
+
+    with pytest.raises(PermissionError):
+        derive_context(worker_ctx, originating_run_id=run_b)
+    with pytest.raises(PermissionError):
+        bind_execution_source(worker_ctx, execution_source="orchestrator",
+                              originating_run_id=run_b)
+
+    bound = bind_execution_source(http_ctx, execution_source="orchestrator",
+                                  originating_run_id=run_a)
+    with pytest.raises(PermissionError):
+        bind_execution_source(bound, execution_source="executor",
+                              originating_run_id=run_b)
+
+
+def test_h2_05_test_context_cannot_escalate_to_production(env, spies, queue_sink, monkeypatch):
+    org_id = _make_org(env, "org-h2-escalate")
+    brand_id = _make_brand(env, org_id, "brand-h2-escalate")
+    run_id = _make_agent_run(env, brand_id, "h2-claim-004")
+    test_ctx = make_tool_context(brand_ids=[brand_id])
+    impl_calls = _impl_spy(monkeypatch)
+
+    with pytest.raises(PermissionError):
+        bind_execution_source(test_ctx, execution_source="orchestrator",
+                              originating_run_id=run_id)
+    derived = derive_context(test_ctx, originating_run_id=run_id)
+    assert trust_level(derived) == "test", "测试上下文不得通过派生升级为生产信任"
+
+    escalated = replace(test_ctx, execution_source="worker_user")
+    before = _snapshot()
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=escalated)
+
+    _deny_result(result, keyword="测试信任标记不能用于生产来源")
+    assert impl_calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h2_06_no_leftover_with_run_binding_call_sites():
+    app_dir = Path(__file__).resolve().parents[1] / "app"
+    offenders = sorted(
+        str(path.relative_to(app_dir))
+        for path in app_dir.rglob("*.py")
+        if "with_run_binding" in path.read_text(encoding="utf-8")
+    )
+
+    assert offenders == [], f"生产代码仍残留 with_run_binding 调用: {offenders}"
+    assert not hasattr(ToolExecutionContext, "with_run_binding")
+
+
+def test_h2_07_worker_factory_still_binds_fencing_token(env, spies, queue_sink, caplog):
+    org_id = _make_org(env, "org-h2-worker-fence")
+    brand_id = _make_brand(env, org_id, "brand-h2-worker-fence")
+    owner = _make_user(env, "owner-h2-worker-fence", org_id, org_role="org_admin")
+    job_id = "h2-claim-005"
+    run_id = _make_agent_run(env, brand_id, job_id)
+    ctx = _worker_bound_ctx(owner, run_id, job_id)
+    before = _snapshot()
+
+    caplog.set_level(logging.INFO, logger=AUDIT_LOGGER)
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=ctx)
+
+    assert result["ok"] is True, result
+    assert ctx.fencing_token == job_id
+    assert ctx.execution_source == "worker_user"
+    records = _audit_records(caplog)
+    assert any(
+        record.__dict__.get("allowed") is True
+        and record.__dict__.get("fencing_token") == job_id
+        and record.__dict__.get("execution_source") == "worker_user"
+        for record in records
+    ), records
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h2_08_legal_worker_claim_path_unaffected(env, spies, queue_sink, agent_spy):
+    org_id = _make_org(env, "org-h2-claim")
+    brand_id = _make_brand(env, org_id, "brand-h2-claim")
+    owner = _make_user(env, "owner-h2-claim", org_id, org_role="org_admin")
+    run_id = _make_agent_run(env, brand_id, "pending-binding")
+    ctx_auth = AuthContext(auth_type="jwt", user_id=str(owner["user_id"]), org_id=str(org_id))
+    params = queue_module._build_job_params(
+        str(run_id), brand_id, ctx_auth, source="user", entity_label="test",
+    )
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        results = dict(run.results or {})
+        results["fencing_token"] = params["job_id"]
+        run.results = results
+        db.commit()
+
+    result = asyncio.run(queue_module.run_growth_agent({}, params))
+
+    assert result["status"] == "ok", result
+    assert len(agent_spy) == 1
+    passed_run_id, passed_context = agent_spy[0]
+    assert passed_run_id == str(run_id)
+    assert trust_level(passed_context) == "production"
+    assert passed_context.job_id == params["job_id"]
+    assert passed_context.fencing_token != params["job_id"], (
+        "执行期 fencing token 必须是领取后轮换的新值"
+    )
+    with SessionLocal() as db:
+        claimed = db.get(AgentRun, run_id)
+    assert passed_context.fencing_token == claimed.results.get("fencing_token")
+
+    before = _snapshot()
+    tool_result = call_tool("brand_scan", {"brand_id": str(brand_id)},
+                            execution_context=passed_context)
+    assert tool_result["ok"] is True, tool_result
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h2_09_expired_worker_context_still_rejected(env, spies, queue_sink, monkeypatch):
+    org_id = _make_org(env, "org-h2-expired")
+    brand_id = _make_brand(env, org_id, "brand-h2-expired")
+    owner = _make_user(env, "owner-h2-expired", org_id, org_role="org_admin")
+    job_id = "h2-claim-006"
+    run_id = _make_agent_run(env, brand_id, job_id)
+    worker_ctx = _worker_bound_ctx(owner, run_id, job_id)
+    expired = replace(worker_ctx, expires_at=datetime.now(timezone.utc) - timedelta(minutes=1))
+    impl_calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=expired)
+
+    assert trust_level(expired) == "production"
+    _deny_result(result, keyword="过期")
+    assert impl_calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h2_10_direct_construction_and_forged_markers_still_rejected(env, spies, queue_sink,
+                                                                    monkeypatch):
+    org_id = _make_org(env, "org-h2-direct")
+    brand_id = _make_brand(env, org_id, "brand-h2-direct")
+    impl_calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+
+    direct = call_tool("brand_scan", {"brand_id": str(brand_id)},
+                       execution_context=_direct_context(brand_id))
+    _deny_result(direct, keyword="可信工厂")
+
+    forged = replace(make_tool_context(brand_ids=[brand_id]), _trust=object(), _issuer=object())
+    forged_result = call_tool("brand_scan", {"brand_id": str(brand_id)},
+                              execution_context=forged)
+    _deny_result(forged_result, keyword="可信工厂")
+
+    t_star = tools_module.t_brand_scan({"brand_id": str(brand_id)})
+    assert t_star["ok"] is False, t_star
+    assert "绕过" in t_star["error"], t_star
+
+    assert impl_calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h2_11_fencing_mismatch_rejected(env, spies, queue_sink, monkeypatch):
+    org_id = _make_org(env, "org-h2-mismatch")
+    brand_id = _make_brand(env, org_id, "brand-h2-mismatch")
+    owner = _make_user(env, "owner-h2-mismatch", org_id, org_role="org_admin")
+    job_id = "h2-claim-007"
+    run_id = _make_agent_run(env, brand_id, job_id)
+    worker_ctx = _worker_bound_ctx(owner, run_id, job_id)
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        results = dict(run.results or {})
+        results["fencing_token"] = "h2-rotated-by-worker"
+        run.results = results
+        db.commit()
+    impl_calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=worker_ctx)
+
+    _deny_result(result, keyword="fencing token 与 AgentRun 绑定不一致")
+    assert impl_calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h2_12_all_fencing_rejections_have_no_side_effects(env, spies, queue_sink, monkeypatch):
+    org_id = _make_org(env, "org-h2-matrix")
+    brand_id = _make_brand(env, org_id, "brand-h2-matrix")
+    owner = _make_user(env, "owner-h2-matrix", org_id, org_role="org_admin")
+    job_id = "h2-claim-008"
+    run_id = _make_agent_run(env, brand_id, job_id)
+    http_ctx = _http_ctx(owner, org_id)
+    worker_ctx = _worker_bound_ctx(owner, run_id, job_id)
+    impl_calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+
+    payload = {"brand_id": str(brand_id)}
+    cases = [
+        (replace(http_ctx, fencing_token="forged"), "fencing token 缺少 run 绑定"),
+        (replace(worker_ctx, fencing_token="forged"), "fencing token 与 AgentRun 绑定不一致"),
+        (replace(make_tool_context(brand_ids=[brand_id]), execution_source="worker_api_key"),
+         "测试信任标记不能用于生产来源"),
+        (_direct_context(brand_id), "可信工厂"),
+    ]
+    for ctx, keyword in cases:
+        _deny_result(call_tool("brand_scan", payload, execution_context=ctx), keyword=keyword)
+
+    assert impl_calls == [], "拒绝路径不得执行 IMPL"
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)

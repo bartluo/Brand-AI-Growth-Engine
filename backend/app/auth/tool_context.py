@@ -82,21 +82,6 @@ class ToolExecutionContext:
     def has_permission(self, code: str) -> bool:
         return code in self.permission_codes
 
-    def with_run_binding(self, *, run_id: uuid.UUID | str,
-                         fencing_token: str | None = None,
-                         job_id: str | None = None,
-                         request_id: str | None = None) -> "ToolExecutionContext":
-        """受控的 run/job 绑定：只允许生产上下文，且不得改动身份、来源与有效期。"""
-        if trust_level(self) != "production":
-            raise PermissionError("只有服务端工厂签发的生产上下文才能绑定 run/fencing token")
-        return replace(
-            self,
-            originating_run_id=uuid.UUID(str(run_id)),
-            fencing_token=fencing_token,
-            job_id=job_id,
-            request_id=request_id or self.request_id,
-        )
-
 
 def trust_level(context: object) -> str | None:
     """授权服务唯一信任判据：'production' / 'test' / None。
@@ -332,6 +317,11 @@ def derive_context(base: ToolExecutionContext, **changes) -> ToolExecutionContex
         if base.originating_run_id is not None and base.originating_run_id != run_id:
             raise PermissionError("禁止改绑已存在的 originating_run_id")
         changes["originating_run_id"] = run_id
+    if "job_id" in changes:
+        if not changes["job_id"]:
+            raise PermissionError("job_id 不得派生为空值")
+        if base.job_id is not None and base.job_id != changes["job_id"]:
+            raise PermissionError("禁止替换已绑定的 job_id")
     # 有效期、授权时间、来源、fencing token 与身份字段原样保留，派生不会延长 TTL。
     return replace(base, **changes)
 
