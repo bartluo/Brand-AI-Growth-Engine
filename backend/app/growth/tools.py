@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -198,10 +199,24 @@ def t_knowledge_search(payload: dict) -> dict:
 
 
 def t_content_generate(payload: dict) -> dict:
+    # —— P1-10D-R2：先归一并校验两个 UUID，再查真实资源、再断言资源品牌一致性 ——
+    brand_uuid = _parse_uuid(payload.get("brand_id"), "content_generate", "payload.brand_id")
+    if brand_uuid is None:
+        return _fail("content_generate", "brand_id 非法")
+    topic_uuid = _parse_uuid(payload.get("topic_id"), "content_generate", "payload.topic_id")
+    if topic_uuid is None:
+        return _fail("content_generate", "topic_id 非法")
+
     with SessionLocal() as db:
-        topic = db.get(ContentTopic, uuid.UUID(payload["topic_id"]))
+        topic = db.get(ContentTopic, topic_uuid)
         if not topic:
             return _fail("content_generate", "选题不存在")
+        # —— 资源级品牌断言：必须先于任何写入（db.add/commit）与外部调用 ——
+        mismatch = _verify_resource_brand(
+            topic.brand_id, brand_uuid, "ContentTopic", "content_generate"
+        )
+        if mismatch:
+            return _fail("content_generate", mismatch)
         asset = ContentAsset(
             brand_id=topic.brand_id, topic_id=topic.id, product_id=topic.product_id,
             title=topic.title, content_type=topic.content_type,
