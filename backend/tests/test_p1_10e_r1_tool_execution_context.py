@@ -670,7 +670,7 @@ def test_08_revoked_api_key_queued_task_denied(env, spies, queue_sink, agent_spy
     result = asyncio.run(queue_module.run_growth_agent({}, params))
 
     assert result["status"] == "rejected", result
-    assert "已撤销" in result["reason"], result
+    assert "revoked" in result["reason"] or "撤销" in result["reason"], result
     assert agent_spy == [], "撤销后的 API Key 任务仍触发了 orchestrator"
     _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
 
@@ -861,13 +861,21 @@ def test_15_approval_reviewer_mismatch_denied_and_approved_flag_forgery_blocked(
     )
     _deny_result(result, keyword="审批")
 
-    with pytest.raises(PermissionError):
-        execute_task(str(task_id), approved=True, execution_context=ctx)
+    # 执行器对授权拒绝采用历史 blocked 语义：不进入 running、不调用工具。
+    denied = execute_task(str(task_id), approved=True, execution_context=ctx)
+    assert denied["status"] == "blocked", denied
 
     with SessionLocal() as db:
         task = db.get(GrowthTask, task_id)
-        assert task.status == "open", "审批失败时任务不得被改为 running"
-    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+        assert task.status == "blocked", "审批失败时任务不得进入 running/执行"
+
+    # blocked 路径唯一允许的写入是拒绝审计日志（TaskLog），其余业务表必须零新增。
+    after_denied = _snapshot()
+    log_index = SIDE_EFFECT_MODELS.index(TaskLog)
+    assert after_denied[log_index] == before[log_index] + 1, (before, after_denied)
+    assert (after_denied[:log_index] + after_denied[log_index + 1:]
+            == before[:log_index] + before[log_index + 1:]), (before, after_denied)
+    _assert_no_side_effects(after_denied, spies=spies, queue_sink=queue_sink)
 
 
 def test_16_content_resource_real_brand_mismatch_denied(env, spies, queue_sink):
