@@ -74,24 +74,28 @@ t_content_generate(payload)                                   tools.py:200
 
 ## 4. 与 HTTP 路由的正确实现对比
 
-`POST /api/v1/content/assets/generate`（`app/routers/content.py:84-122`）：
+`POST /api/v1/content/assets/generate`（`app/routers/content.py:84-122`，成功响应 **202**）：
 
 ```python
-@router.post("/assets/generate", ...)
-def generate_asset(payload: GenerateFromTopic, db=..., ctx: AuthContext = Depends(get_auth_context)):
-    require_permission("content.edit")                      # content.py:85
-    topic = db.get(ContentTopic, payload.topic_id)          # 查真实资源
-    if not topic: raise 404                                 # content.py:88-89
-    assert_brand_access(ctx, topic.brand_id, "内容生成")     # content.py:93  ← 端点级品牌断言
-    existing = ... status != "completed"                    # content.py:94-101 冲突检查
-    if existing: raise 409
-    asset = ContentAsset(brand_id=topic.brand_id, ...)      # 写品牌取真实资源
-    topic.status = "generating"                             # content.py:119-120
-    enqueue_content_generation(str(asset.id), brand_id=topic.brand_id, ctx=ctx)  # L121
+@router.post("/assets/generate", response_model=AssetOut, status_code=202,   # content.py:84
+             dependencies=[Depends(require_permission("content.edit"))])      # content.py:85
+async def generate_asset(payload: GenerateFromTopic, db=..., ctx: AuthContext = Depends(get_auth_context)):
+    topic = db.get(ContentTopic, payload.topic_id)                            # content.py:88
+    if not topic: raise NotFoundError(...)                                    # content.py:89-90  → 404
+    assert_brand_access(ctx, topic.brand_id, "POST /content/assets/generate") # content.py:93  ← 端点级品牌断言
+    existing = ... .status.in_(["draft", "reviewing", "approved"])            # content.py:94-99
+    if existing: raise ConflictError(...)                                     # content.py:100-101 → 409
+    asset = ContentAsset(brand_id=topic.brand_id, ..., generation_meta={"status": "queued"})
+    topic.status = "generating"                                               # content.py:119-120
+    await enqueue_content_generation(str(asset.id), brand_id=asset.brand_id, ctx=ctx)  # content.py:121
 ```
 
 该路由已具备四要素：权限码 + 端点级品牌断言 + 真实资源品牌 + 入队授权。
 工具 `t_content_generate` 四要素**全部缺失**，且直接同步执行外部生成。
+
+对照既有测试（`backend/tests/test_p1_06_content_generate_isolation.py`）的真实断言：
+合法生成 **202**（T3 L267、T3b L291、T4 L310）、越权拒绝 **403**（T1 L226、T2 L249、T4b L338）、
+选题不存在 **404**（T5 L355）、已有未完成资产冲突 **409**（T6 L380）。
 
 ---
 

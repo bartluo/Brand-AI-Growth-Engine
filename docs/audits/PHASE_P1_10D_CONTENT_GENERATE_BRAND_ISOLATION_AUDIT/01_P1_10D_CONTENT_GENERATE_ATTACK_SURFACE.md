@@ -2,8 +2,13 @@
 
 **任务编号：** `PHASE-P1-10D-AGENT-CONTENT-GENERATE-BRAND-ISOLATION-AUDIT-001`
 **审计基线 HEAD：** `41b295efe11152c1486ca297e3140b3248dc6240`
+**事实校正基线（R1）：** `55db4737464d2d592ff34efb99e86aefdad3c9d9`
 **审计性质：** 只读（未修改任何代码、测试、模型、迁移、前端）
 **审计日期：** 2026-12-11（Asia/Shanghai）
+
+> **R1 校正说明：** 本文 §2.2 原文只区分了"调用方两处"，未把"已注册 / 可经 `call_tool` 内部调用 /
+> 生产业务流程实际调用 / 外部可控入口"四种性质分开表述。本次校正按四层重写该节，并把结论
+> 严格限定在**已检查的仓库代码与当前提交**，不对仓库外脚本、未来新增入口作否定性断言。
 
 ---
 
@@ -36,14 +41,25 @@
 | 统一入口 | `backend/app/growth/tools.py:394-404` | `call_tool(name, payload)`，**签名不含 `AuthContext`/身份参数** |
 | 工具清单 | `backend/app/routers/growth.py:35-38` | `GET /api/v1/growth/tools` 仅返回元数据，不执行 |
 
-### 2.2 所有可能触达 `call_tool("content_generate", …)` 的路径
+### 2.2 可达性必须分四层判断（不得把"已注册"写成"生产可达"）
 
-对 `backend/` 全量检索 `call_tool` 与 `content_generate`，调用方只有两处：
+对 `backend/` 全量检索 `call_tool` / `content_generate` / `t_content_generate`，结果如下。
+结论范围：**仅限已检查的仓库代码与当前提交 `55db4737464d2d592ff34efb99e86aefdad3c9d9`**。
 
-| 调用方 | 位置 | 是否可传入 `content_generate` |
-|---|---|---|
-| Agent 编排 | `backend/app/growth/orchestrator.py:20-26`（`_step` 内） | **否**：四种模式计划均未包含该工具 |
-| 增长任务执行器 | `backend/app/growth/executor.py:81` | **否**：`ACTION_TO_TOOL`（`executor.py:105-111`）只映射 5 个动作，无 `content_generate` |
+| 层 | 性质 | 事实 | 证据 |
+|---|---|---|---|
+| L-1 | **工具已注册** | `TOOL_SPECS` 与 `IMPL` 均含 `content_generate` → `t_content_generate` | `tools.py:55`、`tools.py:378` |
+| L-2 | **可经 `call_tool` 内部调用** | 任意进程内代码调用 `call_tool("content_generate", payload)` 即可执行：`call_tool` 只校验工具名在 `TOOL_SPECS` 中与必填字段非空，**没有调用方身份/白名单校验**（`tools.py:394-404`）；测试代码即大量直接调用，证明该路径真实可用 | `tools.py:394-404`；`tests/test_p1_10b_*.py` 24 处直接调用 |
+| L-3 | **当前生产业务流程是否实际调用** | **否**：生产代码（`backend/app/`）内 `call_tool` 调用点只有 3 处，均不会传入 `content_generate`（见下表） | 全仓检索结果 |
+| L-4 | **是否存在外部可控入口** | **未发现**：无 HTTP 路由、无队列任务、无后台调度、无动态工具分发会把外部输入映射到 `content_generate` | 见 §2.3、`02_…` §4-§6 |
+
+生产代码（`backend/app/`）内 `call_tool` 的全部调用点（3 处，均已逐一核对）：
+
+| 调用方 | 位置 | 传入工具 | 能否传入 `content_generate` |
+|---|---|---|---|
+| Agent 编排 `_step` | `backend/app/growth/orchestrator.py:25` | 由 `plan` 元组决定 | **否**：四种模式计划均未包含该工具 |
+| Agent 编排兜底 | `backend/app/growth/orchestrator.py:82` | 硬编码 `"brand_scan"` | **否**（字面量固定） |
+| 增长任务执行器 | `backend/app/growth/executor.py:81` | `ACTION_TO_TOOL[task.suggested_action]` | **否**：`ACTION_TO_TOOL`（`executor.py:105-111`）只映射 5 个动作，无 `content_generate` |
 
 Agent 计划（`orchestrator.py:50-77`）：
 
@@ -71,16 +87,21 @@ ACTION_TO_TOOL = {
 `generate_geo_content` 映射到 `growth_plan`（生成任务），**不是** `content_generate`（生成内容）。
 `app/growth/signals.py` 生成的动作集合同样不含 `content_generate`。
 
+**边界声明：** 上述 L-3/L-4 结论仅覆盖本仓库当前提交的静态检索。仓库外脚本、部署环境中的
+临时任务、未来新增的通用工具执行入口**不在**本结论范围内（见 `06_…` §4.2"尚未证实事项"）。
+
 ### 2.3 HTTP 路由层
 
 | 路由 | 位置 | 是否调用工具 | 说明 |
 |---|---|---|---|
-| `POST /api/v1/content/assets/generate` | `backend/app/routers/content.py:84-122` | 否 | 直接创建 `ContentAsset` 后调用 `enqueue_content_generation`，与工具函数无共用代码 |
+| `POST /api/v1/content/assets/generate` | `backend/app/routers/content.py:84-122` | 否 | 成功响应 **202**（`status_code=202`，异步入队）；直接创建 `ContentAsset` 后调用 `enqueue_content_generation`，与工具函数无共用代码 |
 | `POST /api/v1/growth/runs` | `backend/app/routers/growth.py:41-60` | 间接（仅计划内工具） | 入队 `run_growth_agent` |
 | `POST /api/v1/growth/tasks/{task_id}/execute` | `backend/app/routers/growth.py:161-169` | 间接（`ACTION_TO_TOOL`） | 不含 `content_generate` |
 | `GET /api/v1/growth/tools` | `backend/app/routers/growth.py:35-38` | 否 | 只读元数据 |
 
-**结论：当前不存在任何 HTTP 路由、Agent 计划或增长任务动作可以执行 `t_content_generate`。**
+**结论（限定于已检查的仓库代码与当前提交 `55db473`）：当前不存在任何 HTTP 路由、Agent 模式计划、
+增长任务动作、队列任务或动态工具分发可以执行 `t_content_generate`。该工具"已注册"且"可经
+`call_tool` 在进程内调用"，但**不是生产可达**。
 
 ---
 
@@ -147,6 +168,10 @@ def t_content_generate(payload: dict) -> dict:
 ## 5. 攻击面结论
 
 1. **工具自身缺少品牌归属断言**：`payload.brand_id` 不参与任何判断，任意 `topic_id` 都会按其真实品牌创建资产并触发生成。
-2. **当前不可达**：Agent 计划、`ACTION_TO_TOOL`、HTTP 路由均不调用 `content_generate`，因此该缺陷目前是**潜在**的，不是已发生的越权。
-3. **一旦可达即为高危**：任何新增计划步骤、任务动作映射、内部调用或未来的通用工具执行端点，只要允许外部输入 `topic_id`，就会直接形成"跨品牌写入 + 跨品牌知识库读取 + 外部模型调用"。
+2. **当前不可达（生产路径）**：Agent 模式计划、`ACTION_TO_TOOL`、HTTP 路由、队列任务均不调用
+   `content_generate`，因此该缺陷目前是**潜在**的，不是已发生的越权。此处"不可达"专指
+   **生产业务流程**，不等于"无法调用"——进程内任何代码仍可直接调用 `call_tool`。
+3. **一旦接入不可信调用方即为高危**：任何新增计划步骤、任务动作映射、内部调用或未来的通用工具
+   执行端点，只要允许外部输入 `topic_id`，就会直接形成"跨品牌写入 + 跨品牌知识库读取 +
+   外部模型调用"。
 4. **测试零覆盖**：`content_generate` 在 `backend/tests` 中仅出现于 HTTP 路由测试（`tests/security_audit/test_p1_05_attack_surface.py` 2 处）与工具名断言（`tests/test_growth_priority.py` 1 处），**没有任何针对 `t_content_generate` 的隔离测试**。
