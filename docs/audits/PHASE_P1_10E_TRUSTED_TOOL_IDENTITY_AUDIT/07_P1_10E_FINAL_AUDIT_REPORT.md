@@ -214,13 +214,16 @@ R1 是用户所说“最小可行修复”；R2-R4 是收敛长期风险的必�
 
 ## 7. CI 与提交证据
 
-> 本阶段要求“提交并推送审计报告 → CI → 记录审计提交 SHA 和 CI Run → 确认 CI head_sha 与最终提交 SHA 一致”。首次提交后先补录 Run A；若因补录 CI 证据产生第二次文档提交，则补录 Run B，并以 Run B 作为最终提交证据。最终报告必须只保留与最终 SHA 对应的 `head_sha` 结论。
+- 审计主体提交 SHA：`f99f273c6cc478e42523f4f0ed472bba98202fce`
+- 审计主体提交信息：`docs(audit): add P1-10E trusted tool identity audit`
+- 初始 CI Run ID：`48957550593`
+- 初始 CI URL：https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/48957550593
+- 初始 CI 状态：completed / success
+- 初始 CI `head_sha`：`f99f273c6cc478e42523f4f0ed472bba98202fce`
+- 初始 CI Jobs：Backend Tests (pytest) success；Database Migrations (Alembic + pgvector) success；Frontend Checks (tsc + Next build) success
+- 初始 CI 结论：审计主体提交的全部 CI Job 通过，且 CI `head_sha` 与审计主体提交 SHA 完全一致
 
-- 审计提交 SHA：待补录
-- 初始 CI Run：待补录
-- 最终 CI Run ID：待补录
-- 最终 CI `head_sha`：待补录
-- 验证状态：待补录
+> 本文件随后进行一次“CI 证据补录”文档提交。补录提交只修改本报告与 `08_P1_10E_EVIDENCE_INDEX.md`，不修改任何业务代码。补录提交推送后产生的最终 CI Run 与最终提交 SHA 在阶段完成记录中登记；最终 SHA 必须以该补录提交为准。
 
 ## 8. 停止条件
 

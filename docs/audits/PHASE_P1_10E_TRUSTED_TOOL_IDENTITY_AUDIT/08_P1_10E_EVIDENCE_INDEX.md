@@ -173,10 +173,12 @@
 
 ## 10. CI 与最终提交证据
 
-- 审计提交 SHA：待补录
-- 初始 CI Run：待补录
-- 最终 CI Run ID：待补录
-- 最终 CI `head_sha`：待补录
-- 验证状态：待补录
+- 审计主体提交 SHA：`f99f273c6cc478e42523f4f0ed472bba98202fce`
+- 初始 CI Run ID：`48957550593`
+- 初始 CI URL：https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/48957550593
+- 初始 CI 状态：completed / success
+- 初始 CI `head_sha`：`f99f273c6cc478e42523f4f0ed472bba98202fce`
+- 初始 CI Jobs：Backend Tests (pytest) success；Database Migrations (Alembic + pgvector) success；Frontend Checks (tsc + Next build) success
+- 初始 CI 结论：`head_sha` 与审计主体提交 SHA 完全一致
 
-最终确认时，本节的 SHA 必须与 `07_P1_10E_FINAL_AUDIT_REPORT.md` 第 7 节完全一致。
+> 最终 CI 证据由“CI 证据补录提交”产生，并在阶段完成记录中登记；本索引与 `07_P1_10E_FINAL_AUDIT_REPORT.md` 第 7 节保持一致。
