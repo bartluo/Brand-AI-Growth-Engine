@@ -22,6 +22,11 @@ def _reset_env(monkeypatch):
     monkeypatch.setattr(settings, "rbac_strict", True)
     monkeypatch.setattr(settings, "env_api_key_full_access", False)
     monkeypatch.setattr(settings, "cors_origins_raw", "https://app.example.com")
+    # P1-10E-R1：队列签名密钥必须与 JWT 密钥独立且非默认值
+    monkeypatch.setattr(
+        settings, "queue_job_signing_secret", "test-prod-queue-secret-0123456789abcdef"
+    )
+    monkeypatch.setattr(settings, "queue_job_ttl_seconds", 1800)
     # 数据库密码与运行环境解耦：本文件只验证启动策略，不依赖本地 .env 的 dev 密码
     monkeypatch.setattr(settings, "postgres_password", "Str0ngP@ssw0rd!2026")
     yield
@@ -56,6 +61,18 @@ def test_production_require_api_key_off_rejected(monkeypatch) -> None:
     monkeypatch.setattr(settings, "require_api_key", False)
     errors = settings.validate_production()
     assert any("REQUIRE_API_KEY" in e for e in errors)
+
+
+def test_production_missing_queue_signing_secret_rejected(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "queue_job_signing_secret", "")
+    errors = settings.validate_production()
+    assert any("QUEUE_JOB_SIGNING_SECRET" in e for e in errors)
+
+
+def test_production_queue_secret_reusing_jwt_rejected(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "queue_job_signing_secret", settings.jwt_secret)
+    errors = settings.validate_production()
+    assert any("QUEUE_JOB_SIGNING_SECRET" in e for e in errors)
 
 
 def test_non_production_skips_validation(monkeypatch) -> None:

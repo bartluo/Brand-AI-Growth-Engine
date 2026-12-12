@@ -39,6 +39,12 @@ _PRODUCTION_SOURCES = frozenset({
 })
 _TEST_SOURCES = frozenset({"test"})
 
+# 与 executor 保持一致的"外部副作用动作"集合；这些动作即使任务未标记
+# requires_approval，也必须具备与主体绑定的有效审批。
+APPROVAL_REQUIRED_ACTIONS = frozenset({
+    "manual_website_fix", "external_publish", "batch_run", "authority_scan",
+})
+
 # 仅来自 migration 0011/0012 中真实存在的权限码，禁止新增猜测码。
 TOOL_PERMISSIONS: dict[str, str] = {
     "brand_init": "brand.edit",
@@ -133,8 +139,9 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
 def audit_authorization(*, tool: str, context: ToolExecutionContext | None,
                         brand_id: uuid.UUID | None, permission: str | None,
                         allowed: bool, reason: str) -> None:
-    """结构化授权审计日志；拒绝与允许均记录。"""
-    logger.info(
+    """结构化授权审计日志；拒绝以 WARNING 记录，允许以 INFO 记录。"""
+    log = logger.info if allowed else logger.warning
+    log(
         "tool_authorization tool=%s allowed=%s reason=%s",
         tool, allowed, reason,
         extra={
@@ -238,30 +245,53 @@ def _check_run_binding(db, context: ToolExecutionContext, trusted: object,
     return None
 
 
+def _resource_key(payload: dict, key: str) -> tuple[uuid.UUID | None, str | None]:
+    """资源主键必须先解析为合法 UUID，避免非法值触发数据库异常而非明确拒绝。"""
+    value = _parse_uuid((payload or {}).get(key))
+    if value is None:
+        return None, f"{key} 缺失或非法 UUID"
+    return value, None
+
+
 def _load_resource_brand(db, loader: str, payload: dict,
                          target_brand: uuid.UUID | None) -> tuple[uuid.UUID | None, str | None]:
     if loader == "authority_source":
-        source = db.get(AuthoritySource, _parse_uuid(payload.get("source_id")) or "")
+        source_id, error = _resource_key(payload, "source_id")
+        if error:
+            return None, error
+        source = db.get(AuthoritySource, source_id)
         if source is None:
             return None, "AuthoritySource 不存在"
         return source.brand_id, None
     if loader == "growth_retest":
-        retest = db.get(GrowthRetest, _parse_uuid(payload.get("retest_id")) or "")
+        retest_id, error = _resource_key(payload, "retest_id")
+        if error:
+            return None, error
+        retest = db.get(GrowthRetest, retest_id)
         if retest is None:
             return None, "GrowthRetest 不存在"
         return retest.brand_id, None
     if loader == "content_topic":
-        topic = db.get(ContentTopic, _parse_uuid(payload.get("topic_id")) or "")
+        topic_id, error = _resource_key(payload, "topic_id")
+        if error:
+            return None, error
+        topic = db.get(ContentTopic, topic_id)
         if topic is None:
-            return None, "ContentTopic 不存在"
+            return None, "选题不存在（ContentTopic 记录缺失）"
         return topic.brand_id, None
     if loader == "content_asset":
-        asset = db.get(ContentAsset, _parse_uuid(payload.get("asset_id")) or "")
+        asset_id, error = _resource_key(payload, "asset_id")
+        if error:
+            return None, error
+        asset = db.get(ContentAsset, asset_id)
         if asset is None:
             return None, "ContentAsset 不存在"
         return asset.brand_id, None
     if loader == "growth_task":
-        task = db.get(GrowthTask, _parse_uuid(payload.get("task_id")) or "")
+        task_id, error = _resource_key(payload, "task_id")
+        if error:
+            return None, error
+        task = db.get(GrowthTask, task_id)
         if task is None:
             return None, "GrowthTask 不存在"
         return task.brand_id, None
@@ -339,7 +369,7 @@ def authorize_tool(tool: str, payload: dict,
             else:
                 target_brand = _parse_uuid((payload or {}).get("brand_id"))
                 if target_brand is None:
-                    return _deny(tool, context, "brand_id 缺失或非法", permission)
+                    return _deny(tool, context, "brand_id 缺失或非法 UUID", permission)
 
             brand = db.get(Brand, target_brand)
             if brand is None:
@@ -368,17 +398,27 @@ def authorize_tool(tool: str, payload: dict,
                 return _deny(tool, context, binding_error, permission, target_brand)
 
             if policy.requires_approval:
+                action_type = policy.approval_action or tool
+                task_id = None
                 if tool == "task_execute":
-                    task = db.get(GrowthTask, _parse_uuid(payload.get("task_id")) or "")
+                    # 任务自身是否需要审批以数据库真实记录为准，payload 不能决定。
+                    task_key, error = _resource_key(payload, "task_id")
+                    if error:
+                        return _deny(tool, context, error, permission, target_brand)
+                    task = db.get(GrowthTask, task_key)
                     if task is None:
                         return _deny(tool, context, "GrowthTask 不存在", permission, target_brand)
                     action_type = task.suggested_action
                     task_id = task.id
+                    needs_approval = bool(task.requires_approval) or (
+                        action_type in APPROVAL_REQUIRED_ACTIONS
+                    )
                 else:
-                    action_type = policy.approval_action or tool
-                    task_id = None
-                if not _find_approval(db, brand_id=target_brand, action_type=action_type,
-                                      context=context, task_id=task_id):
+                    needs_approval = True
+                if needs_approval and not _find_approval(
+                    db, brand_id=target_brand, action_type=action_type,
+                    context=context, task_id=task_id,
+                ):
                     return _deny(tool, context, "缺少与主体/品牌/动作绑定的有效审批", permission, target_brand)
 
         audit_authorization(

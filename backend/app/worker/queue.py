@@ -720,6 +720,11 @@ async def run_growth_agent(ctx: dict, job_params: dict | str) -> dict:
     entity_id = parsed["entity_id"]
     expected_brand_id = parsed["brand_id"]
 
+    # system 主体在任何实体读取之前即拒绝：未建立显式品牌范围与工具白名单。
+    if parsed["source"] == "system":
+        logger.warning("run_growth_agent 拒绝 system 主体：未建立显式品牌范围与工具白名单")
+        return {"status": "rejected", "reason": "system_agent_tool_execution_denied"}
+
     from app.models import AgentRun
     db = SessionLocal()
     try:
@@ -739,10 +744,6 @@ async def run_growth_agent(ctx: dict, job_params: dict | str) -> dict:
             return {"status": "rejected", "reason": str(exc)}
 
         source = parsed["source"]
-        if source == "system":
-            logger.warning("run_growth_agent 拒绝 system 主体：未建立显式品牌范围与工具白名单")
-            return {"status": "rejected", "reason": "system_agent_tool_execution_denied"}
-
         try:
             claim_token = _claim_agent_run_fencing_token(entity_id, parsed["job_id"])
         except PermissionError as exc:

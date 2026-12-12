@@ -9,14 +9,18 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from app.auth.tool_authorization import approval_reviewer_matches, authorize_tool
+from app.auth.tool_authorization import (
+    APPROVAL_REQUIRED_ACTIONS,
+    approval_reviewer_matches,
+    authorize_tool,
+)
 from app.auth.tool_context import ToolExecutionContext, derive_context
 from app.db.session import SessionLocal
 from app.growth.retest import create_retest_for_task
 from app.growth.tools import call_tool
 from app.models import ApprovalRequest, GrowthTask, TaskLog
 
-EXTERNAL_ACTIONS = {"manual_website_fix", "external_publish", "batch_run", "authority_scan"}
+EXTERNAL_ACTIONS = set(APPROVAL_REQUIRED_ACTIONS)
 
 
 def _log(db, *, task_id, run_id, event, message, level="info", detail=None) -> None:
@@ -46,7 +50,13 @@ def execute_task(task_id: str, *, approved: bool = False,
         auth_payload = {"brand_id": str(task.brand_id), "task_id": str(task.id)}
         decision = authorize_tool("task_execute", auth_payload, execution_context)
         if not decision.allowed:
-            raise PermissionError(f"任务工具授权拒绝: {decision.reason}")
+            # 授权拒绝：不进入 running、不调用工具、不产生外部副作用，只记录拒绝结果。
+            task.status = "blocked"
+            _log(db, task_id=task.id, run_id=task.run_id, event="authorization_denied",
+                 message=f"工具授权拒绝: {decision.reason}", level="warning")
+            db.commit()
+            return {"task_id": task_id, "status": "blocked",
+                    "reason": f"授权拒绝: {decision.reason}"}
 
         # —— P1-10B：二次防御 ——
         # tools.t_task_execute 已经做了资源级品牌断言；这里在 executor 内部再比对一次，

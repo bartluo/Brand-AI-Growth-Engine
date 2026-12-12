@@ -118,8 +118,9 @@ class Settings(BaseSettings):
         if self.jwt_secret == "dev-insecure-jwt-secret-change-me":
             errors.append("生产环境必须设置 JWT_SECRET（不能用默认值）")
         # 必须：队列签名密钥独立于 JWT，且不能是默认值
-        if self.queue_job_signing_secret == "dev-insecure-queue-signing-secret-change-me":
-            errors.append("生产环境必须设置 QUEUE_JOB_SIGNING_SECRET（不能用默认值）")
+        if (not self.queue_job_signing_secret
+                or self.queue_job_signing_secret == "dev-insecure-queue-signing-secret-change-me"):
+            errors.append("生产环境必须设置 QUEUE_JOB_SIGNING_SECRET（不能为空或默认值）")
         if self.queue_job_signing_secret == self.jwt_secret:
             errors.append("QUEUE_JOB_SIGNING_SECRET 不得与 JWT_SECRET 相同")
         # 必须：DB 密码不能空、不能用已知开发默认值、不能用弱占位符

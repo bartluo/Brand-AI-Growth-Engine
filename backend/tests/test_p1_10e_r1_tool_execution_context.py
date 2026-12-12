@@ -663,7 +663,8 @@ def test_08_revoked_api_key_queued_task_denied(env, spies, queue_sink, agent_spy
         results["fencing_token"] = params["job_id"]
         run.results = results
         db.commit()
-    revoke_api_key(key_id)
+    with SessionLocal() as db:
+        revoke_api_key(db, key_id)
     before = _snapshot()
 
     result = asyncio.run(queue_module.run_growth_agent({}, params))
@@ -987,8 +988,11 @@ def test_19_authority_scan_requires_real_approval_before_external_call(
     denied = call_tool("authority_scan", payload, execution_context=ctx)
     _deny_result(denied, keyword="审批")
     assert spies.calls == []
+    assert _snapshot() == before, "拒绝路径产生业务数据库写入"
 
     _make_approval(env, brand_id, "authority_scan", reviewer=str(owner["user_id"]))
+    # 审批由测试自身写入，重新取快照后再验证授权通过路径不产生额外副作用。
+    before = _snapshot()
     allowed = call_tool("authority_scan", payload, execution_context=ctx)
     assert allowed["ok"] is True, allowed
     assert ("authority_http", str(source_id)) in spies.calls

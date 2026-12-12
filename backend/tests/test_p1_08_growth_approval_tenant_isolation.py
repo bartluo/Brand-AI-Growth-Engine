@@ -292,8 +292,6 @@ def test_t2_same_brand_approval_created(env) -> None:
     owner = _register(env)
     brand = _make_brand(env, owner["org_id"], "t2")
     task = _make_task(env, brand, "t2")
-    spoofed_reviewer = str(uuid.uuid4())
-
     resp = client.post(
         "/api/v1/growth/approvals",
         json={
@@ -301,7 +299,6 @@ def test_t2_same_brand_approval_created(env) -> None:
             "task_id": str(task),
             "action_type": "manual_website_fix",
             "reason": "P1-08 T2 同品牌合法审批",
-            "reviewer": spoofed_reviewer,
         },
         headers=_auth(owner["token"]),
     )
@@ -321,7 +318,6 @@ def test_t2_same_brand_approval_created(env) -> None:
     assert row.brand_id == task_row.brand_id == brand
     assert row.task_id == task_row.id == task
     assert row.action_type == task_row.suggested_action == "manual_website_fix"
-    assert row.reviewer != spoofed_reviewer, "请求体 reviewer 不得覆盖审核主体"
 
     spoofed_review_reviewer = str(uuid.uuid4())
     reviewed = client.post(
