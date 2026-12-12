@@ -12,12 +12,12 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 
 from app.auth.tool_context import (
-    PRODUCTION_TRUST,
-    TEST_TRUST,
     ToolExecutionContext,
     reload_api_key_principal,
     reload_jwt_principal,
+    trust_level,
 )
+from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models import (
     AgentRun,
@@ -180,9 +180,9 @@ def _parse_uuid(value: object) -> uuid.UUID | None:
         return None
 
 
-def _revalidate(context: ToolExecutionContext, trusted: object):
+def _revalidate(context: ToolExecutionContext, trusted: str):
     """每次工具调用都重新查库；测试上下文跳过数据库主体快照校验。"""
-    if trusted is TEST_TRUST:
+    if trusted == "test":
         return None
     if context.auth_type == "jwt":
         return reload_jwt_principal(context.actor_id or "")
@@ -221,9 +221,9 @@ def _find_approval(db, *, brand_id: uuid.UUID, action_type: str,
     return any(_reviewer_matches(row.reviewer, context) for row in rows)
 
 
-def _check_run_binding(db, context: ToolExecutionContext, trusted: object,
+def _check_run_binding(db, context: ToolExecutionContext, trusted: str,
                        target_brand: uuid.UUID) -> str | None:
-    if trusted is TEST_TRUST:
+    if trusted == "test":
         return None
     delegated = bool(context.delegated_by) or context.execution_source.startswith("worker_")
     if delegated and not (context.fencing_token and (context.job_id or context.originating_run_id)):
@@ -325,9 +325,16 @@ def authorize_tool(tool: str, payload: dict,
     if policy is None or not permission:
         return _deny(tool, context, f"工具 {tool} 没有已登记的权限策略", permission)
 
-    trusted = getattr(context, "_trust", None)
-    if trusted not in {PRODUCTION_TRUST, TEST_TRUST}:
-        return _deny(tool, context, "执行上下文信任标记非法", permission)
+    trusted = trust_level(context)
+    if trusted is None:
+        return _deny(tool, context, "执行上下文未经可信工厂签发或信任标记非法", permission)
+    if trusted == "test":
+        if settings.app_env == "production":
+            return _deny(tool, context, "生产环境不接受测试信任标记", permission)
+        if context.execution_source not in _TEST_SOURCES:
+            return _deny(tool, context, "测试信任标记不能用于生产来源", permission)
+    elif context.execution_source in _TEST_SOURCES:
+        return _deny(tool, context, "生产信任标记不能用于测试来源", permission)
     if not context.is_valid_at():
         return _deny(tool, context, "执行上下文已过期或时间异常", permission)
     if context.execution_source not in policy.allowed_execution_sources:

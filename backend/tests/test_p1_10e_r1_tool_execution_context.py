@@ -20,15 +20,19 @@ import pytest
 from sqlalchemy import delete, func, select
 
 from app.adapters import embedding as embedding_module
+from app.auth import tool_context as tool_context_module
 from app.auth.api_key_service import create_api_key, revoke_api_key
 from app.auth.context import AuthContext
 from app.auth.password import hash_password
 from app.auth.tool_authorization import TOOL_PERMISSIONS, TOOL_POLICIES, authorize_tool
 from app.auth.tool_context import (
-    PRODUCTION_TRUST,
+    ToolExecutionContext,
+    bind_execution_source,
     context_for_http,
     context_for_system,
     context_for_worker,
+    derive_context,
+    trust_level,
 )
 from app.content_factory import pipeline as content_pipeline
 from app.core.config import settings
@@ -728,7 +732,7 @@ def test_10_legal_worker_delegation_preserves_identity_chain(env, spies, queue_s
     assert len(agent_spy) == 1
     passed_run_id, passed_context = agent_spy[0]
     assert passed_run_id == str(run_id)
-    assert passed_context._trust is PRODUCTION_TRUST
+    assert trust_level(passed_context) == "production"
     assert passed_context.actor_type == "delegated"
     assert passed_context.actor_id == str(owner["user_id"])
     assert passed_context.auth_type == "jwt"
@@ -940,12 +944,11 @@ def test_18_audit_log_records_allowed_and_denied_operations(env, spies, queue_si
     owner = _make_user(env, "owner-audit", org_id, org_role="org_admin")
     viewer = _make_user(env, "viewer-audit", org_id, org_role="viewer")
     job_id = "audit-fence-001"
-    allowed_ctx = replace(
-        _http_ctx(owner, org_id),
-        originating_run_id=_make_agent_run(env, brand_id, job_id),
-        fencing_token=job_id,
-        execution_source="orchestrator",
-    )
+    run_id = _make_agent_run(env, brand_id, job_id)
+    allowed_ctx = bind_execution_source(
+        _http_ctx(owner, org_id), execution_source="orchestrator",
+        originating_run_id=run_id,
+    ).with_run_binding(run_id=run_id, fencing_token=job_id)
     denied_ctx = _http_ctx(viewer, org_id)
     before = _snapshot()
 
@@ -1111,3 +1114,273 @@ def test_23_api_key_permission_revocation_takes_effect_on_next_tool_call(
     assert decision.allowed is False, decision
     assert "权限码" in decision.reason, decision
     _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+# --------------------------------------------------------------------------- #
+# P1-10E-R1-H1：可信构造器与派生权限加固
+# --------------------------------------------------------------------------- #
+def _impl_spy(monkeypatch, name: str = "brand_scan") -> list[dict]:
+    """替换 IMPL 以证明拒绝路径没有真正执行工具实现。"""
+    calls: list[dict] = []
+
+    def _spy(payload: dict, *, execution_context=None) -> dict:
+        calls.append(payload)
+        return {"ok": True, "data": {"spy": name}, "error": None}
+
+    monkeypatch.setitem(tools_module.IMPL, name, _spy)
+    return calls
+
+
+def _direct_context(brand_id: uuid.UUID, **overrides) -> ToolExecutionContext:
+    """直接实例化：不经过任何服务端工厂，也不提供信任标记/签发令牌。"""
+    now = datetime.now(timezone.utc)
+    fields = dict(
+        actor_type="user",
+        actor_id=str(uuid.uuid4()),
+        auth_type="jwt",
+        api_key_id=None,
+        org_id=None,
+        allowed_brand_ids=frozenset({brand_id}),
+        permission_codes=all_tool_permissions(),
+        execution_source="http",
+        authorization_timestamp=now,
+        expires_at=now + timedelta(minutes=5),
+    )
+    fields.update(overrides)
+    return ToolExecutionContext(**fields)
+
+
+def test_h1_01_direct_instantiation_has_no_trust(env):
+    org_id = _make_org(env, "org-h1-direct")
+    brand_id = _make_brand(env, org_id, "brand-h1-direct")
+
+    ctx = _direct_context(brand_id)
+
+    assert trust_level(ctx) is None, "直接实例化不得获得生产信任"
+    assert ctx.is_valid_at() is True
+
+
+def test_h1_02_direct_instantiation_call_tool_denied(env, spies, queue_sink, monkeypatch):
+    org_id = _make_org(env, "org-h1-direct-call")
+    brand_id = _make_brand(env, org_id, "brand-h1-direct-call")
+    impl_calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+
+    result = call_tool(
+        "brand_scan", {"brand_id": str(brand_id)}, execution_context=_direct_context(brand_id)
+    )
+
+    _deny_result(result, keyword="可信工厂")
+    assert impl_calls == [], "拒绝路径不得执行 IMPL"
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h1_03_missing_trust_marker_denied(env, spies, queue_sink, monkeypatch):
+    org_id = _make_org(env, "org-h1-marker")
+    brand_id = _make_brand(env, org_id, "brand-h1-marker")
+    ctx = make_tool_context(brand_ids=[brand_id])
+    stripped = replace(ctx, _trust=None)
+    impl_calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=stripped)
+
+    assert trust_level(stripped) is None
+    _deny_result(result, keyword="可信工厂")
+    assert impl_calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h1_04_forged_production_marker_cannot_bypass_factory(
+    env, spies, queue_sink, monkeypatch
+):
+    org_id = _make_org(env, "org-h1-forge")
+    brand_id = _make_brand(env, org_id, "brand-h1-forge")
+    ctx = make_tool_context(brand_ids=[brand_id])
+    forged = replace(ctx, _trust=object(), _issuer=object())
+    impl_calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=forged)
+
+    assert trust_level(forged) is None
+    _deny_result(result, keyword="可信工厂")
+    assert impl_calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    assert not hasattr(tool_context_module, "PRODUCTION_TRUST"), (
+        "生产信任标记不得作为公开构造参数暴露"
+    )
+
+
+def test_h1_05_test_trust_rejected_for_production_source(env, spies, queue_sink, monkeypatch):
+    org_id = _make_org(env, "org-h1-test-source")
+    brand_id = _make_brand(env, org_id, "brand-h1-test-source")
+    ctx = make_tool_context(brand_ids=[brand_id])
+    escalated = replace(ctx, execution_source="http")
+    impl_calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=escalated)
+
+    assert trust_level(escalated) == "test"
+    _deny_result(result, keyword="测试信任标记")
+    assert impl_calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+@pytest.mark.parametrize(
+    "field_name, value",
+    [
+        ("actor_id", "p1e10r1-forged-actor"),
+        ("allowed_brand_ids", frozenset({uuid.UUID(int=0)})),
+        ("permission_codes", frozenset({"dashboard.view"})),
+    ],
+)
+def test_h1_06_08_derive_cannot_change_identity_fields(env, field_name, value):
+    org_id = _make_org(env, "org-h1-derive-identity")
+    brand_id = _make_brand(env, org_id, "brand-h1-derive-identity")
+    base = make_tool_context(brand_ids=[brand_id])
+
+    with pytest.raises(PermissionError):
+        derive_context(base, **{field_name: value})
+
+    assert trust_level(base) == "test"
+    assert base.actor_id == "p1-10e-r1-test"
+    assert base.allowed_brand_ids == frozenset({brand_id})
+
+
+def test_h1_09_derive_cannot_extend_expiry(env):
+    org_id = _make_org(env, "org-h1-derive-expiry")
+    brand_id = _make_brand(env, org_id, "brand-h1-derive-expiry")
+    base = make_tool_context(brand_ids=[brand_id])
+
+    with pytest.raises(PermissionError):
+        derive_context(base, expires_at=base.expires_at + timedelta(hours=4))
+    with pytest.raises(PermissionError):
+        derive_context(base, authorization_timestamp=datetime.now(timezone.utc))
+
+
+def test_h1_10_derive_cannot_change_execution_source(env):
+    org_id = _make_org(env, "org-h1-derive-source")
+    brand_id = _make_brand(env, org_id, "brand-h1-derive-source")
+    base = make_tool_context(brand_ids=[brand_id])
+
+    with pytest.raises(PermissionError):
+        derive_context(base, execution_source="http")
+
+
+def test_h1_11_derive_cannot_replace_fencing_token(env):
+    org_id = _make_org(env, "org-h1-derive-fencing")
+    brand_id = _make_brand(env, org_id, "brand-h1-derive-fencing")
+    base = make_tool_context(brand_ids=[brand_id])
+
+    with pytest.raises(PermissionError):
+        derive_context(base, fencing_token="forged-token")
+    with pytest.raises(PermissionError):
+        derive_context(base, _trust=object())
+
+
+def test_h1_12_legal_run_binding_still_works(env):
+    org_id = _make_org(env, "org-h1-legal-binding")
+    brand_id = _make_brand(env, org_id, "brand-h1-legal-binding")
+    owner = _make_user(env, "owner-h1-legal-binding", org_id, org_role="org_admin")
+    http_ctx = _http_ctx(owner, org_id)
+    run_id = _make_agent_run(env, brand_id, "h1-legal-binding")
+
+    derived = derive_context(http_ctx, originating_run_id=run_id, request_id="req-h1")
+
+    assert derived.originating_run_id == run_id
+    assert derived.request_id == "req-h1"
+    assert derived.actor_id == http_ctx.actor_id
+    assert derived.permission_codes == http_ctx.permission_codes
+    assert derived.expires_at == http_ctx.expires_at
+    assert trust_level(derived) == "production"
+
+    bound = bind_execution_source(http_ctx, execution_source="orchestrator",
+                                  originating_run_id=run_id)
+    assert bound.execution_source == "orchestrator"
+    assert bound.originating_run_id == run_id
+    assert bound.expires_at == http_ctx.expires_at
+    assert trust_level(bound) == "production"
+
+    with pytest.raises(PermissionError):
+        bind_execution_source(http_ctx, execution_source="worker_api_key")
+    with pytest.raises(PermissionError):
+        bind_execution_source(make_tool_context(brand_ids=[brand_id]),
+                              execution_source="orchestrator")
+
+
+def test_h1_13_http_factory_still_creates_valid_context(env, spies, queue_sink):
+    org_id = _make_org(env, "org-h1-http")
+    brand_id = _make_brand(env, org_id, "brand-h1-http")
+    owner = _make_user(env, "owner-h1-http", org_id, org_role="org_admin")
+    ctx = _http_ctx(owner, org_id, request_id="req-h1-http")
+
+    assert trust_level(ctx) == "production"
+    assert ctx.execution_source == "http"
+    assert ctx.request_id == "req-h1-http"
+    assert ctx.is_valid_at() is True
+
+    before = _snapshot()
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=ctx)
+    assert result["ok"] is True, result
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h1_14_worker_factory_still_creates_valid_context(env, spies, queue_sink):
+    org_id = _make_org(env, "org-h1-worker")
+    brand_id = _make_brand(env, org_id, "brand-h1-worker")
+    owner = _make_user(env, "owner-h1-worker", org_id, org_role="org_admin")
+    key_id = _api_key(env, org_id, owner["user_id"], brand_id)
+    run_id = _make_agent_run(env, brand_id, "h1-worker-binding")
+    ctx = context_for_worker(
+        "api_key", key_id,
+        originating_run_id=run_id, fencing_token="h1-worker-binding",
+        job_id="h1-worker-binding",
+    )
+
+    assert trust_level(ctx) == "production"
+    assert ctx.execution_source == "worker_api_key"
+    assert ctx.originating_run_id == run_id
+    assert ctx.fencing_token == "h1-worker-binding"
+
+    before = _snapshot()
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=ctx)
+    assert result["ok"] is True, result
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h1_15_expired_context_still_fail_closed(env, spies, queue_sink, monkeypatch):
+    org_id = _make_org(env, "org-h1-expired")
+    brand_id = _make_brand(env, org_id, "brand-h1-expired")
+    owner = _make_user(env, "owner-h1-expired", org_id, org_role="org_admin")
+    http_ctx = _http_ctx(owner, org_id)
+    expired = replace(http_ctx, expires_at=datetime.now(timezone.utc) - timedelta(minutes=1))
+    impl_calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=expired)
+
+    assert trust_level(expired) == "production"
+    _deny_result(result, keyword="过期")
+    assert impl_calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h1_16_direct_impl_and_t_star_calls_still_blocked(env):
+    org_id = _make_org(env, "org-h1-bypass")
+    brand_id = _make_brand(env, org_id, "brand-h1-bypass")
+    payload = {"brand_id": str(brand_id)}
+
+    direct = tools_module.IMPL["brand_scan"](
+        payload, execution_context=make_tool_context(brand_ids=[brand_id]))
+    assert direct["ok"] is False, direct
+    assert "绕过" in direct["error"], direct
+
+    t_star = tools_module.t_brand_scan(payload)
+    assert t_star["ok"] is False, t_star
+    assert "绕过" in t_star["error"], t_star
+
+    no_context = tools_module.IMPL["brand_scan"](payload)
+    assert no_context["ok"] is False, no_context
+    assert "绕过" in no_context["error"], no_context

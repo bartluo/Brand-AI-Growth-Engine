@@ -14,7 +14,7 @@ from app.auth.tool_authorization import (
     approval_reviewer_matches,
     authorize_tool,
 )
-from app.auth.tool_context import ToolExecutionContext, derive_context
+from app.auth.tool_context import ToolExecutionContext, bind_execution_source
 from app.db.session import SessionLocal
 from app.growth.retest import create_retest_for_task
 from app.growth.tools import call_tool
@@ -42,9 +42,9 @@ def execute_task(task_id: str, *, approved: bool = False,
             raise FileNotFoundError(f"任务不存在: {task_id}")
 
         if execution_context.originating_run_id is None and task.run_id is not None:
-            execution_context = derive_context(
-                execution_context, originating_run_id=task.run_id,
-                execution_source="executor",
+            execution_context = bind_execution_source(
+                execution_context, execution_source="executor",
+                originating_run_id=task.run_id,
             )
 
         auth_payload = {"brand_id": str(task.brand_id), "task_id": str(task.id)}

@@ -16,9 +16,13 @@ from app.auth.resolver import ResolvedUser
 from app.db.session import SessionLocal
 from app.models import ApiKey, Brand, User
 
-# 生产与测试使用不同的信任标记；测试标记只由 tests/tool_context_factory.py 使用。
+# 生产信任标记 + 签发令牌都保持模块私有：业务代码无法通过公开构造参数获得生产信任。
+# 只有本模块内的服务端工厂能同时拿到标记与令牌（见 _build_context / context_for_system）。
 _PRODUCTION_TRUST = object()
-PRODUCTION_TRUST = _PRODUCTION_TRUST
+_ISSUER_TOKEN = object()
+# 未经过任何工厂的默认值：授权服务一律拒绝。
+_UNTRUSTED_TRUST = object()
+# 测试信任标记只由 tests/tool_context_factory.py 使用；生产环境无条件拒绝。
 TEST_TRUST = object()
 
 HTTP_CONTEXT_TTL_SECONDS = 300
@@ -58,7 +62,9 @@ class ToolExecutionContext:
     request_id: str | None = None
     job_id: str | None = None
     is_super_admin: bool = False
-    _trust: object = field(default=_PRODUCTION_TRUST, repr=False, compare=False)
+    # 信任标记与签发令牌没有生产默认值：直接实例化的上下文一律不可信。
+    _trust: object = field(default=_UNTRUSTED_TRUST, repr=False, compare=False)
+    _issuer: object | None = field(default=None, repr=False, compare=False)
 
     def is_valid_at(self, now: datetime | None = None) -> bool:
         moment = now or datetime.now(timezone.utc)
@@ -80,7 +86,9 @@ class ToolExecutionContext:
                          fencing_token: str | None = None,
                          job_id: str | None = None,
                          request_id: str | None = None) -> "ToolExecutionContext":
-        """派生同主体的 run/job 绑定上下文，保留原始身份与信任标记。"""
+        """受控的 run/job 绑定：只允许生产上下文，且不得改动身份、来源与有效期。"""
+        if trust_level(self) != "production":
+            raise PermissionError("只有服务端工厂签发的生产上下文才能绑定 run/fencing token")
         return replace(
             self,
             originating_run_id=uuid.UUID(str(run_id)),
@@ -88,6 +96,23 @@ class ToolExecutionContext:
             job_id=job_id,
             request_id=request_id or self.request_id,
         )
+
+
+def trust_level(context: object) -> str | None:
+    """授权服务唯一信任判据：'production' / 'test' / None。
+
+    生产信任必须同时具备私有标记与私有签发令牌，即必须由本模块的服务端工厂创建；
+    直接实例化、错误参数、伪造标记都返回 None。
+    """
+    if not isinstance(context, ToolExecutionContext):
+        return None
+    marker = getattr(context, "_trust", None)
+    issuer = getattr(context, "_issuer", None)
+    if marker is _PRODUCTION_TRUST and issuer is _ISSUER_TOKEN:
+        return "production"
+    if marker is TEST_TRUST:
+        return "test"
+    return None
 
 
 def _as_uuid(value: object) -> uuid.UUID | None:
@@ -200,6 +225,8 @@ def _build_context(snapshot: PrincipalSnapshot, *, actor_type: str,
         request_id=request_id,
         job_id=job_id,
         is_super_admin=snapshot.is_super_admin,
+        _trust=_PRODUCTION_TRUST,
+        _issuer=_ISSUER_TOKEN,
     )
 
 
@@ -268,15 +295,68 @@ def context_for_system() -> ToolExecutionContext:
         execution_source="worker_system",
         authorization_timestamp=issued,
         expires_at=issued + timedelta(seconds=WORKER_CONTEXT_TTL_SECONDS),
+        _trust=_PRODUCTION_TRUST,
+        _issuer=_ISSUER_TOKEN,
     )
 
 
+# 普通派生只允许绑定执行位置信息；身份、权限、品牌、组织、信任、有效期、来源、
+# fencing token 一律不可通过 derive_context 修改。
+_DERIVABLE_FIELDS = frozenset({"originating_run_id", "request_id", "job_id"})
+
+# 受控来源切换白名单：仅覆盖真实调用链（HTTP/Worker 入口 → orchestrator → executor）。
+_SOURCE_TRANSITIONS = frozenset({
+    ("http", "orchestrator"),
+    ("http", "executor"),
+    ("worker_user", "orchestrator"),
+    ("worker_user", "executor"),
+    ("worker_api_key", "orchestrator"),
+    ("worker_api_key", "executor"),
+    ("orchestrator", "executor"),
+})
+
+
 def derive_context(base: ToolExecutionContext, **changes) -> ToolExecutionContext:
-    """从已可信上下文派生子执行上下文，禁止修改信任标记和身份核心字段。"""
-    forbidden = {
-        "actor_type", "actor_id", "auth_type", "api_key_id", "org_id",
-        "allowed_brand_ids", "permission_codes", "is_super_admin", "_trust",
-    }
-    if forbidden.intersection(changes):
-        raise PermissionError("禁止派生上下文时覆盖可信身份字段")
+    """从可信上下文派生执行位置信息，字段严格 allowlist，其余字段不可修改。"""
+    if trust_level(base) is None:
+        raise PermissionError("不可从非可信上下文派生执行上下文")
+    forbidden = sorted(set(changes) - _DERIVABLE_FIELDS)
+    if forbidden:
+        raise PermissionError(
+            "禁止派生上下文时覆盖字段: " + ", ".join(forbidden)
+        )
+    if "originating_run_id" in changes:
+        run_id = _as_uuid(changes["originating_run_id"])
+        if run_id is None:
+            raise PermissionError("originating_run_id 缺失或非法 UUID")
+        if base.originating_run_id is not None and base.originating_run_id != run_id:
+            raise PermissionError("禁止改绑已存在的 originating_run_id")
+        changes["originating_run_id"] = run_id
+    # 有效期、授权时间、来源、fencing token 与身份字段原样保留，派生不会延长 TTL。
+    return replace(base, **changes)
+
+
+def bind_execution_source(base: ToolExecutionContext, *,
+                          execution_source: str,
+                          originating_run_id: uuid.UUID | str | None = None
+                          ) -> ToolExecutionContext:
+    """受控执行来源绑定：只允许生产上下文按既定调用链切换来源并绑定 run。
+
+    条件：上下文必须由服务端工厂签发、来源切换在白名单内、不得延长有效期、
+    不得修改身份/权限/品牌/组织/fencing token。
+    """
+    if trust_level(base) != "production":
+        raise PermissionError("只有服务端工厂签发的生产上下文才能绑定执行来源")
+    if (base.execution_source, execution_source) not in _SOURCE_TRANSITIONS:
+        raise PermissionError(
+            f"非法的执行来源切换 {base.execution_source} -> {execution_source}"
+        )
+    changes: dict[str, object] = {"execution_source": execution_source}
+    if originating_run_id is not None:
+        run_id = _as_uuid(originating_run_id)
+        if run_id is None:
+            raise PermissionError("originating_run_id 缺失或非法 UUID")
+        if base.originating_run_id is not None and base.originating_run_id != run_id:
+            raise PermissionError("禁止改绑已存在的 originating_run_id")
+        changes["originating_run_id"] = run_id
     return replace(base, **changes)

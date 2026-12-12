@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.auth.tool_context import ToolExecutionContext, derive_context
+from app.auth.tool_context import ToolExecutionContext, bind_execution_source
 from app.db.session import SessionLocal
 from app.growth.tools import TOOL_SPECS, call_tool
 from app.models import AgentRun, TaskLog
@@ -52,9 +52,9 @@ def run_agent(run_id: str, execution_context: ToolExecutionContext | None = None
                 and execution_context.originating_run_id != run.id):
             raise PermissionError("ToolExecutionContext 绑定的 run 与当前 AgentRun 不一致")
         if execution_context.originating_run_id is None:
-            execution_context = derive_context(
-                execution_context, originating_run_id=run.id,
-                execution_source="orchestrator",
+            execution_context = bind_execution_source(
+                execution_context, execution_source="orchestrator",
+                originating_run_id=run.id,
             )
         run.status = "running"
         run.started_at = datetime.now(timezone.utc)
