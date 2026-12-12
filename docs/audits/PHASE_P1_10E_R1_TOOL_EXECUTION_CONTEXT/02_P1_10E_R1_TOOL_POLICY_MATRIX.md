@@ -1,9 +1,9 @@
 # 02 P1-10E-R1 Tool Policy Matrix
 
 - 授权基线 SHA：`80578ee825c8a08ccc118a3bd4ef597a58876296`
-- 实施提交 SHA：待首轮提交后回填
+- 实施提交 SHA：`03bfbc9b043dfb3787df9b516f886b62a0a27975` / `d6088bb0ddfe1d3df5ec196ab9584b40c346d06f` / `f9d22b0fc40e8d339172ed997b426aee97c5713b`（行号以 `f9d22b0` 为准）
 - 权限码来源：`backend/alembic/versions/0011_rbac_complete.py`、`backend/alembic/versions/0012_api_key_scoping_audit_context.py`
-- 代码定义：`TOOL_PERMISSIONS`（`backend/app/auth/tool_authorization.py:43`），`TOOL_POLICIES`（`backend/app/auth/tool_authorization.py:106`）
+- 代码定义：`TOOL_PERMISSIONS`（`backend/app/auth/tool_authorization.py:49`），`TOOL_POLICIES`（`backend/app/auth/tool_authorization.py:112`）
 
 全部 17 个工具均使用现有权限码，未发明新权限码，未使用通配权限。所有策略的 `allowed_execution_sources` 均为生产 sources `{http, orchestrator, executor, worker_user, worker_api_key}` 加测试 source `{test}`（`backend/app/auth/tool_authorization.py:37`）。
 
@@ -29,10 +29,10 @@
 
 ## 资源品牌解析证据
 
-- `authority_source`：按 `AuthoritySource.source_id` 查询真实 `brand_id`（`backend/app/auth/tool_authorization.py:241`）。
-- `growth_retest`：按 `retest_id` 查询 `GrowthRetest.brand_id`，`brand_source="resource"`（`backend/app/auth/tool_authorization.py:128`）。
-- `content_topic` / `content_asset`：分别按 `topic_id` / `asset_id` 查询真实品牌。
-- `growth_task`：按 `task_id` 查询任务品牌并保留真实审批检查（`backend/app/auth/tool_authorization.py:263`）；审核主体由认证身份写入 reviewer（`backend/app/routers/growth.py:223-245`）。
+- `authority_source`：按 `AuthoritySource.source_id` 查询真实 `brand_id`（`backend/app/auth/tool_authorization.py:258`）。
+- `growth_retest`：按 `retest_id` 查询 `GrowthRetest.brand_id`，`brand_source="resource"`（`backend/app/auth/tool_authorization.py:134`、`:266`）。
+- `content_topic` / `content_asset`：分别按 `topic_id` / `asset_id` 查询真实品牌；主键非法 UUID 直接拒绝，不触达数据库（`backend/app/auth/tool_authorization.py:248`）。
+- `growth_task`：按 `task_id` 查询任务品牌并保留真实审批检查（`backend/app/auth/tool_authorization.py:290`）；是否必须审批以任务行 `requires_approval` 与 `APPROVAL_REQUIRED_ACTIONS` 共同决定，`payload.approved` 不参与；审核主体由认证身份写入 reviewer（`backend/app/routers/growth.py:227-245`）。
 - `knowledge_search`：在 embedding 前检查是否存在 `KnowledgeChunk.brand_id == target_brand` 但 `KnowledgeDocument.brand_id != target_brand` 的跨品牌块，存在即拒绝。
 
 ## 未获策略而 fail-closed 的工具

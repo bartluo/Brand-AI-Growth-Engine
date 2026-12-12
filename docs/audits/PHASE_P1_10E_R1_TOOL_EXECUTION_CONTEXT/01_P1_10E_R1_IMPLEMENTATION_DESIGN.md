@@ -2,7 +2,8 @@
 
 - 授权阶段：`PHASE P1-10E-R1`
 - 授权基线 SHA：`80578ee825c8a08ccc118a3bd4ef597a58876296`
-- 实施提交 SHA：待首轮提交后回填
+- 实施提交 SHA：`03bfbc9b043dfb3787df9b516f886b62a0a27975`（实现）、`d6088bb0ddfe1d3df5ec196ab9584b40c346d06f`（CI 回归修复）、`f9d22b0fc40e8d339172ed997b426aee97c5713b`（拒绝语义断言对齐）
+- 本文件行号以 `f9d22b0` 源码为准
 - 范围：仅建立可信身份来源 → `ToolExecutionContext` → 统一授权服务 → `call_tool` 授权门 → `IMPL` 执行的闭环；不启动 R2/R3/R4。
 
 ## 1. 设计结论
@@ -15,7 +16,7 @@
    - Worker user/api_key：`context_for_worker`（`backend/app/auth/tool_context.py:232`）
    - system：`context_for_system`（`backend/app/auth/tool_context.py:257`），空品牌/空权限，默认拒绝
    - 派生：`derive_context`（`backend/app/auth/tool_context.py:274`）
-3. 统一授权服务 `authorize_tool`（`backend/app/auth/tool_authorization.py:286`）在任何 `IMPL[name](payload)` 之前执行（`backend/app/growth/tools.py:450`）；任何检查异常均 fail-closed。
+3. 统一授权服务 `authorize_tool`（`backend/app/auth/tool_authorization.py:316`）在任何 `IMPL[name](payload)` 之前执行（`backend/app/growth/tools.py:450`）；任何检查异常均 fail-closed。审批策略：`requires_approval` 工具按真实任务行判定，`APPROVAL_REQUIRED_ACTIONS`（`backend/app/auth/tool_authorization.py:44`）与执行器共用同一集合。
 4. `call_tool`（`backend/app/growth/tools.py:438`）要求显式 `execution_context`；缺少上下文直接拒绝。
 5. 所有 `IMPL` 条目通过 `_guarded_impl`（`backend/app/growth/tools.py:399`）包装，并由 `ContextVar` `_IN_AUTHORIZED_DISPATCH`（`backend/app/growth/tools.py:394`）限制为只能由 `call_tool` 调用；直接调用 `t_*` 或 `IMPL` 会失败。
 
@@ -44,7 +45,7 @@
 
 ## 3. Fail-closed 边界
 
-授权服务在以下任一情况拒绝且不调用实现：上下文缺失、信任标记错误、过期、source 不在白名单、system 主体、payload 注入身份字段、主体在 DB 中失效、组织不匹配、品牌越界、权限码缺失、资源品牌未知/不一致、run/job fencing 缺失或不匹配、审批主体不匹配。审计记录由 `audit_authorization`（`backend/app/auth/tool_authorization.py:133`）统一输出，logger 为 `auth.tool.authorization`。审核接口的 `reviewer` 由认证身份覆盖请求体（`backend/app/routers/growth.py:223-245`），不能通过 payload 指定执行主体。
+授权服务在以下任一情况拒绝且不调用实现：上下文缺失、信任标记错误、过期、source 不在白名单、system 主体、payload 注入身份字段、主体在 DB 中失效、组织不匹配、品牌越界、权限码缺失、资源品牌未知/不一致、run/job fencing 缺失或不匹配、审批主体不匹配。审计记录由 `audit_authorization`（`backend/app/auth/tool_authorization.py:139`）统一输出，拒绝以 WARNING、允许以 INFO 记录，logger 为 `auth.tool.authorization`。审核接口的 `reviewer` 由认证身份覆盖请求体（`backend/app/routers/growth.py:227-245`），不能通过 payload 指定执行主体。
 
 ## 4. 本轮明确未做的事
 

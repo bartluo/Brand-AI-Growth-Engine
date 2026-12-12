@@ -1,7 +1,7 @@
 # 04 P1-10E-R1 Security Test Report
 
 - 授权基线 SHA：`80578ee825c8a08ccc118a3bd4ef597a58876296`
-- 实施提交 SHA：待首轮提交后回填
+- 实施提交 SHA：`03bfbc9b043dfb3787df9b516f886b62a0a27975` / `d6088bb0ddfe1d3df5ec196ab9584b40c346d06f` / `f9d22b0fc40e8d339172ed997b426aee97c5713b`（行号以 `f9d22b0` 为准）
 - 专项测试文件：`backend/tests/test_p1_10e_r1_tool_execution_context.py`
 - 测试上下文工厂：`backend/tests/tool_context_factory.py`（仅测试使用，生产代码不引用）
 
@@ -52,11 +52,32 @@
 - `pytest --collect-only tests/test_p1_10e_r1_tool_execution_context.py`：24 项收集成功
 - `call_tool` 缺 context / 直接 `t_*` / 直接 `IMPL` 的本地无 DB 冒烟验证：均结构化拒绝
 
-## 4. CI 执行状态
+## 4. CI 执行状态（通过）
 
-待首轮提交推送后回填：Run ID、URL、head_sha、Job 结果。
+- Run ID：`48971536266`
+- URL：https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/48971536266
+- head_sha：`f9d22b0fc40e8d339172ed997b426aee97c5713b`
+- 结论：`success`；Job 结果：Backend Tests (pytest) success、Database Migrations (Alembic + pgvector) success、Frontend Checks (tsc + Next build) success
+- 全量后端：`516 passed, 60 warnings in 159.04s`
+- 专项 `tests/test_p1_10e_r1_tool_execution_context.py`：24 项全部通过（JUnit `pytest-report.xml` 中 classname `tests.test_p1_10e_r1_tool_execution_context` 计数 24，0 failure）
+
+CI 过程中修复的本阶段问题（首轮 Run `48965669854` 失败 13 项 → 第二轮 Run `48971000538` 失败 2 项 → 第三轮通过）：
+
+1. 执行器授权拒绝改为历史 blocked 语义（`executor.py:51-60`），不再抛 `PermissionError`，不产生外部副作用。
+2. `task_execute` 审批改为按任务行 `requires_approval` / `APPROVAL_REQUIRED_ACTIONS` 判定（`tool_authorization.py:400-422`）。
+3. 资源主键预校验 UUID（`tool_authorization.py:248`），非法值明确拒绝而非触发 `DataError`。
+4. 拒绝审计日志升级为 WARNING（`tool_authorization.py:139-145`），满足历史 T06 捕获要求。
+5. 队列 system 主体拒绝前移到实体读取之前（`queue.py:724-726`）。
+6. `validate_production` 增加空 `QUEUE_JOB_SIGNING_SECRET` fail-closed（`config.py:121-123`）。
+7. 专项 test_08 / test_15 断言与本轮拒绝语义对齐（撤销拒绝文案、blocked + 仅允许拒绝审计日志写入）。
 
 ## 5. 历史回归
 
 - `test_p1_08_growth_approval_tenant_isolation.py` T2 增加断言：审核请求体中的 `reviewer` 不能覆盖认证主体；成功审核后 reviewer 必须为 `user:<user_id>`。
-- 待 CI 回填：P1-10B、P1-10D、P1-10E/F、P1-07、P1 tenant、P1-08、growth priority、M13、Stage16.1 系列、risk BE1、P0 closure 等结果。
+- CI Run `48971536266` 中以下历史安全回归全部通过（JUnit 计数，0 failure）：
+  - `test_p1_05_attack_surface` 6、`test_p1_07_rbac_brand_membership_isolation` 10、`test_p1_08_growth_approval_tenant_isolation` 12
+  - `test_p1_10b_agent_tool_brand_isolation` 24、`test_p1_10d_content_generate_brand_isolation` 11、`test_p1_10e_api_key_brand_ownership` 15
+  - `test_p1_tenant_isolation` 22、`test_growth_priority` 6、`test_m13_growth` 19
+  - `test_stage16_1_*` 合计 50（bidirectional_auth 15、api_key_security 13、audit_identity 4、auth_unification 3、brandout_scope 2、endpoint_permissions 5、startup_policy 8）
+  - `test_p0_security_closure` 24、`test_risk_be1_primary_role_fix` 12、`test_risk_be1_role_demotion` 2
+- `test_stage16_1_startup_policy` 由 6 项增至 8 项：新增空密钥与复用 JWT 密钥两条 fail-closed 用例。

@@ -1,7 +1,7 @@
 # 05 P1-10E-R1 Implementation Report
 
 - 授权基线 SHA：`80578ee825c8a08ccc118a3bd4ef597a58876296`
-- 实施提交 SHA：待首轮提交后回填
+- 实施提交 SHA：`03bfbc9b043dfb3787df9b516f886b62a0a27975`（实现）、`d6088bb0ddfe1d3df5ec196ab9584b40c346d06f`（CI 回归修复）、`f9d22b0fc40e8d339172ed997b426aee97c5713b`（拒绝语义断言对齐）
 
 ## 1. 修改文件
 
@@ -36,6 +36,8 @@
 5. Worker 恢复 user/api_key 原始主体，system 默认拒绝；队列参数引入独立 HMAC 签名、TTL 与 fencing；Worker 执行前原子轮换 fencing token，同一签名任务重放被拒绝。
 6. API Key 与用户的状态/权限在每次工具调用前重新从数据库验证。
 7. 审批审核接口以认证身份覆盖请求体 `reviewer`，防止通过 payload 指定执行主体。
+8. `validate_production` 对空 `QUEUE_JOB_SIGNING_SECRET` 亦 fail-closed（`backend/app/core/config.py:121-123`）。
+9. 执行器授权拒绝采用历史 blocked 语义：任务置 `blocked` 并写 `authorization_denied`，不进入 running、不调用工具（`backend/app/growth/executor.py:51-60`）。
 
 ## 3. 未采用的风险规避方案
 
@@ -53,9 +55,12 @@
 - `pytest --collect-only -q`（全后端）：收集成功（无 collection error）。
 - 无 DB 冒烟：缺 context、直接 `t_*`、直接 `IMPL` 均返回结构化拒绝。
 
-未完成（本地环境阻塞）：
-- 专项 / 历史 / 全量后端 pytest（PostgreSQL 127.0.0.1:5434 拒绝连接；Docker daemon 不可用）。
-- 前端 `npm test:unit` / `npm run build`（PATH 中无 npm/node）。
-- `alembic check`（需要数据库连接）。
+未完成（本地环境阻塞，已由 CI 覆盖）：
+- 专项 / 历史 / 全量后端 pytest 本地无法执行（PostgreSQL 127.0.0.1:5434 拒绝连接；Docker daemon 不可用）。
+- 前端 `npm test:unit` / `npm run build` 本地无 npm/node。
+- `alembic check` 本地无数据库。
 
-待 CI 回填：测试结果、前端检查、迁移检查、CI Run ID/URL/head_sha/Job 结果。
+CI 回填（Run `48971536266`，head_sha `f9d22b0fc40e8d339172ed997b426aee97c5713b`，结论 success）：
+- Backend Tests (pytest)：`516 passed`，含专项 24 项、全部历史安全回归。
+- Database Migrations (Alembic + pgvector)：单 head、fresh upgrade、幂等重跑均通过。
+- Frontend Checks (tsc + Next build)：通过。
