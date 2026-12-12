@@ -146,12 +146,13 @@ def _verify_claim_fields(proof: object) -> None:
         raise PermissionError("Worker Claim 证明已过期")
 
 
-def _load_state(db, proof: WorkerClaimProof) -> dict:
+def _load_state(db, proof: WorkerClaimProof, *, for_update: bool = True) -> dict:
     from app.models import AgentRun
 
-    run = db.execute(
-        select(AgentRun).where(AgentRun.id == proof.run_id).with_for_update()
-    ).scalar_one_or_none()
+    stmt = select(AgentRun).where(AgentRun.id == proof.run_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    run = db.execute(stmt).scalar_one_or_none()
     if run is None:
         raise PermissionError("Worker Claim 绑定的 AgentRun 不存在")
     results = dict(run.results or {})
@@ -188,6 +189,20 @@ def load_claim_state(proof: object, *, db=None) -> dict:
 def validate_worker_claim(proof: object, *, db=None) -> dict:
     """授权服务使用的公开验证入口；任何不一致都抛 PermissionError。"""
     return load_claim_state(proof, db=db)
+
+
+def verify_claim_proof(proof: object) -> None:
+    """只验证 HMAC、有效期和不可伪造字段；不查询数据库。"""
+    _verify_claim_fields(proof)
+
+
+def assert_claim_current(proof: object, *, db=None) -> dict:
+    """执行期轻量校验：HMAC/TTL + 当前数据库 claim，不加行锁。"""
+    _verify_claim_fields(proof)
+    if db is not None:
+        return _load_state(db, proof, for_update=False)  # type: ignore[arg-type]
+    with SessionLocal() as session:
+        return _load_state(session, proof, for_update=False)  # type: ignore[arg-type]
 
 
 def new_worker_claim_receipt(*, run_id: object, job_id: object, claim_token: object,

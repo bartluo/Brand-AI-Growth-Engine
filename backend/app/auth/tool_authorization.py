@@ -72,7 +72,7 @@ _UNTRUSTED_PAYLOAD_KEYS = frozenset({
     "auth_type", "api_key_id", "org_id", "allowed_brand_ids", "brand_ids",
     "permission_codes", "is_super_admin", "delegated_by", "fencing_token",
     "authorization_timestamp", "expires_at", "originating_run_id", "request_id",
-    "job_id", "worker_claim", "_trust", "_issuer",
+    "job_id", "worker_claim", "invocation_id", "_trust", "_issuer",
 })
 
 

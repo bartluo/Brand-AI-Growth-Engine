@@ -17,6 +17,7 @@ from sqlalchemy import select
 
 from app.auth.tool_authorization import authorize_tool
 from app.auth.tool_context import ToolExecutionContext
+from app.auth import invocation_lease
 from app.audits.pipeline import run_audit
 from app.ai_visibility.pipeline import run_ai_test
 from app.authority.checker import check_source
@@ -440,6 +441,7 @@ def call_tool(
     payload: dict,
     *,
     execution_context: ToolExecutionContext | None = None,
+    invocation_id: uuid.UUID | str | None = None,
 ) -> dict:
     """统一工具执行入口：授权通过后才能调用 IMPL。"""
     if name not in TOOL_SPECS:
@@ -454,12 +456,30 @@ def call_tool(
     error = _validate(name, payload)
     if error:
         return _fail(name, error)
-    token = _IN_AUTHORIZED_DISPATCH.set(True)
+
+    lease: invocation_lease.InvocationLease | None = None
+    result: dict | None = None
     try:
-        if name == "task_execute":
-            return IMPL[name](payload, execution_context=execution_context)
-        return IMPL[name](payload, execution_context=execution_context)
+        lease = invocation_lease.activate_invocation(
+            execution_context,
+            tool=name,
+            invocation_id=invocation_id,
+            brand_id=decision.brand_id,
+        )
+        with invocation_lease.invocation_scope(lease):
+            invocation_lease.checkpoint_invocation(lease)
+            token = _IN_AUTHORIZED_DISPATCH.set(True)
+            try:
+                result = IMPL[name](payload, execution_context=execution_context)
+            finally:
+                _IN_AUTHORIZED_DISPATCH.reset(token)
+        return result
     except Exception as exc:  # 工具异常不外泄堆栈，统一结构化
-        return _fail(name, f"{exc.__class__.__name__}: {str(exc)[:200]}")
+        result = _fail(name, f"{exc.__class__.__name__}: {str(exc)[:200]}")
+        return result
     finally:
-        _IN_AUTHORIZED_DISPATCH.reset(token)
+        if lease is not None:
+            invocation_lease.release_invocation(
+                lease,
+                outcome="completed" if result is not None and result.get("ok") else "failed",
+            )

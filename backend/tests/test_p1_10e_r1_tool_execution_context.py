@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, replace
@@ -39,6 +40,7 @@ from app.auth.tool_context import (
     trust_level,
 )
 import app.auth.worker_claim as worker_claim_module
+from app.auth import invocation_lease as lease_module
 from app.auth.worker_claim import WorkerClaimProof
 from app.content_factory import pipeline as content_pipeline
 from app.core.config import settings
@@ -2087,3 +2089,446 @@ def test_h3_24_expired_queued_job_does_not_issue_claim(env, spies, queue_sink, a
     with pytest.raises(PermissionError, match="任务已过期"):
         queue_module._verify_job_signature(params, "run_growth_agent")
     assert agent_spy == []
+
+
+# --------------------------------------------------------------------------- #
+# P1-10E-R1-H4：Authorization-to-Execution TOCTOU / Invocation Lease
+# --------------------------------------------------------------------------- #
+def _run_results(run_id: uuid.UUID) -> dict:
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        assert run is not None
+        return dict(run.results or {})
+
+
+def _active_invocation(run_id: uuid.UUID) -> dict | None:
+    return _run_results(run_id).get("active_invocation")
+
+
+def _invocation_history(run_id: uuid.UUID) -> list[dict]:
+    return list(_run_results(run_id).get("invocation_history") or [])
+
+
+def _assert_no_valid_lease(run_id: uuid.UUID) -> None:
+    active = _active_invocation(run_id)
+    assert active is None or active.get("status") != "running", active
+    assert not [item for item in _invocation_history(run_id)
+                if item.get("status") == "running"], _invocation_history(run_id)
+
+
+def _rotate_claim_for_run(env: dict, data: dict) -> dict:
+    """模拟新 job 重新排队后由另一个 Worker 完成真实 claim 轮换。"""
+    next_job = f"{data['job_id']}-rotated-{uuid.uuid4().hex[:8]}"
+    # 模拟另一个 Worker 进程：先重置排队 token，再走真实领取函数。
+    # 当前测试线程可能处于旧 invocation guard 中，需显式隔离该跨 Worker 提交。
+    with lease_module.suspended_invocation_guard():
+        with SessionLocal() as db:
+            run = db.get(AgentRun, data["run_id"])
+            assert run is not None
+            results = dict(run.results or {})
+            results["fencing_token"] = next_job
+            run.results = results
+            flag_modified(run, "results")
+            db.commit()
+    proof = _issue_worker_claim_proof(
+        data["run_id"], next_job,
+        subject_type=data["subject_type"], subject_id=data["subject_id"],
+        source=data["claim_source"],
+    )
+    return {
+        "job_id": next_job,
+        "proof": proof,
+        "ctx": context_for_worker(proof),
+    }
+
+
+def _topic_count(brand_id: uuid.UUID) -> int:
+    with SessionLocal() as db:
+        return int(db.execute(
+            select(func.count()).select_from(ContentTopic).where(ContentTopic.brand_id == brand_id)
+        ).scalar_one())
+
+
+def _install_commit_probe(monkeypatch, env: dict, brand_id: uuid.UUID, calls: list,
+                          *, before_write=None) -> None:
+    """IMPL 内尝试一次受保护的 ContentTopic DB 写入；用于验证提交保护。"""
+    def _spy(payload: dict, *, execution_context=None) -> dict:
+        calls.append(payload)
+        if before_write is not None:
+            before_write()
+        topic_id = uuid.uuid4()
+        env["topics"].append(topic_id)
+        with SessionLocal() as db:
+            db.add(ContentTopic(
+                id=topic_id,
+                brand_id=brand_id,
+                title=f"{PREFIX} h4 commit probe",
+                content_type="blog",
+                target_audience="p1e10r1-h4",
+                target_question="p1e10r1-h4 question",
+                search_intent="informational",
+                keywords=[],
+                outline=[],
+                expected_effect="p1e10r1-h4",
+                status="planned",
+            ))
+            db.commit()
+        return {"ok": True, "tool": "brand_scan", "data": {"probe": True}, "error": None}
+
+    monkeypatch.setitem(tools_module.IMPL, "brand_scan", _spy)
+
+
+def test_h4_01_authorize_then_claim_rotation_blocks_before_impl(
+    env, spies, queue_sink, monkeypatch
+):
+    data = _h3_setup(env, "h4-01-auth-rotate-before-impl")
+    calls = _impl_spy(monkeypatch)
+    authorized = threading.Event()
+    resume = threading.Event()
+    original = lease_module.activate_invocation
+
+    def _paused(*args, **kwargs):
+        authorized.set()
+        assert resume.wait(10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lease_module, "activate_invocation", _paused)
+    before = _snapshot()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            call_tool, "brand_scan", {"brand_id": str(data["brand_id"])},
+            execution_context=data["ctx"],
+        )
+        assert authorized.wait(10)
+        _rotate_claim_for_run(env, data)
+        resume.set()
+        result = future.result(timeout=10)
+
+    _deny_result(result, keyword="claim")
+    assert calls == [], "授权后、IMPL 前 claim 轮换必须阻止 IMPL 启动"
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    _assert_no_valid_lease(data["run_id"])
+
+
+def test_h4_02_stale_claim_cannot_start_new_invocation(
+    env, spies, queue_sink, monkeypatch
+):
+    data = _h3_setup(env, "h4-02-stale-claim")
+    _rotate_claim_for_run(env, data)
+    calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+    result = call_tool(
+        "brand_scan", {"brand_id": str(data["brand_id"])},
+        execution_context=data["ctx"],
+    )
+    _deny_result(result, keyword="claim")
+    assert calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    _assert_no_valid_lease(data["run_id"])
+
+
+def test_h4_03_claim_rotation_during_invocation_blocks_db_commit(
+    env, spies, queue_sink, monkeypatch
+):
+    data = _h3_setup(env, "h4-03-rotate-during-invocation")
+    calls = []
+    before = _snapshot()
+    topic_before = _topic_count(data["brand_id"])
+    _install_commit_probe(
+        monkeypatch, env, data["brand_id"], calls,
+        before_write=lambda: _rotate_claim_for_run(env, data),
+    )
+    result = call_tool(
+        "brand_scan", {"brand_id": str(data["brand_id"])},
+        execution_context=data["ctx"],
+    )
+    _deny_result(result, keyword="claim")
+    assert len(calls) == 1, "IMPL 已启动；需在受保护提交处拒绝"
+    assert _topic_count(data["brand_id"]) == topic_before
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    _assert_no_valid_lease(data["run_id"])
+    assert any(item.get("reason") == "claim_rotated" for item in _invocation_history(data["run_id"]))
+
+
+def test_h4_04_api_key_revoked_during_invocation_blocks_db_commit(
+    env, spies, queue_sink, monkeypatch
+):
+    data = _h3_setup(env, "h4-04-key-revoked", source="api_key")
+    calls = []
+
+    def _revoke():
+        with SessionLocal() as db:
+            revoke_api_key(db, data["key_id"])
+            db.commit()
+
+    before = _snapshot()
+    topic_before = _topic_count(data["brand_id"])
+    _install_commit_probe(
+        monkeypatch, env, data["brand_id"], calls, before_write=_revoke,
+    )
+    result = call_tool(
+        "brand_scan", {"brand_id": str(data["brand_id"])},
+        execution_context=data["ctx"],
+    )
+    _deny_result(result, keyword="API Key")
+    assert len(calls) == 1
+    assert _topic_count(data["brand_id"]) == topic_before
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    _assert_no_valid_lease(data["run_id"])
+
+
+def test_h4_05_expired_claim_blocks_db_commit(env, spies, queue_sink, monkeypatch):
+    monkeypatch.setattr(worker_claim_module, "WORKER_CLAIM_TTL_SECONDS", 2)
+    data = _h3_setup(env, "h4-05-claim-expired")
+    calls = []
+    before = _snapshot()
+    topic_before = _topic_count(data["brand_id"])
+    _install_commit_probe(
+        monkeypatch, env, data["brand_id"], calls,
+        before_write=lambda: time.sleep(2.2),
+    )
+    result = call_tool(
+        "brand_scan", {"brand_id": str(data["brand_id"])},
+        execution_context=data["ctx"],
+    )
+    _deny_result(result, keyword="过期")
+    assert len(calls) == 1
+    assert _topic_count(data["brand_id"]) == topic_before
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    _assert_no_valid_lease(data["run_id"])
+
+
+def test_h4_06_completed_invocation_releases_lease(env, monkeypatch):
+    data = _h3_setup(env, "h4-06-complete")
+    calls = _impl_spy(monkeypatch)
+    result = call_tool(
+        "brand_scan", {"brand_id": str(data["brand_id"])},
+        execution_context=data["ctx"],
+    )
+    assert result["ok"] is True, result
+    assert len(calls) == 1
+    assert _active_invocation(data["run_id"]) is None
+    history = _invocation_history(data["run_id"])
+    assert history and history[-1]["status"] == "completed"
+    assert history[-1]["tool_name"] == "brand_scan"
+    assert history[-1]["claim_token"] == data["ctx"].fencing_token
+
+
+def test_h4_07_failed_invocation_releases_lease(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "h4-07-failed")
+    calls = []
+
+    def _boom(payload: dict, *, execution_context=None) -> dict:
+        calls.append(payload)
+        raise RuntimeError("h4 impl failure")
+
+    monkeypatch.setitem(tools_module.IMPL, "brand_scan", _boom)
+    before = _snapshot()
+    result = call_tool(
+        "brand_scan", {"brand_id": str(data["brand_id"])},
+        execution_context=data["ctx"],
+    )
+    _deny_result(result, keyword="RuntimeError")
+    assert len(calls) == 1
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    assert _active_invocation(data["run_id"]) is None
+    history = _invocation_history(data["run_id"])
+    assert history and history[-1]["status"] == "failed"
+
+
+def test_h4_08_expired_lease_after_crash_is_reclaimed(env, monkeypatch):
+    data = _h3_setup(env, "h4-08-crash-recovery")
+    stale_id = str(uuid.uuid4())
+    with SessionLocal() as db:
+        run = db.get(AgentRun, data["run_id"])
+        assert run is not None
+        results = dict(run.results or {})
+        results["active_invocation"] = {
+            "invocation_id": stale_id,
+            "run_id": str(data["run_id"]),
+            "claim_token": data["ctx"].fencing_token,
+            "job_id": data["job_id"],
+            "tool_name": "brand_scan",
+            "actor_type": data["ctx"].actor_type,
+            "actor_id": data["ctx"].actor_id or "",
+            "auth_type": data["ctx"].auth_type,
+            "api_key_id": "",
+            "issued_at": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+            "expires_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+            "status": "running",
+        }
+        run.results = results
+        flag_modified(run, "results")
+        db.commit()
+    calls = _impl_spy(monkeypatch)
+    result = call_tool(
+        "brand_scan", {"brand_id": str(data["brand_id"])},
+        execution_context=data["ctx"],
+    )
+    assert result["ok"] is True, result
+    assert len(calls) == 1
+    history = _invocation_history(data["run_id"])
+    assert [item for item in history if item.get("invocation_id") == stale_id
+            and item.get("status") == "expired"]
+    assert _active_invocation(data["run_id"]) is None
+
+
+def test_h4_09_same_worker_concurrent_invocations_only_one_wins(env, monkeypatch):
+    data = _h3_setup(env, "h4-09-same-worker-concurrency")
+    entered = threading.Event()
+    release = threading.Event()
+    second_activation = threading.Event()
+    activation_count = 0
+    activation_lock = threading.Lock()
+    calls = []
+    original = lease_module.activate_invocation
+
+    def _counted(*args, **kwargs):
+        nonlocal activation_count
+        with activation_lock:
+            activation_count += 1
+            if activation_count == 2:
+                second_activation.set()
+        return original(*args, **kwargs)
+
+    def _blocking_impl(payload: dict, *, execution_context=None) -> dict:
+        calls.append(payload)
+        entered.set()
+        assert release.wait(10)
+        return {"ok": True, "tool": "brand_scan", "data": {}, "error": None}
+
+    monkeypatch.setattr(lease_module, "activate_invocation", _counted)
+    monkeypatch.setitem(tools_module.IMPL, "brand_scan", _blocking_impl)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(
+                call_tool, "brand_scan", {"brand_id": str(data["brand_id"])},
+                execution_context=data["ctx"],
+            )
+            for _ in range(2)
+        ]
+        assert entered.wait(10)
+        assert second_activation.wait(10)
+        time.sleep(0.1)
+        release.set()
+        results = [future.result(timeout=10) for future in futures]
+
+    assert len([item for item in results if item["ok"]]) == 1, results
+    assert len([item for item in results if not item["ok"]]) == 1, results
+    denied = next(item for item in results if not item["ok"])
+    assert "已有执行中" in denied["error"]
+    assert len(calls) == 1
+    _assert_no_valid_lease(data["run_id"])
+
+
+def test_h4_10_two_worker_claim_race_same_invocation_id_only_current_wins(
+    env, monkeypatch
+):
+    data = _h3_setup(env, "h4-10-two-worker-race")
+    new_claim = _rotate_claim_for_run(env, data)
+    invocation_id = uuid.uuid4()
+    calls = []
+
+    def _spy(payload: dict, *, execution_context=None) -> dict:
+        calls.append(execution_context.fencing_token)
+        return {"ok": True, "tool": "brand_scan", "data": {}, "error": None}
+
+    monkeypatch.setitem(tools_module.IMPL, "brand_scan", _spy)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        stale = pool.submit(
+            call_tool, "brand_scan", {"brand_id": str(data["brand_id"])},
+            execution_context=data["ctx"], invocation_id=invocation_id,
+        )
+        current = pool.submit(
+            call_tool, "brand_scan", {"brand_id": str(data["brand_id"])},
+            execution_context=new_claim["ctx"], invocation_id=invocation_id,
+        )
+        stale_result = stale.result(timeout=10)
+        current_result = current.result(timeout=10)
+
+    _deny_result(stale_result, keyword="claim")
+    assert current_result["ok"] is True, current_result
+    assert calls == [new_claim["ctx"].fencing_token]
+    _assert_no_valid_lease(data["run_id"])
+
+
+def test_h4_11_same_invocation_id_replay_denied(env, monkeypatch):
+    data = _h3_setup(env, "h4-11-replay")
+    calls = _impl_spy(monkeypatch)
+    invocation_id = uuid.uuid4()
+    payload = {"brand_id": str(data["brand_id"])}
+    first = call_tool(
+        "brand_scan", payload, execution_context=data["ctx"],
+        invocation_id=invocation_id,
+    )
+    assert first["ok"] is True, first
+    second = call_tool(
+        "brand_scan", payload, execution_context=data["ctx"],
+        invocation_id=invocation_id,
+    )
+    _deny_result(second, keyword="重放")
+    assert len(calls) == 1
+    _assert_no_valid_lease(data["run_id"])
+
+
+def test_h4_12_retry_creates_new_invocation(env, monkeypatch):
+    data = _h3_setup(env, "h4-12-retry")
+    calls = _impl_spy(monkeypatch)
+    payload = {"brand_id": str(data["brand_id"])}
+    first = call_tool("brand_scan", payload, execution_context=data["ctx"])
+    assert first["ok"] is True, first
+    first_id = _invocation_history(data["run_id"])[-1]["invocation_id"]
+    new_claim = _rotate_claim_for_run(env, data)
+    second = call_tool("brand_scan", payload, execution_context=new_claim["ctx"])
+    assert second["ok"] is True, second
+    second_id = _invocation_history(data["run_id"])[-1]["invocation_id"]
+    assert first_id != second_id
+    assert len(calls) == 2
+    _assert_no_valid_lease(data["run_id"])
+
+
+def test_h4_13_cancelled_run_blocks_db_commit(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "h4-13-cancelled")
+    calls = []
+
+    def _cancel():
+        with SessionLocal() as db:
+            run = db.get(AgentRun, data["run_id"])
+            assert run is not None
+            run.status = "cancelled"
+            db.commit()
+
+    before = _snapshot()
+    topic_before = _topic_count(data["brand_id"])
+    _install_commit_probe(
+        monkeypatch, env, data["brand_id"], calls, before_write=_cancel,
+    )
+    result = call_tool(
+        "brand_scan", {"brand_id": str(data["brand_id"])},
+        execution_context=data["ctx"],
+    )
+    _deny_result(result, keyword="AgentRun")
+    assert len(calls) == 1
+    assert _topic_count(data["brand_id"]) == topic_before
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    _assert_no_valid_lease(data["run_id"])
+
+
+def test_h4_14_pre_impl_rejection_leaves_no_valid_invocation_or_side_effects(
+    env, spies, queue_sink, monkeypatch
+):
+    data = _h3_setup(env, "h4-14-no-residual")
+    _rotate_claim_for_run(env, data)
+    calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+    result = call_tool(
+        "brand_scan", {"brand_id": str(data["brand_id"])},
+        execution_context=data["ctx"],
+    )
+    _deny_result(result)
+    assert calls == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    results = _run_results(data["run_id"])
+    assert results.get("active_invocation") is None
+    assert not [item for item in (results.get("invocation_history") or [])
+                if item.get("status") == "running"]

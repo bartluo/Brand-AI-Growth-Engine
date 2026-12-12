@@ -30,6 +30,10 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.auth.context import AuthContext
+from app.auth.invocation_lease import (
+    mark_invocation_invalidated,
+    suspended_invocation_guard,
+)
 from app.auth.worker_claim import (
     _ISSUER_TOKEN,
     new_worker_claim_receipt,
@@ -119,29 +123,33 @@ def _claim_agent_run_fencing_token(entity_id: object, job_id: object, *,
 
     from app.models import AgentRun
 
-    with SessionLocal() as db:
-        run = db.execute(
-            select(AgentRun).where(AgentRun.id == run_id).with_for_update()
-        ).scalar_one_or_none()
-        if run is None:
-            raise PermissionError("AgentRun 不存在，拒绝执行")
-        results = dict(run.results or {})
-        current_token = results.get("fencing_token")
-        if not current_token or str(current_token) != job_token:
-            raise PermissionError("任务 fencing token 已失效或疑似重放，拒绝执行")
-        claim_token = f"{job_token}:{uuid.uuid4()}"
-        claimed_at = datetime.now(timezone.utc)
-        results["fencing_token"] = claim_token
-        results["claimed_job_id"] = job_token
-        results["claim_issued_at"] = claimed_at.isoformat()
-        results["claimed_subject"] = {
-            "auth_type": subject_type,
-            "subject_id": str(subject_id),
-            "source": source,
-        }
-        run.results = results
-        flag_modified(run, "results")
-        db.commit()
+    with suspended_invocation_guard():
+        with SessionLocal() as db:
+            run = db.execute(
+                select(AgentRun).where(AgentRun.id == run_id).with_for_update()
+            ).scalar_one_or_none()
+            if run is None:
+                raise PermissionError("AgentRun 不存在，拒绝执行")
+            results = dict(run.results or {})
+            current_token = results.get("fencing_token")
+            if not current_token or str(current_token) != job_token:
+                raise PermissionError("任务 fencing token 已失效或疑似重放，拒绝执行")
+            claim_token = f"{job_token}:{uuid.uuid4()}"
+            claimed_at = datetime.now(timezone.utc)
+            results["fencing_token"] = claim_token
+            results["claimed_job_id"] = job_token
+            results["claim_issued_at"] = claimed_at.isoformat()
+            results["claimed_subject"] = {
+                "auth_type": subject_type,
+                "subject_id": str(subject_id),
+                "source": source,
+            }
+            # P1-10E-R1-H4：新 claim 轮换时作废旧 invocation，允许新 claim
+            # 启动新的工具调用；旧 invocation 的提交保护同时因 claim 不匹配而拒绝。
+            mark_invocation_invalidated(results, reason="claim_rotated", at=claimed_at)
+            run.results = results
+            flag_modified(run, "results")
+            db.commit()
     return new_worker_claim_receipt(
         run_id=run_id,
         job_id=job_token,
