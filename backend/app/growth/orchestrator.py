@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.auth.tool_context import ToolExecutionContext, derive_context
 from app.db.session import SessionLocal
 from app.growth.tools import TOOL_SPECS, call_tool
 from app.models import AgentRun, TaskLog
@@ -17,12 +18,13 @@ from app.models import AgentRun, TaskLog
 MODE_PLAN: dict[str, list[tuple[str, dict]]] = {}
 
 
-def _step(run: AgentRun, db, name: str, tool: str, payload: dict) -> dict:
+def _step(run: AgentRun, db, name: str, tool: str, payload: dict,
+          execution_context: ToolExecutionContext) -> dict:
     db.add(TaskLog(
         run_id=run.id, event=f"step_start:{name}",
         message=f"调用工具 {tool}", detail={"tool": tool, "payload_keys": list(payload)},
     ))
-    result = call_tool(tool, payload)
+    result = call_tool(tool, payload, execution_context=execution_context)
     run.steps.append({"name": name, "tool": tool, "ok": result["ok"],
                       "error": result["error"]})
     flag_modified(run, "steps")
@@ -36,12 +38,24 @@ def _step(run: AgentRun, db, name: str, tool: str, payload: dict) -> dict:
     return result
 
 
-def run_agent(run_id: str) -> dict:
+def run_agent(run_id: str, execution_context: ToolExecutionContext | None = None) -> dict:
+    if execution_context is None:
+        raise PermissionError("run_agent 缺少可信 ToolExecutionContext，拒绝执行 Agent")
     run_uuid = uuid.UUID(run_id)
     with SessionLocal() as db:
         run = db.get(AgentRun, run_uuid)
         if not run:
             raise FileNotFoundError(run_id)
+        if not execution_context.can_access_brand(run.brand_id):
+            raise PermissionError("AgentRun 品牌不在可信执行上下文授权范围内")
+        if (execution_context.originating_run_id is not None
+                and execution_context.originating_run_id != run.id):
+            raise PermissionError("ToolExecutionContext 绑定的 run 与当前 AgentRun 不一致")
+        if execution_context.originating_run_id is None:
+            execution_context = derive_context(
+                execution_context, originating_run_id=run.id,
+                execution_source="orchestrator",
+            )
         run.status = "running"
         run.started_at = datetime.now(timezone.utc)
         db.commit()
@@ -79,9 +93,13 @@ def run_agent(run_id: str) -> dict:
             collected: dict[str, dict] = {}
             for name, tool, payload in plan:
                 if payload.get("target_url") is None and tool == "website_audit":
-                    scan = collected.get("资产盘点") or call_tool("brand_scan", {"brand_id": brand})
+                    if "资产盘点" not in collected:
+                        collected["资产盘点"] = _step(
+                            run, db, "资产盘点", "brand_scan",
+                            {"brand_id": brand}, execution_context,
+                        )
                     continue  # 没有官网 URL 时跳过，由缺口任务提示
-                result = _step(run, db, name, tool, payload)
+                result = _step(run, db, name, tool, payload, execution_context)
                 collected[name] = result
 
             run.results = {**run.results,

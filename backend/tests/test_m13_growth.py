@@ -16,8 +16,13 @@ from app.growth.priority import calculate_priority
 from app.growth.retest import create_retest_for_task, run_retest
 from app.growth.strategy_generator import generate_strategies
 from app.models import GrowthStrategy
+from tool_context_factory import make_tool_context
 
 BRAND_ID = "9c17ffa4-2c4d-42b6-856b-0e4ccefefd48"
+
+
+def _tool_ctx() -> object:
+    return make_tool_context(brand_ids=[BRAND_ID])
 
 
 class TestDiagnoser:
@@ -193,12 +198,20 @@ class TestToolLayer:
 
     def test_agent_tool_growth_diagnose(self):
         from app.growth.tools import call_tool
-        result = call_tool("growth_diagnose", {"brand_id": BRAND_ID})
+        result = call_tool(
+            "growth_diagnose",
+            {"brand_id": BRAND_ID},
+            execution_context=_tool_ctx(),
+        )
         assert result["ok"] is True
         assert result["data"]["diagnosis_id"]
 
     def test_agent_tool_growth_cockpit(self):
         from app.growth.tools import call_tool
-        result = call_tool("growth_cockpit", {"brand_id": BRAND_ID})
+        result = call_tool(
+            "growth_cockpit",
+            {"brand_id": BRAND_ID},
+            execution_context=_tool_ctx(),
+        )
         assert result["ok"] is True
         assert result["data"]["health"]["overall"] >= 0

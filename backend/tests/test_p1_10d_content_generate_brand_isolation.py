@@ -40,9 +40,17 @@ from app.models import (
     UserBrandPermission,
     UserOrgMember,
 )
+from tool_context_factory import make_tool_context
 
 PREFIX = "p1d10r2"
 PASSWORD = "P1D10R2@2026!Strong"
+
+
+def _ctx(scenario: dict[str, uuid.UUID], actor_id: str = PREFIX) -> object:
+    return make_tool_context(
+        brand_ids=[scenario[key] for key in ("brand_a", "brand_a2", "brand_b")],
+        actor_id=actor_id,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -323,10 +331,14 @@ def scenario(env):
 # T01：同品牌合法生成
 # =========================================================================== #
 def test_t01_same_brand_generation_allowed(env, scenario, pipeline_spy) -> None:
-    result = call_tool("content_generate", {
-        "brand_id": str(scenario["brand_a"]),
-        "topic_id": str(scenario["topic_a"]),
-    })
+    result = call_tool(
+        "content_generate",
+        {
+            "brand_id": str(scenario["brand_a"]),
+            "topic_id": str(scenario["topic_a"]),
+        },
+        execution_context=_ctx(scenario),
+    )
     assert result["ok"] is True, f"T01 同品牌合法路径被拒: {result}"
     with SessionLocal() as db:
         assets = db.execute(
@@ -346,10 +358,14 @@ def test_t01_same_brand_generation_allowed(env, scenario, pipeline_spy) -> None:
 # =========================================================================== #
 def test_t02_same_org_cross_brand_rejected(env, scenario, pipeline_spy) -> None:
     before = _db_state(env, pipeline_spy)
-    result = call_tool("content_generate", {
-        "brand_id": str(scenario["brand_a"]),
-        "topic_id": str(scenario["topic_a2"]),
-    })
+    result = call_tool(
+        "content_generate",
+        {
+            "brand_id": str(scenario["brand_a"]),
+            "topic_id": str(scenario["topic_a2"]),
+        },
+        execution_context=_ctx(scenario),
+    )
     _assert_rejected(result, label="T02 同组织不同品牌")
     assert _db_state(env, pipeline_spy) == before, "T02 拒绝后 DB 或外部调用发生变化"
     _assert_spies_quiet(pipeline_spy, label="T02 同组织不同品牌")
@@ -360,10 +376,14 @@ def test_t02_same_org_cross_brand_rejected(env, scenario, pipeline_spy) -> None:
 # =========================================================================== #
 def test_t03_cross_org_attack_rejected(env, scenario, pipeline_spy) -> None:
     before = _db_state(env, pipeline_spy)
-    result = call_tool("content_generate", {
-        "brand_id": str(scenario["brand_a"]),
-        "topic_id": str(scenario["topic_b"]),
-    })
+    result = call_tool(
+        "content_generate",
+        {
+            "brand_id": str(scenario["brand_a"]),
+            "topic_id": str(scenario["topic_b"]),
+        },
+        execution_context=_ctx(scenario),
+    )
     _assert_rejected(result, label="T03 跨组织攻击")
     assert _db_state(env, pipeline_spy) == before, "T03 拒绝后 DB 或外部调用发生变化"
     _assert_spies_quiet(pipeline_spy, label="T03 跨组织攻击")
@@ -375,10 +395,14 @@ def test_t03_cross_org_attack_rejected(env, scenario, pipeline_spy) -> None:
 def test_t04_forged_brand_declaration_rejected(env, scenario, pipeline_spy) -> None:
     fake_brand_id = uuid.uuid4()  # 格式合法，但不是 topic_a 的真实品牌
     before = _db_state(env, pipeline_spy)
-    result = call_tool("content_generate", {
-        "brand_id": str(fake_brand_id),
-        "topic_id": str(scenario["topic_a"]),
-    })
+    result = call_tool(
+        "content_generate",
+        {
+            "brand_id": str(fake_brand_id),
+            "topic_id": str(scenario["topic_a"]),
+        },
+        execution_context=_ctx(scenario),
+    )
     _assert_rejected(result, label="T04 伪造声明品牌")
     assert _db_state(env, pipeline_spy) == before, "T04 拒绝后 DB 或外部调用发生变化"
     _assert_spies_quiet(pipeline_spy, label="T04 伪造声明品牌")
@@ -389,7 +413,11 @@ def test_t04_forged_brand_declaration_rejected(env, scenario, pipeline_spy) -> N
 # =========================================================================== #
 def test_t05_missing_brand_id_rejected(env, scenario, pipeline_spy) -> None:
     before = _db_state(env, pipeline_spy)
-    result = call_tool("content_generate", {"topic_id": str(scenario["topic_a"])})
+    result = call_tool(
+        "content_generate",
+        {"topic_id": str(scenario["topic_a"])},
+        execution_context=_ctx(scenario),
+    )
     err = _assert_rejected(result, label="T05 缺失 brand_id")
     assert "brand_id" in err, f"T05 错误应指明缺少 brand_id: {err}"
     assert _db_state(env, pipeline_spy) == before, "T05 拒绝后 DB 或外部调用发生变化"
@@ -402,10 +430,14 @@ def test_t05_missing_brand_id_rejected(env, scenario, pipeline_spy) -> None:
 def test_t06_invalid_brand_id_rejected(env, scenario, pipeline_spy, caplog) -> None:
     before = _db_state(env, pipeline_spy)
     with caplog.at_level(logging.WARNING, logger="agent.tools"):
-        result = call_tool("content_generate", {
-            "brand_id": "not-a-uuid",
-            "topic_id": str(scenario["topic_a"]),
-        })
+        result = call_tool(
+            "content_generate",
+            {
+                "brand_id": "not-a-uuid",
+                "topic_id": str(scenario["topic_a"]),
+            },
+            execution_context=_ctx(scenario),
+        )
     err = _assert_rejected(result, label="T06 非法 brand_id")
     assert "brand_id" in err, f"T06 错误应指明非法 brand_id: {err}"
     assert any("非法 UUID" in r.message for r in caplog.records), (
@@ -420,10 +452,14 @@ def test_t06_invalid_brand_id_rejected(env, scenario, pipeline_spy, caplog) -> N
 # =========================================================================== #
 def test_t07_invalid_topic_id_rejected(env, scenario, pipeline_spy) -> None:
     before = _db_state(env, pipeline_spy)
-    result = call_tool("content_generate", {
-        "brand_id": str(scenario["brand_a"]),
-        "topic_id": "not-a-uuid",
-    })
+    result = call_tool(
+        "content_generate",
+        {
+            "brand_id": str(scenario["brand_a"]),
+            "topic_id": "not-a-uuid",
+        },
+        execution_context=_ctx(scenario),
+    )
     err = _assert_rejected(result, label="T07 非法 topic_id")
     assert "topic_id" in err, f"T07 错误应指明非法 topic_id: {err}"
     assert _db_state(env, pipeline_spy) == before, "T07 拒绝后 DB 或外部调用发生变化"
@@ -435,10 +471,14 @@ def test_t07_invalid_topic_id_rejected(env, scenario, pipeline_spy) -> None:
 # =========================================================================== #
 def test_t08_nonexistent_topic_rejected(env, scenario, pipeline_spy) -> None:
     before = _db_state(env, pipeline_spy)
-    result = call_tool("content_generate", {
-        "brand_id": str(scenario["brand_a"]),
-        "topic_id": str(uuid.uuid4()),
-    })
+    result = call_tool(
+        "content_generate",
+        {
+            "brand_id": str(scenario["brand_a"]),
+            "topic_id": str(uuid.uuid4()),
+        },
+        execution_context=_ctx(scenario),
+    )
     _assert_rejected(result, label="T08 不存在的 Topic")
     assert "选题不存在" in result["error"], f"T08 应保持既有失败语义: {result}"
     assert _db_state(env, pipeline_spy) == before, "T08 拒绝后 DB 或外部调用发生变化"
@@ -466,7 +506,9 @@ def test_t09_all_rejection_paths_zero_side_effects(env, scenario, pipeline_spy) 
     ]
     for label, payload in cases:
         before = _db_state(env, pipeline_spy)
-        result = call_tool("content_generate", payload)
+        result = call_tool(
+            "content_generate", payload, execution_context=_ctx(scenario)
+        )
         _assert_rejected(result, label=f"T09 {label}")
         after = _db_state(env, pipeline_spy)
         assert after["assets"] == before["assets"], f"T09 {label}: ContentAsset 数量变化"
@@ -501,28 +543,55 @@ def test_t10_parse_uuid_invalid_input_regression(caplog) -> None:
 def test_t11_existing_tools_regression(env, scenario, pipeline_spy) -> None:
     # (1) content_validate 合法路径不受 logging 导入影响
     asset_id = _make_asset(env, scenario["brand_a"], scenario["topic_a"], "t11")
-    validate_result = call_tool("content_validate", {
-        "brand_id": str(scenario["brand_a"]),
-        "asset_id": str(asset_id),
-    })
+    validate_result = call_tool(
+        "content_validate",
+        {
+            "brand_id": str(scenario["brand_a"]),
+            "asset_id": str(asset_id),
+        },
+        execution_context=_ctx(scenario),
+    )
     assert validate_result["ok"] is True, f"T11 content_validate 合法路径被误伤: {validate_result}"
 
     # (2) 三个工具的非法 brand_id 路径：结构化失败，且不得出现 NameError
-    assert "brand_id" in _assert_rejected(call_tool("content_validate", {
-        "brand_id": "not-a-uuid", "asset_id": str(asset_id),
-    }), label="T11 content_validate 非法 brand_id")
-    assert "brand_id" in _assert_rejected(call_tool("task_execute", {
-        "brand_id": "not-a-uuid", "task_id": str(uuid.uuid4()),
-    }), label="T11 task_execute 非法 brand_id")
-    assert "brand_id" in _assert_rejected(call_tool("growth_strategies", {
-        "brand_id": "not-a-uuid",
-    }), label="T11 growth_strategies 非法 brand_id")
+    assert "brand_id" in _assert_rejected(call_tool(
+        "content_validate",
+        {
+            "brand_id": "not-a-uuid",
+            "asset_id": str(asset_id),
+        },
+        execution_context=_ctx(scenario),
+    ), label="T11 content_validate 非法 brand_id")
+    assert "brand_id" in _assert_rejected(call_tool(
+        "task_execute",
+        {
+            "brand_id": "not-a-uuid",
+            "task_id": str(uuid.uuid4()),
+        },
+        execution_context=_ctx(scenario),
+    ), label="T11 task_execute 非法 brand_id")
+    assert "brand_id" in _assert_rejected(call_tool(
+        "growth_strategies",
+        {
+            "brand_id": "not-a-uuid",
+        },
+        execution_context=_ctx(scenario),
+    ), label="T11 growth_strategies 非法 brand_id")
 
     # (3) 合法 brand_id + 非法 resource_id：保持既有语义，不抛 NameError
-    assert _assert_rejected(call_tool("task_execute", {
-        "brand_id": str(scenario["brand_a"]), "task_id": "not-a-uuid",
-    }), label="T11 task_execute 非法 task_id")
-    assert call_tool("growth_strategies", {
-        "brand_id": str(scenario["brand_a"]),
-        "diagnosis_id": "not-a-uuid",
-    })["ok"] is False, "T11 growth_strategies 非法 diagnosis_id 应失败"
+    assert _assert_rejected(call_tool(
+        "task_execute",
+        {
+            "brand_id": str(scenario["brand_a"]),
+            "task_id": "not-a-uuid",
+        },
+        execution_context=_ctx(scenario),
+    ), label="T11 task_execute 非法 task_id")
+    assert call_tool(
+        "growth_strategies",
+        {
+            "brand_id": str(scenario["brand_a"]),
+            "diagnosis_id": "not-a-uuid",
+        },
+        execution_context=_ctx(scenario),
+    )["ok"] is False, "T11 growth_strategies 非法 diagnosis_id 应失败"

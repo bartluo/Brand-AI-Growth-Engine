@@ -84,6 +84,12 @@ class Settings(BaseSettings):
     jwt_algorithm: str = Field(default="HS256")
     jwt_access_token_expire_minutes: int = Field(default=60)
     jwt_refresh_token_expire_days: int = Field(default=30)
+    # P1-10E-R1：ARQ 任务签名专用密钥，禁止复用 JWT_SECRET；
+    # 生产必须显式注入独立随机值，否则启动校验失败。
+    queue_job_signing_secret: str = Field(
+        default="dev-insecure-queue-signing-secret-change-me"
+    )
+    queue_job_ttl_seconds: int = Field(default=1800)
     # RBAC 严格模式：true = 强制 JWT 权限检查；false = 开发宽松模式（允许 API Key / 无鉴权）
     rbac_strict: bool = Field(default=False)
 
@@ -111,6 +117,11 @@ class Settings(BaseSettings):
         # 必须：JWT_SECRET 不能用默认值
         if self.jwt_secret == "dev-insecure-jwt-secret-change-me":
             errors.append("生产环境必须设置 JWT_SECRET（不能用默认值）")
+        # 必须：队列签名密钥独立于 JWT，且不能是默认值
+        if self.queue_job_signing_secret == "dev-insecure-queue-signing-secret-change-me":
+            errors.append("生产环境必须设置 QUEUE_JOB_SIGNING_SECRET（不能用默认值）")
+        if self.queue_job_signing_secret == self.jwt_secret:
+            errors.append("QUEUE_JOB_SIGNING_SECRET 不得与 JWT_SECRET 相同")
         # 必须：DB 密码不能空、不能用已知开发默认值、不能用弱占位符
         _WEAK_DB_PASSWORDS = frozenset({
             "", "bage_dev_password", "password", "changeme", "changeme123",

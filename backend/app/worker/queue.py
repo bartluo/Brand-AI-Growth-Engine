@@ -17,12 +17,17 @@
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from arq import create_pool
 from arq.connections import RedisSettings
+from sqlalchemy import select
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.auth.context import AuthContext
 from app.core.config import settings
@@ -33,6 +38,89 @@ logger = logging.getLogger("worker.queue")
 
 # P1-10F：唯一允许的可信任务来源
 _ALLOWED_SOURCES = frozenset({"user", "api_key", "system"})
+
+# P1-10E-R1：ARQ 任务完整性签名（独立密钥，覆盖身份/run/brand/有效期）。
+_JOB_SIGNED_FIELDS = (
+    "entity_id", "brand_id", "source", "enqueued_at", "user_id",
+    "api_key_id", "job_id", "originating_run_id", "expires_at",
+)
+_JOB_SIGNING_SECRET = settings.queue_job_signing_secret
+
+
+def _job_canonical(params: dict) -> str:
+    return json.dumps(
+        {key: params.get(key) for key in _JOB_SIGNED_FIELDS},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    )
+
+
+def _sign_job_params(params: dict) -> dict:
+    secret = _JOB_SIGNING_SECRET
+    if not secret:
+        raise PermissionError("队列签名密钥未配置，拒绝入队")
+    params["job_id"] = str(uuid.uuid4())
+    params["expires_at"] = (
+        datetime.now(timezone.utc) + timedelta(seconds=settings.queue_job_ttl_seconds)
+    ).isoformat()
+    params["signature"] = hmac.new(
+        secret.encode("utf-8"), _job_canonical(params).encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return params
+
+
+def _verify_job_signature(job_params: dict, job_name: str) -> None:
+    signature = job_params.get("signature")
+    if not isinstance(signature, str) or not signature:
+        raise PermissionError(f"[{job_name}] 任务缺少签名，拒绝执行")
+
+    raw_expiry = job_params.get("expires_at")
+    try:
+        expires_at = datetime.fromisoformat(str(raw_expiry))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise PermissionError(f"[{job_name}] 任务有效期字段非法，拒绝执行") from exc
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= datetime.now(timezone.utc):
+        raise PermissionError(f"[{job_name}] 任务已过期，拒绝执行")
+
+    expected = hmac.new(
+        _JOB_SIGNING_SECRET.encode("utf-8"),
+        _job_canonical(job_params).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        raise PermissionError(f"[{job_name}] 任务签名校验失败，拒绝执行")
+
+
+def _claim_agent_run_fencing_token(entity_id: object, job_id: object) -> str:
+    """原子消费签名任务的 job_id fencing token；重复执行必须拒绝。"""
+    if not job_id:
+        raise PermissionError("任务缺少 job_id，拒绝执行")
+    try:
+        run_id = uuid.UUID(str(entity_id))
+    except (ValueError, TypeError, AttributeError):
+        raise PermissionError("任务 entity_id 非法，拒绝执行")
+    job_token = str(job_id)
+
+    from app.models import AgentRun
+
+    with SessionLocal() as db:
+        run = db.execute(
+            select(AgentRun).where(AgentRun.id == run_id).with_for_update()
+        ).scalar_one_or_none()
+        if run is None:
+            raise PermissionError("AgentRun 不存在，拒绝执行")
+        results = dict(run.results or {})
+        current_token = results.get("fencing_token")
+        if not current_token or str(current_token) != job_token:
+            raise PermissionError("任务 fencing token 已失效或疑似重放，拒绝执行")
+        claim_token = f"{job_token}:{uuid.uuid4()}"
+        results["fencing_token"] = claim_token
+        results["claimed_job_id"] = job_token
+        run.results = results
+        flag_modified(run, "results")
+        db.commit()
+    return claim_token
 
 
 def get_redis_settings() -> RedisSettings:
@@ -79,15 +167,18 @@ def _resolve_source(ctx: AuthContext | None, source: str, entity_label: str) -> 
 def _build_job_params(entity_id: str, brand_id: uuid.UUID,
                       ctx: AuthContext | None,
                       source: str = "user",
-                      entity_label: str = "enqueue") -> dict:
+                      entity_label: str = "enqueue",
+                      originating_run_id: uuid.UUID | str | None = None) -> dict:
     """构建 Worker 安全执行参数（不含任何明文/Hash 等敏感凭据）。"""
     resolved = _resolve_source(ctx, source, entity_label)
     params: dict = {
         "entity_id": entity_id,
         "brand_id": str(brand_id),
         "source": resolved,  # user | api_key | system
-        "enqueued_at": datetime.utcnow().isoformat(),
+        "enqueued_at": datetime.now(timezone.utc).isoformat(),
     }
+    if originating_run_id is not None:
+        params["originating_run_id"] = str(originating_run_id)
     if resolved == "api_key":
         # 只传身份标识；角色/作用域等授权依据由 Worker 从数据库实时加载
         params.update({
@@ -103,7 +194,7 @@ def _build_job_params(entity_id: str, brand_id: uuid.UUID,
             "auth_type": "jwt",
             "is_super_admin": bool(ctx.is_super_admin) if ctx else False,
         })
-    return params
+    return _sign_job_params(params)
 
 
 def _verify_brand_access(brand_id: uuid.UUID, ctx: AuthContext | None,
@@ -270,7 +361,21 @@ async def enqueue_agent_run(
     if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_agent_run")
 
-    params = _build_job_params(run_id, brand_id, ctx, source, "enqueue_agent_run")
+    params = _build_job_params(
+        run_id, brand_id, ctx, source, "enqueue_agent_run",
+        originating_run_id=run_id,
+    )
+    # 将 fencing token 写入 AgentRun，Worker 每次工具调用都会校验绑定一致。
+    with SessionLocal() as db:
+        from app.models import AgentRun
+        run = db.get(AgentRun, run_id)
+        if run is not None:
+            results = dict(run.results or {})
+            results["fencing_token"] = params["job_id"]
+            results["originating_run_id"] = run_id
+            run.results = results
+            flag_modified(run, "results")
+            db.commit()
     redis = await create_pool(get_redis_settings())
     try:
         await redis.enqueue_job("run_growth_agent", params)
@@ -303,6 +408,9 @@ def _validate_job_params(job_params: dict | str, job_name: str) -> dict:
         logger.error("[%s] 任务参数类型异常：%s", job_name, type(job_params))
         raise PermissionError(f"[{job_name}] 任务参数类型异常")
 
+    # P1-10E-R1：先验签与有效期，任何篡改/过期任务直接拒绝。
+    _verify_job_signature(job_params, job_name)
+
     entity_id = job_params.get("entity_id") or job_params.get("document_id") or \
                 job_params.get("audit_id") or job_params.get("run_id") or \
                 job_params.get("asset_id")
@@ -334,6 +442,12 @@ def _validate_job_params(job_params: dict | str, job_name: str) -> dict:
         "user_id": job_params.get("user_id"),
         # 仅作为身份标识；授权状态必须由 Worker 重新查库（P1-10F）
         "api_key_id": str(api_key_id) if api_key_id else None,
+        "job_id": str(job_params.get("job_id") or ""),
+        "fencing_token": str(job_params.get("job_id") or ""),
+        "originating_run_id": (
+            str(job_params.get("originating_run_id"))
+            if job_params.get("originating_run_id") else None
+        ),
     }
 
 
@@ -624,11 +738,43 @@ async def run_growth_agent(ctx: dict, job_params: dict | str) -> dict:
             logger.warning("run_growth_agent 授权失败: %s", exc)
             return {"status": "rejected", "reason": str(exc)}
 
+        source = parsed["source"]
+        if source == "system":
+            logger.warning("run_growth_agent 拒绝 system 主体：未建立显式品牌范围与工具白名单")
+            return {"status": "rejected", "reason": "system_agent_tool_execution_denied"}
+
+        try:
+            claim_token = _claim_agent_run_fencing_token(entity_id, parsed["job_id"])
+        except PermissionError as exc:
+            logger.warning("run_growth_agent fencing 校验失败: %s", exc)
+            return {"status": "rejected", "reason": str(exc)}
+
+        if source == "user":
+            if not parsed["user_id"]:
+                return {"status": "rejected", "reason": "missing user_id"}
+            from app.auth.tool_context import context_for_worker
+            tool_context = context_for_worker(
+                "jwt", parsed["user_id"],
+                originating_run_id=parsed["originating_run_id"] or entity_id,
+                fencing_token=claim_token,
+                job_id=parsed["job_id"],
+            )
+        elif source == "api_key":
+            from app.auth.tool_context import context_for_worker
+            tool_context = context_for_worker(
+                "api_key", parsed["api_key_id"],
+                originating_run_id=parsed["originating_run_id"] or entity_id,
+                fencing_token=claim_token,
+                job_id=parsed["job_id"],
+            )
+        else:
+            return {"status": "rejected", "reason": f"unsupported source={source}"}
+
         logger.info("执行增长 Agent 任务: %s (brand=%s, source=%s)",
                      entity_id, expected_brand_id, parsed["source"])
         import asyncio
         from app.growth.orchestrator import run_agent as _run_agent
-        return await asyncio.to_thread(_run_agent, entity_id)
+        return await asyncio.to_thread(_run_agent, entity_id, tool_context)
     finally:
         db.close()
 

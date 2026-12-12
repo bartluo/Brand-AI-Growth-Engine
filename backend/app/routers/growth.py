@@ -3,14 +3,15 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.auth.context import AuthContext
 from app.auth.dependencies import get_auth_context, require_permission
+from app.auth.tool_context import context_for_http
 from app.auth.resource_guard import assert_brand_access, require_resource_brand
-from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.core.exceptions import AppError, ConflictError, NotFoundError, ValidationError
 from app.db.session import get_db
 from app.growth.executor import execute_task
 from app.growth.orchestrator import list_tools
@@ -161,9 +162,18 @@ def retry_task(task_id: uuid.UUID, db: Session = Depends(get_db)) -> TaskOut:
 @router.post("/tasks/{task_id}/execute", response_model=TaskOut,
              dependencies=[Depends(require_permission("growth.run")),
                            Depends(require_resource_brand(GrowthTask, "task_id"))])
-def execute(task_id: uuid.UUID, approved: bool = False,
+def execute(task_id: uuid.UUID, request: Request, approved: bool = False,
             db: Session = Depends(get_db)) -> TaskOut:
-    result = execute_task(str(task_id), approved=approved)
+    try:
+        tool_context = context_for_http(
+            getattr(request.state, "auth", None),
+            request_id=request.headers.get("x-request-id"),
+        )
+        result = execute_task(
+            str(task_id), approved=approved, execution_context=tool_context,
+        )
+    except PermissionError as exc:
+        raise AppError("FORBIDDEN", str(exc), status_code=403)
     task = db.get(GrowthTask, task_id)
     return TaskOut.model_validate(task)
 
@@ -211,7 +221,14 @@ def list_approvals(brand_id: uuid.UUID, status: str | None = None,
              dependencies=[Depends(require_permission("growth.approve")),
                            Depends(require_resource_brand(ApprovalRequest, "approval_id"))])
 def review_approval(approval_id: uuid.UUID, payload: ApprovalReview,
-                    db: Session = Depends(get_db)) -> ApprovalOut:
+                    db: Session = Depends(get_db),
+                    auth_ctx: AuthContext = Depends(get_auth_context)) -> ApprovalOut:
+    if auth_ctx.auth_type == "jwt" and auth_ctx.user_id:
+        reviewer = f"user:{auth_ctx.user_id}"
+    elif auth_ctx.auth_type == "api_key" and auth_ctx.api_key_id:
+        reviewer = f"api_key:{auth_ctx.api_key_id}"
+    else:
+        raise AppError("FORBIDDEN", "当前主体不能审批任务", status_code=403)
     approval = db.get(ApprovalRequest, approval_id)
     if not approval:
         raise NotFoundError("审批", str(approval_id))
@@ -225,7 +242,7 @@ def review_approval(approval_id: uuid.UUID, payload: ApprovalReview,
         if approval.action_type != task.suggested_action:
             raise ValidationError("审批动作类型与关联任务建议动作不一致，禁止审核")
     approval.status = payload.status
-    approval.reviewer = payload.reviewer
+    approval.reviewer = reviewer
     approval.review_note = payload.review_note
     approval.reviewed_at = datetime.now(timezone.utc)
     db.commit()

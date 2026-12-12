@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 
 from sqlalchemy import select
 
+from app.auth.tool_authorization import approval_reviewer_matches, authorize_tool
+from app.auth.tool_context import ToolExecutionContext, derive_context
 from app.db.session import SessionLocal
 from app.growth.retest import create_retest_for_task
 from app.growth.tools import call_tool
@@ -25,12 +27,26 @@ def _log(db, *, task_id, run_id, event, message, level="info", detail=None) -> N
 
 
 def execute_task(task_id: str, *, approved: bool = False,
-                 expected_brand_id: uuid.UUID | None = None) -> dict:
+                 expected_brand_id: uuid.UUID | None = None,
+                 execution_context: ToolExecutionContext | None = None) -> dict:
+    if execution_context is None:
+        raise PermissionError("execute_task 缺少可信 ToolExecutionContext，拒绝执行")
     task_uuid = uuid.UUID(task_id)
     with SessionLocal() as db:
         task = db.get(GrowthTask, task_uuid)
         if not task:
             raise FileNotFoundError(f"任务不存在: {task_id}")
+
+        if execution_context.originating_run_id is None and task.run_id is not None:
+            execution_context = derive_context(
+                execution_context, originating_run_id=task.run_id,
+                execution_source="executor",
+            )
+
+        auth_payload = {"brand_id": str(task.brand_id), "task_id": str(task.id)}
+        decision = authorize_tool("task_execute", auth_payload, execution_context)
+        if not decision.allowed:
+            raise PermissionError(f"任务工具授权拒绝: {decision.reason}")
 
         # —— P1-10B：二次防御 ——
         # tools.t_task_execute 已经做了资源级品牌断言；这里在 executor 内部再比对一次，
@@ -48,14 +64,19 @@ def execute_task(task_id: str, *, approved: bool = False,
         if task.requires_approval or task.suggested_action in EXTERNAL_ACTIONS:
             # 最终审批门：task_id / brand_id / action_type / status 必须同时匹配真实任务，
             # 不采信历史跨品牌或跨动作的错误绑定审批。
-            approval = db.execute(
+            approvals = db.execute(
                 select(ApprovalRequest).where(
                     ApprovalRequest.task_id == task.id,
                     ApprovalRequest.brand_id == task.brand_id,
                     ApprovalRequest.action_type == task.suggested_action,
                     ApprovalRequest.status == "approved",
-                ).order_by(ApprovalRequest.reviewed_at.desc()).limit(1)
-            ).scalar_one_or_none()
+                ).order_by(ApprovalRequest.reviewed_at.desc())
+            ).scalars().all()
+            approval = next(
+                (row for row in approvals
+                 if approval_reviewer_matches(row.reviewer, execution_context)),
+                None,
+            )
             if not approved or not approval:
                 task.status = "blocked"
                 _log(db, task_id=task.id, run_id=task.run_id, event="approval_required",
@@ -78,7 +99,7 @@ def execute_task(task_id: str, *, approved: bool = False,
             return {"task_id": task_id, "status": "waiting_human"}
 
         payload = {"brand_id": str(task.brand_id), **task.action_payload}
-        result = call_tool(tool_name, payload)
+        result = call_tool(tool_name, payload, execution_context=execution_context)
         if result["ok"]:
             task.status = "done"
             task.result_summary = str(result["data"])[:500]

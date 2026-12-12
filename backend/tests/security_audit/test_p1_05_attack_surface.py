@@ -23,7 +23,9 @@
 """
 from __future__ import annotations
 
+import sys
 import uuid
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -49,6 +51,9 @@ from app.models import (
     UserBrandPermission,
     UserOrgMember,
 )
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tool_context_factory import make_tool_context
 
 PREFIX = "p1a5"
 PASSWORD = "P1A5@2026!Strong"
@@ -426,6 +431,7 @@ def test_growth_approval_cross_brand_task_reference_bypasses_gate(env, monkeypat
             action_type="manual_website_fix",
             reason="P1-05 历史异常审批复现",
             status="pending",
+            reviewer=str(attacker["user_id"]),
         )
         db.add(legacy)
         db.commit()
@@ -454,7 +460,7 @@ def test_growth_approval_cross_brand_task_reference_bypasses_gate(env, monkeypat
 
     calls: list[tuple[str, dict]] = []
 
-    def _fake_call_tool(name: str, payload: dict) -> dict:
+    def _fake_call_tool(name: str, payload: dict, execution_context=None) -> dict:
         calls.append((name, payload))
         return {"ok": True, "tool": name, "data": {"stub": True}, "error": None}
 
@@ -463,7 +469,13 @@ def test_growth_approval_cross_brand_task_reference_bypasses_gate(env, monkeypat
     from app.growth.executor import execute_task
     from app.models import GrowthRetest
 
-    result = execute_task(str(victim_task), approved=True)
+    result = execute_task(
+        str(victim_task),
+        approved=True,
+        execution_context=make_tool_context(
+            brand_ids=[victim_brand], actor_id=str(attacker["user_id"])
+        ),
+    )
     assert result.get("status") == "blocked", (
         f"R4 回归失败：执行器采信了跨品牌审批，实际 {result}"
     )

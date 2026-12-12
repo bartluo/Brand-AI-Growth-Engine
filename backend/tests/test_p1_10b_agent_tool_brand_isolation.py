@@ -41,9 +41,14 @@ from app.models import (
     UserOrgMember,
     TaskLog,
 )
+from tool_context_factory import make_tool_context
 
 PREFIX = "p1b10"
 PASSWORD = "P1B10@2026!Strong"
+
+
+def _ctx(brands: dict[str, uuid.UUID], actor_id: str = "p1b10") -> object:
+    return make_tool_context(brand_ids=list(brands.values()), actor_id=actor_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -424,7 +429,7 @@ def test_t1_content_validate_same_brand_ok(env, brands, pipeline_spy) -> None:
     result = call_tool("content_validate", {
         "brand_id": str(brands["brand_a_org_x"]),
         "asset_id": str(asset_id),
-    })
+    }, execution_context=_ctx(brands))
     assert result["ok"] is True, f"T1 同品牌被拒: {result}"
     assert pipeline_spy["evaluate_asset"].calls == 1, "T1 evaluate_asset 未被调用"
 
@@ -436,7 +441,7 @@ def test_t2_content_validate_cross_brand_rejected(env, brands, pipeline_spy) -> 
     result = call_tool("content_validate", {
         "brand_id": str(brands["brand_a_org_x"]),
         "asset_id": str(asset_b),
-    })
+    }, execution_context=_ctx(brands))
     _assert_rejected(result, spy=pipeline_spy["evaluate_asset"], previous_count=before,
                      label="T2 content_validate 跨品牌")
     # 跨品牌拒绝必须 data=None（_assert_rejected 已覆盖 ok=False + spy 0 调用）
@@ -450,7 +455,7 @@ def test_t3_content_validate_nonexistent_asset(env, brands, pipeline_spy) -> Non
     result = call_tool("content_validate", {
         "brand_id": str(brands["brand_a_org_x"]),
         "asset_id": str(uuid.uuid4()),
-    })
+    }, execution_context=_ctx(brands))
     _assert_rejected(result, spy=pipeline_spy["evaluate_asset"], previous_count=before,
                      label="T3 content_validate 不存在")
 
@@ -461,7 +466,7 @@ def test_t4_content_validate_invalid_asset_id(env, brands, pipeline_spy) -> None
     result = call_tool("content_validate", {
         "brand_id": str(brands["brand_a_org_x"]),
         "asset_id": "not-a-uuid",
-    })
+    }, execution_context=_ctx(brands))
     _assert_rejected(result, spy=pipeline_spy["evaluate_asset"], previous_count=before,
                      label="T4 content_validate 非法")
 
@@ -473,7 +478,7 @@ def test_t5_content_validate_cross_brand_evaluate_zero(env, brands, pipeline_spy
     call_tool("content_validate", {
         "brand_id": str(brands["brand_a_org_x"]),
         "asset_id": str(asset_b),
-    })
+    }, execution_context=_ctx(brands))
     assert pipeline_spy["evaluate_asset"].calls == before, \
         f"T5 跨品牌路径仍调用 evaluate_asset，{before}→{pipeline_spy['evaluate_asset'].calls}"
 
@@ -487,7 +492,7 @@ def test_t6_content_validate_no_cross_brand_leak(env, brands) -> None:
     result = call_tool("content_validate", {
         "brand_id": str(brands["brand_a_org_x"]),
         "asset_id": str(asset_b),
-    })
+    }, execution_context=_ctx(brands))
     serialized = str(result.get("error", "")) + json.dumps(result.get("data", None), default=str)
     assert leaked_text not in serialized, "T6 跨品牌拒绝仍泄漏了 Brand B 的正文/评分"
 
@@ -502,7 +507,7 @@ def test_t7_task_execute_same_brand_ok(env, brands, executor_spy) -> None:
     result = call_tool("task_execute", {
         "brand_id": str(brands["brand_a_org_x"]),
         "task_id": str(task_id),
-    })
+    }, execution_context=_ctx(brands))
     assert executor_spy["execute_task"].calls == before + 1, "T7 executor 未被调用"
     # result 可能 ok=True 或 blocked（取决于审批），但不能是"跨品牌"拒绝
     assert result["ok"] is True or result.get("status") in {"blocked", "done", "running"}, \
@@ -517,7 +522,7 @@ def test_t8_task_execute_cross_brand_rejected(env, brands, executor_spy) -> None
     result = call_tool("task_execute", {
         "brand_id": str(brands["brand_a_org_x"]),
         "task_id": str(task_b),
-    })
+    }, execution_context=_ctx(brands))
     _assert_rejected(result, spy=executor_spy["execute_task"], previous_count=before,
                      label="T8 task_execute 跨品牌")
     after_db = _db_snapshot(env)
@@ -530,7 +535,7 @@ def test_t9_task_execute_nonexistent(env, brands, executor_spy) -> None:
     result = call_tool("task_execute", {
         "brand_id": str(brands["brand_a_org_x"]),
         "task_id": str(uuid.uuid4()),
-    })
+    }, execution_context=_ctx(brands))
     _assert_rejected(result, spy=executor_spy["execute_task"], previous_count=before,
                      label="T9 task_execute 不存在")
 
@@ -541,7 +546,7 @@ def test_t10_task_execute_invalid_id(env, brands, executor_spy) -> None:
     result = call_tool("task_execute", {
         "brand_id": str(brands["brand_a_org_x"]),
         "task_id": "not-a-uuid",
-    })
+    }, execution_context=_ctx(brands))
     _assert_rejected(result, spy=executor_spy["execute_task"], previous_count=before,
                      label="T10 task_execute 非法")
 
@@ -554,7 +559,7 @@ def test_t11_cross_brand_task_status_unchanged(env, brands, executor_spy) -> Non
     call_tool("task_execute", {
         "brand_id": str(brands["brand_a_org_x"]),
         "task_id": str(task_b),
-    })
+    }, execution_context=_ctx(brands))
     with SessionLocal() as db:
         after = db.get(GrowthTask, task_b).status
     assert after == before, f"T11 跨品牌拒绝后任务状态被修改 {before} → {after}"
@@ -574,7 +579,7 @@ def test_t12_cross_brand_approvals_unchanged(env, brands, executor_spy) -> None:
         "brand_id": str(brands["brand_a_org_x"]),
         "task_id": str(task_b),
         "approved": True,
-    })
+    }, execution_context=_ctx(brands))
     with SessionLocal() as db:
         after = db.execute(
             select(ApprovalRequest.id, ApprovalRequest.status).where(
@@ -590,7 +595,7 @@ def test_t13_cross_brand_executor_not_invoked(env, brands, executor_spy) -> None
     call_tool("task_execute", {
         "brand_id": str(brands["brand_a_org_x"]),
         "task_id": str(task_b),
-    })
+    }, execution_context=_ctx(brands))
     assert executor_spy["execute_task"].calls == before, \
         f"T13 跨品牌拒绝后 executor 仍被调用，{before}→{executor_spy['execute_task'].calls}"
 
@@ -605,7 +610,7 @@ def test_t14_existing_approval_logic_preserved(env, brands, executor_spy) -> Non
         "brand_id": str(brands["brand_a_org_x"]),
         "task_id": str(task),
         "approved": False,  # 未批准
-    })
+    }, execution_context=_ctx(brands))
     # 结果要么是 ok=True / blocked（取决于 executor 内部审批门），
     # 但不能是"跨品牌拒绝"
     assert "品牌不匹配" not in str(result.get("error") or ""), \
@@ -625,7 +630,7 @@ def test_t15_strategies_same_brand_ok(env, brands, pipeline_spy) -> None:
     result = call_tool("growth_strategies", {
         "brand_id": str(brands["brand_a_org_x"]),
         "diagnosis_id": str(did),
-    })
+    }, execution_context=_ctx(brands))
     assert result["ok"] is True, f"T15 同品牌被拒: {result}"
     assert pipeline_spy["generate_strategies"].calls == before + 1, \
         f"T15 generate_strategies 未被调用，{before}→{pipeline_spy['generate_strategies'].calls}"
@@ -638,7 +643,7 @@ def test_t16_strategies_cross_brand_rejected(env, brands, pipeline_spy) -> None:
     result = call_tool("growth_strategies", {
         "brand_id": str(brands["brand_a_org_x"]),
         "diagnosis_id": str(did_b),
-    })
+    }, execution_context=_ctx(brands))
     _assert_rejected(result, spy=pipeline_spy["generate_strategies"],
                      previous_count=before, label="T16 growth_strategies 跨品牌")
 
@@ -649,7 +654,7 @@ def test_t17_strategies_nonexistent_diagnosis(env, brands, pipeline_spy) -> None
     result = call_tool("growth_strategies", {
         "brand_id": str(brands["brand_a_org_x"]),
         "diagnosis_id": str(uuid.uuid4()),
-    })
+    }, execution_context=_ctx(brands))
     _assert_rejected(result, spy=pipeline_spy["generate_strategies"],
                      previous_count=before, label="T17 growth_strategies 不存在")
 
@@ -660,7 +665,7 @@ def test_t18_strategies_invalid_diagnosis_id(env, brands, pipeline_spy) -> None:
     result = call_tool("growth_strategies", {
         "brand_id": str(brands["brand_a_org_x"]),
         "diagnosis_id": "not-a-uuid",
-    })
+    }, execution_context=_ctx(brands))
     _assert_rejected(result, spy=pipeline_spy["generate_strategies"],
                      previous_count=before, label="T18 growth_strategies 非法")
 
@@ -672,7 +677,7 @@ def test_t19_strategies_cross_brand_generator_zero(env, brands, pipeline_spy) ->
     call_tool("growth_strategies", {
         "brand_id": str(brands["brand_a_org_x"]),
         "diagnosis_id": str(did_b),
-    })
+    }, execution_context=_ctx(brands))
     assert pipeline_spy["generate_strategies"].calls == before, \
         f"T19 跨品牌路径仍调用 generate_strategies，{before}→{pipeline_spy['generate_strategies'].calls}"
 
@@ -684,7 +689,7 @@ def test_t20_strategies_cross_brand_no_data_change(env, brands) -> None:
     call_tool("growth_strategies", {
         "brand_id": str(brands["brand_a_org_x"]),
         "diagnosis_id": str(did_b),
-    })
+    }, execution_context=_ctx(brands))
     after = _db_snapshot(env)
     assert before["diagnoses"] == after["diagnoses"], \
         "T20 diagnosis 记录列表变化"
@@ -700,7 +705,7 @@ def test_t21_strategies_without_diagnosis_id_normal(env, brands, pipeline_spy) -
     before = pipeline_spy["generate_strategies"].calls
     result = call_tool("growth_strategies", {
         "brand_id": str(brands["brand_a_org_x"]),
-    })
+    }, execution_context=_ctx(brands))
     assert result["ok"] is True, f"T21 内部路径失败: {result}"
     assert pipeline_spy["generate_strategies"].calls == before + 1, \
         f"T21 generate_strategies 未被调用，{before}→{pipeline_spy['generate_strategies'].calls}"
@@ -741,7 +746,7 @@ def test_t22_same_org_cross_brand_content_asset_attack(env, brands, pipeline_spy
     result = call_tool("content_validate", {
         "brand_id": str(brands["brand_a_org_x"]),
         "asset_id": str(asset_a2),
-    })
+    }, execution_context=_ctx(brands))
     # 5) 安全断言（T22 真源）
     assert result["ok"] is False, f"T22 同组织跨品牌未被拒: {result}"
     assert result.get("data") is None, f"T22 data 应为 None: {result}"
@@ -782,7 +787,7 @@ def test_t23_same_org_cross_brand_task_attack(env, brands, executor_spy) -> None
         "brand_id": str(brands["brand_a_org_x"]),
         "task_id": str(task_a2),
         "approved": True,
-    })
+    }, execution_context=_ctx(brands))
     # 4) 安全断言
     assert result["ok"] is False, f"T23 同组织跨品牌未被拒: {result}"
     assert result.get("data") is None, f"T23 data 应为 None: {result}"
@@ -825,7 +830,7 @@ def test_t24_same_org_cross_brand_diagnosis_attack(env, brands, pipeline_spy) ->
     result = call_tool("growth_strategies", {
         "brand_id": str(brands["brand_a_org_x"]),
         "diagnosis_id": str(did_a2),
-    })
+    }, execution_context=_ctx(brands))
     # 安全断言
     assert result["ok"] is False, f"T24 同组织跨品牌未被拒: {result}"
     assert result.get("data") is None, f"T24 data 应为 None: {result}"

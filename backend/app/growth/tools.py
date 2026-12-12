@@ -9,11 +9,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from sqlalchemy import select
 
+from app.auth.tool_authorization import authorize_tool
+from app.auth.tool_context import ToolExecutionContext
 from app.audits.pipeline import run_audit
 from app.ai_visibility.pipeline import run_ai_test
 from app.authority.checker import check_source
@@ -292,9 +295,11 @@ def t_growth_plan(payload: dict) -> dict:
     return _ok("growth_plan", generate_growth_tasks(payload["brand_id"]))
 
 
-def t_task_execute(payload: dict) -> dict:
+def t_task_execute(payload: dict, execution_context: ToolExecutionContext | None = None) -> dict:
     from app.growth.executor import execute_task
 
+    if execution_context is None:
+        return _fail("task_execute", "缺少可信执行上下文")
     brand_uuid = _parse_uuid(payload.get("brand_id"), "task_execute", "payload.brand_id")
     task_uuid = _parse_uuid(payload.get("task_id"), "task_execute", "payload.task_id")
     if task_uuid is None:
@@ -312,11 +317,11 @@ def t_task_execute(payload: dict) -> dict:
         if mismatch:
             return _fail("task_execute", mismatch)
 
-    approved = payload.get("approved", False)
-    # executor.execute_task 额外接收 expected_brand_id 做二次防御
+    # approved 只能由统一授权门确认真实审批后传入，payload.approved 不具备可信性。
     return _ok("task_execute",
-               execute_task(str(task_uuid), approved=approved,
-                            expected_brand_id=brand_uuid))
+               execute_task(str(task_uuid), approved=True,
+                            expected_brand_id=brand_uuid,
+                            execution_context=execution_context))
 
 
 def t_growth_report(payload: dict) -> dict:
@@ -385,35 +390,76 @@ def t_growth_cockpit(payload: dict) -> dict:
     return _ok("growth_cockpit", build_cockpit(str(payload["brand_id"])))
 
 
-IMPL: dict[str, Callable[[dict], dict]] = {
-    "brand_init": t_brand_init,
-    "brand_scan": t_brand_scan,
-    "website_audit": t_website_audit,
-    "knowledge_search": t_knowledge_search,
-    "content_generate": t_content_generate,
-    "content_validate": t_content_validate,
-    "authority_scan": t_authority_scan,
-    "ai_test_run": t_ai_test_run,
-    "competitor_scan": t_competitor_scan,
-    "growth_plan": t_growth_plan,
-    "task_execute": t_task_execute,
-    "growth_report": t_growth_report,
-    "growth_diagnose": t_growth_diagnose,
-    "growth_strategies": t_growth_strategies,
-    "growth_plan_create": t_growth_plan_create,
-    "growth_retest": t_growth_retest,
-    "growth_cockpit": t_growth_cockpit,
+# 只允许 call_tool 在授权通过后调用实现；防止直接调用 t_* / IMPL 绕过统一授权门。
+_IN_AUTHORIZED_DISPATCH: ContextVar[bool] = ContextVar(
+    "tool_authorized_dispatch", default=False
+)
+
+
+def _guarded_impl(name: str, fn: Callable[..., dict]) -> Callable[..., dict]:
+    def wrapper(payload: dict, execution_context: ToolExecutionContext | None = None) -> dict:
+        if not _IN_AUTHORIZED_DISPATCH.get():
+            return _fail(name, "禁止绕过 call_tool 直接调用工具实现")
+        if execution_context is None:
+            return _fail(name, "缺少可信 ToolExecutionContext，拒绝执行工具")
+        if name == "task_execute":
+            return fn(payload, execution_context=execution_context)
+        return fn(payload)
+
+    wrapper.__name__ = getattr(fn, "__name__", name)
+    return wrapper
+
+
+IMPL: dict[str, Callable[..., dict]] = {
+    "brand_init": _guarded_impl("brand_init", t_brand_init),
+    "brand_scan": _guarded_impl("brand_scan", t_brand_scan),
+    "website_audit": _guarded_impl("website_audit", t_website_audit),
+    "knowledge_search": _guarded_impl("knowledge_search", t_knowledge_search),
+    "content_generate": _guarded_impl("content_generate", t_content_generate),
+    "content_validate": _guarded_impl("content_validate", t_content_validate),
+    "authority_scan": _guarded_impl("authority_scan", t_authority_scan),
+    "ai_test_run": _guarded_impl("ai_test_run", t_ai_test_run),
+    "competitor_scan": _guarded_impl("competitor_scan", t_competitor_scan),
+    "growth_plan": _guarded_impl("growth_plan", t_growth_plan),
+    "task_execute": _guarded_impl("task_execute", t_task_execute),
+    "growth_report": _guarded_impl("growth_report", t_growth_report),
+    "growth_diagnose": _guarded_impl("growth_diagnose", t_growth_diagnose),
+    "growth_strategies": _guarded_impl("growth_strategies", t_growth_strategies),
+    "growth_plan_create": _guarded_impl("growth_plan_create", t_growth_plan_create),
+    "growth_retest": _guarded_impl("growth_retest", t_growth_retest),
+    "growth_cockpit": _guarded_impl("growth_cockpit", t_growth_cockpit),
 }
 
+# 同步覆盖模块级 t_* 名称，直接调用 t_brand_scan(...) 也会被统一拦截。
+for _tool_name, _guarded in IMPL.items():
+    globals()[f"t_{_tool_name}"] = _guarded
 
-def call_tool(name: str, payload: dict) -> dict:
-    """统一入口：参数校验 → 工具实现 → 统一错误结构。"""
+
+def call_tool(
+    name: str,
+    payload: dict,
+    *,
+    execution_context: ToolExecutionContext | None = None,
+) -> dict:
+    """统一工具执行入口：授权通过后才能调用 IMPL。"""
     if name not in TOOL_SPECS:
         return _fail(name, f"未知工具: {name}")
+    if execution_context is None:
+        return _fail(name, "缺少可信 ToolExecutionContext，拒绝执行工具")
+
+    decision = authorize_tool(name, payload, execution_context)
+    if not decision.allowed:
+        return _fail(name, f"授权拒绝: {decision.reason}")
+
     error = _validate(name, payload)
     if error:
         return _fail(name, error)
+    token = _IN_AUTHORIZED_DISPATCH.set(True)
     try:
-        return IMPL[name](payload)
+        if name == "task_execute":
+            return IMPL[name](payload, execution_context=execution_context)
+        return IMPL[name](payload, execution_context=execution_context)
     except Exception as exc:  # 工具异常不外泄堆栈，统一结构化
         return _fail(name, f"{exc.__class__.__name__}: {str(exc)[:200]}")
+    finally:
+        _IN_AUTHORIZED_DISPATCH.reset(token)

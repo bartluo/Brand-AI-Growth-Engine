@@ -3,6 +3,9 @@ import pytest
 
 from app.growth.priority import calculate_priority, priority_band
 from app.growth.tools import TOOL_SPECS, call_tool
+from tool_context_factory import make_tool_context
+
+BRAND_ID = "9c17ffa4-2c4d-42b6-856b-0e4ccefefd48"
 
 
 def test_priority_formula() -> None:
@@ -40,12 +43,18 @@ def test_all_seventeen_tools_registered() -> None:
 
 
 def test_unknown_tool_returns_structured_error() -> None:
-    result = call_tool("not_exist", {})
+    result = call_tool(
+        "not_exist", {}, execution_context=make_tool_context(brand_ids=[BRAND_ID])
+    )
     assert result["ok"] is False
     assert result["error"]
 
 
 def test_missing_required_param_returns_structured_error() -> None:
-    result = call_tool("knowledge_search", {"brand_id": "x"})  # 缺 query
+    result = call_tool(
+        "knowledge_search",
+        {"brand_id": BRAND_ID},  # 缺 query
+        execution_context=make_tool_context(brand_ids=[BRAND_ID]),
+    )
     assert result["ok"] is False
     assert "query" in result["error"]

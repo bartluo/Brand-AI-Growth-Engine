@@ -40,11 +40,19 @@ from app.models import (
     UserBrandPermission,
     UserOrgMember,
 )
+from tool_context_factory import make_tool_context
 
 PREFIX = "p1a8"
 PASSWORD = "P1A8@2026!Strong"
 
 client = TestClient(app)
+
+
+def _ctx(user_id: uuid.UUID, *brand_ids: uuid.UUID) -> object:
+    return make_tool_context(
+        brand_ids=[str(brand_id) for brand_id in brand_ids],
+        actor_id=str(user_id),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -196,11 +204,13 @@ def _make_task(env: dict, brand_id: uuid.UUID, label: str, *,
 
 
 def _make_approval(env: dict, brand_id: uuid.UUID, task_id: uuid.UUID | None,
-                   action: str, status: str = "pending") -> uuid.UUID:
+                   action: str, status: str = "pending",
+                   reviewer: str | None = None) -> uuid.UUID:
     with SessionLocal() as db:
         row = ApprovalRequest(
             brand_id=brand_id, task_id=task_id, action_type=action,
             reason=f"{PREFIX} 历史异常审批复现", status=status,
+            reviewer=reviewer,
         )
         db.add(row)
         db.commit()
@@ -238,7 +248,7 @@ def _log_events(task_id: uuid.UUID) -> list[str]:
 def _stub_tool(monkeypatch) -> list[tuple[str, dict]]:
     calls: list[tuple[str, dict]] = []
 
-    def _fake_call_tool(name: str, payload: dict) -> dict:
+    def _fake_call_tool(name: str, payload: dict, execution_context=None) -> dict:
         calls.append((name, payload))
         return {"ok": True, "tool": name, "data": {"stub": True}, "error": None}
 
@@ -282,6 +292,7 @@ def test_t2_same_brand_approval_created(env) -> None:
     owner = _register(env)
     brand = _make_brand(env, owner["org_id"], "t2")
     task = _make_task(env, brand, "t2")
+    spoofed_reviewer = str(uuid.uuid4())
 
     resp = client.post(
         "/api/v1/growth/approvals",
@@ -290,6 +301,7 @@ def test_t2_same_brand_approval_created(env) -> None:
             "task_id": str(task),
             "action_type": "manual_website_fix",
             "reason": "P1-08 T2 同品牌合法审批",
+            "reviewer": spoofed_reviewer,
         },
         headers=_auth(owner["token"]),
     )
@@ -309,6 +321,23 @@ def test_t2_same_brand_approval_created(env) -> None:
     assert row.brand_id == task_row.brand_id == brand
     assert row.task_id == task_row.id == task
     assert row.action_type == task_row.suggested_action == "manual_website_fix"
+    assert row.reviewer != spoofed_reviewer, "请求体 reviewer 不得覆盖审核主体"
+
+    spoofed_review_reviewer = str(uuid.uuid4())
+    reviewed = client.post(
+        f"/api/v1/growth/approvals/{approval_id}/review",
+        json={
+            "status": "approved",
+            "reviewer": spoofed_review_reviewer,
+            "review_note": "P1-10E-R1 reviewer 绑定验证",
+        },
+        headers=_auth(owner["token"]),
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    with SessionLocal() as db:
+        reviewed_row = db.get(ApprovalRequest, approval_id)
+    assert reviewed_row.reviewer == f"user:{owner['user_id']}"
+    assert reviewed_row.reviewer != spoofed_review_reviewer
 
 
 # =========================================================================== #
@@ -465,12 +494,19 @@ def test_t8_executor_rejects_cross_brand_legacy_approval(env, monkeypatch) -> No
     brand_a = _make_brand(env, owner_a["org_id"], "t8-a")
     brand_b = _make_brand(env, owner_b["org_id"], "t8-b")
     task_b = _make_task(env, brand_b, "t8", action="manual_website_fix")
-    approval = _make_approval(env, brand_a, task_b, "manual_website_fix", status="approved")
+    approval = _make_approval(
+        env, brand_a, task_b, "manual_website_fix", status="approved",
+        reviewer=str(owner_a["user_id"]),
+    )
     calls = _stub_tool(monkeypatch)
 
     from app.growth.executor import execute_task
 
-    result = execute_task(str(task_b), approved=True)
+    result = execute_task(
+        str(task_b),
+        approved=True,
+        execution_context=_ctx(owner_a["user_id"], brand_a, brand_b),
+    )
 
     assert result.get("status") == "blocked", f"T8 未 blocked: {result}"
     assert calls == [], "T8 跨品牌审批仍触发工具调用"
@@ -488,12 +524,19 @@ def test_t9_executor_rejects_action_mismatch(env, monkeypatch) -> None:
     owner = _register(env)
     brand = _make_brand(env, owner["org_id"], "t9")
     task = _make_task(env, brand, "t9", action="manual_website_fix")
-    _make_approval(env, brand, task, "external_publish", status="approved")
+    _make_approval(
+        env, brand, task, "external_publish", status="approved",
+        reviewer=str(owner["user_id"]),
+    )
     calls = _stub_tool(monkeypatch)
 
     from app.growth.executor import execute_task
 
-    result = execute_task(str(task), approved=True)
+    result = execute_task(
+        str(task),
+        approved=True,
+        execution_context=_ctx(owner["user_id"], brand),
+    )
 
     assert result.get("status") == "blocked", f"T9 未 blocked: {result}"
     assert calls == [], "T9 动作不一致审批仍触发工具调用"
@@ -509,12 +552,19 @@ def test_t10_valid_approval_executes_once(env, monkeypatch) -> None:
     owner = _register(env)
     brand = _make_brand(env, owner["org_id"], "t10")
     task = _make_task(env, brand, "t10", action="website_audit", requires_approval=True)
-    approval = _make_approval(env, brand, task, "website_audit", status="approved")
+    approval = _make_approval(
+        env, brand, task, "website_audit", status="approved",
+        reviewer=str(owner["user_id"]),
+    )
     calls = _stub_tool(monkeypatch)
 
     from app.growth.executor import execute_task
 
-    result = execute_task(str(task), approved=True)
+    result = execute_task(
+        str(task),
+        approved=True,
+        execution_context=_ctx(owner["user_id"], brand),
+    )
 
     assert result.get("status") == "done", f"T10 合法审批未执行: {result}"
     assert len(calls) == 1, f"T10 工具调用次数异常: {calls}"
@@ -540,7 +590,11 @@ def test_t11_missing_approval_blocked(env, monkeypatch) -> None:
 
     from app.growth.executor import execute_task
 
-    result = execute_task(str(task), approved=True)
+    result = execute_task(
+        str(task),
+        approved=True,
+        execution_context=_ctx(owner["user_id"], brand),
+    )
 
     assert result.get("status") == "blocked", f"T11 未 blocked: {result}"
     assert calls == []
@@ -562,7 +616,11 @@ def test_t12_task_without_approval_executes(env, monkeypatch) -> None:
 
     from app.growth.executor import execute_task
 
-    result = execute_task(str(task), approved=False)
+    result = execute_task(
+        str(task),
+        approved=False,
+        execution_context=_ctx(owner["user_id"], brand),
+    )
 
     assert result.get("status") == "done", f"T12 普通任务被误伤: {result}"
     assert len(calls) == 1 and calls[0][0] == "growth_plan"

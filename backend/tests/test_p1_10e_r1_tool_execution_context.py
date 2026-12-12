@@ -1,0 +1,1101 @@
+"""P1-10E-R1：可信工具执行上下文与统一授权门专项测试。
+
+覆盖授权基线的 18 项必测场景，并补充 authority_scan 审批、
+website_audit/ai_test_run 零副作用、growth_retest 资源品牌、
+knowledge_search 跨品牌块等高风险路径。
+
+安全约束：仅本地回环 PostgreSQL；拒绝 production；独立前缀 p1e10r1；
+外部 HTTP / LLM / Embedding / 队列 / orchestrator 全部用 spy 隔离；
+拒绝路径必须证明无业务写入、无外部调用、有明确审计记录。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from dataclasses import FrozenInstanceError, replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import delete, func, select
+
+from app.adapters import embedding as embedding_module
+from app.auth.api_key_service import create_api_key, revoke_api_key
+from app.auth.context import AuthContext
+from app.auth.password import hash_password
+from app.auth.tool_authorization import TOOL_PERMISSIONS, TOOL_POLICIES, authorize_tool
+from app.auth.tool_context import (
+    PRODUCTION_TRUST,
+    context_for_http,
+    context_for_system,
+    context_for_worker,
+)
+from app.content_factory import pipeline as content_pipeline
+from app.core.config import settings
+from app.db.session import SessionLocal
+from app.growth import orchestrator as orchestrator_module
+from app.growth import tools as tools_module
+from app.growth.executor import execute_task
+from app.growth.tools import call_tool
+from app.models import (
+    AITestRun,
+    AgentRun,
+    ApiKey,
+    ApprovalRequest,
+    AuthoritySource,
+    Brand,
+    ContentAsset,
+    ContentTopic,
+    ContentVersion,
+    GrowthRetest,
+    GrowthTask,
+    KnowledgeChunk,
+    KnowledgeDocument,
+    Organization,
+    SourceCheck,
+    TaskLog,
+    User,
+    UserBrandPermission,
+    UserOrgMember,
+    WebsiteAudit,
+)
+from app.worker import queue as queue_module
+from tool_context_factory import all_tool_permissions, make_tool_context
+
+PREFIX = "p1e10r1"
+PASSWORD = "P1E10R1@2026!Strong"
+AUDIT_LOGGER = "auth.tool.authorization"
+
+
+# --------------------------------------------------------------------------- #
+# 隔离闸门与清理
+# --------------------------------------------------------------------------- #
+def _db_host() -> str:
+    return settings.database_url.split("@", 1)[-1].split("/", 1)[0] or ""
+
+
+def _assert_isolated_test_db() -> None:
+    assert settings.app_env != "production", "拒绝在 production 执行 P1-10E-R1 安全测试"
+    assert getattr(settings, "is_production", False) is False, "is_production=True，拒绝执行"
+    host = _db_host()
+    assert host.startswith("127.0.0.1") or host.startswith("localhost"), (
+        f"目标数据库非本地回环（{host}），隔离闸门拒绝执行"
+    )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def env():
+    _assert_isolated_test_db()
+    registry: dict[str, list] = {
+        "users": [], "orgs": [], "brands": [], "api_keys": [],
+        "topics": [], "assets": [], "sources": [], "retests": [],
+        "tasks": [], "approvals": [], "runs": [], "task_logs": [],
+        "docs": [], "chunks": [],
+    }
+    yield registry
+    with SessionLocal() as db:
+        if registry["chunks"]:
+            db.execute(delete(KnowledgeChunk).where(KnowledgeChunk.id.in_(registry["chunks"])))
+        if registry["docs"]:
+            db.execute(delete(KnowledgeDocument).where(KnowledgeDocument.id.in_(registry["docs"])))
+        if registry["assets"]:
+            db.execute(delete(ContentVersion).where(ContentVersion.asset_id.in_(registry["assets"])))
+            db.execute(delete(ContentAsset).where(ContentAsset.id.in_(registry["assets"])))
+        if registry["topics"]:
+            db.execute(delete(ContentTopic).where(ContentTopic.id.in_(registry["topics"])))
+        if registry["sources"]:
+            db.execute(delete(SourceCheck).where(SourceCheck.source_id.in_(registry["sources"])))
+            db.execute(delete(AuthoritySource).where(AuthoritySource.id.in_(registry["sources"])))
+        if registry["approvals"]:
+            db.execute(delete(ApprovalRequest).where(ApprovalRequest.id.in_(registry["approvals"])))
+        if registry["retests"]:
+            db.execute(delete(GrowthRetest).where(GrowthRetest.id.in_(registry["retests"])))
+        if registry["task_logs"]:
+            db.execute(delete(TaskLog).where(TaskLog.id.in_(registry["task_logs"])))
+        if registry["runs"]:
+            db.execute(delete(AgentRun).where(AgentRun.id.in_(registry["runs"])))
+        if registry["tasks"]:
+            db.execute(delete(GrowthTask).where(GrowthTask.id.in_(registry["tasks"])))
+        if registry["brands"]:
+            db.execute(delete(WebsiteAudit).where(WebsiteAudit.brand_id.in_(registry["brands"])))
+            db.execute(delete(AITestRun).where(AITestRun.brand_id.in_(registry["brands"])))
+            db.execute(delete(UserBrandPermission).where(
+                UserBrandPermission.brand_id.in_(registry["brands"])
+            ))
+            db.execute(delete(Brand).where(Brand.id.in_(registry["brands"])))
+        if registry["api_keys"]:
+            db.execute(delete(ApiKey).where(ApiKey.id.in_(registry["api_keys"])))
+        if registry["users"]:
+            db.execute(delete(UserBrandPermission).where(
+                UserBrandPermission.user_id.in_(registry["users"])
+            ))
+            db.execute(delete(UserOrgMember).where(UserOrgMember.user_id.in_(registry["users"])))
+            db.execute(delete(User).where(User.id.in_(registry["users"])))
+        if registry["orgs"]:
+            db.execute(delete(UserOrgMember).where(UserOrgMember.org_id.in_(registry["orgs"])))
+            db.execute(delete(Organization).where(Organization.id.in_(registry["orgs"])))
+        db.commit()
+
+
+# --------------------------------------------------------------------------- #
+# 外部调用 / 队列 / Agent spy
+# --------------------------------------------------------------------------- #
+class ExternalSpies:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def http(self, label: str):
+        def _spy(*args, **kwargs):
+            self.calls.append((label, str(args[0]) if args else ""))
+            return {"ok": True, "spy": label}
+        return _spy
+
+    async def _async_spy(self, label: str, *args, **kwargs):
+        self.calls.append((label, str(args[0]) if args else ""))
+        return {"ok": True, "spy": label}
+
+    def install(self, monkeypatch) -> None:
+        monkeypatch.setattr(tools_module, "run_audit", self.http("website_http"))
+        monkeypatch.setattr(tools_module, "run_ai_test", self.http("ai_test_llm"))
+        monkeypatch.setattr(tools_module, "check_source", self.http("authority_http"))
+        monkeypatch.setattr(tools_module, "generate_asset_for_topic",
+                            lambda *a, **k: self._async_spy("content_llm", *a, **k))
+        monkeypatch.setattr(content_pipeline, "evaluate_asset", self.http("content_evaluate"))
+        monkeypatch.setattr(embedding_module, "get_embedding_adapter", self._adapter)
+
+    def _adapter(self):
+        spies = self
+
+        class _Adapter:
+            name = "spy"
+            model = "spy-model"
+
+            def embed_texts(self, texts):
+                spies.calls.append(("embedding", str(texts)))
+                return [[0.0] * settings.embedding_dim for _ in texts]
+
+        return _Adapter()
+
+
+@pytest.fixture()
+def spies(monkeypatch) -> ExternalSpies:
+    spy = ExternalSpies()
+    spy.install(monkeypatch)
+    return spy
+
+
+class QueueSink:
+    def __init__(self) -> None:
+        self.jobs: list[tuple[str, dict]] = []
+
+    async def enqueue_job(self, name: str, params: dict):
+        self.jobs.append((name, params))
+        return f"job-{len(self.jobs)}"
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.fixture()
+def queue_sink(monkeypatch) -> QueueSink:
+    sink = QueueSink()
+
+    async def _create_pool(_settings):
+        return sink
+
+    monkeypatch.setattr(queue_module, "create_pool", _create_pool)
+    return sink
+
+
+@pytest.fixture()
+def agent_spy(monkeypatch):
+    calls: list[tuple[str, object]] = []
+
+    def _spy(run_id: str, context):
+        calls.append((run_id, context))
+        return {"status": "ok", "spy": "orchestrator"}
+
+    monkeypatch.setattr(orchestrator_module, "run_agent", _spy)
+    return calls
+
+
+# --------------------------------------------------------------------------- #
+# 数据工厂
+# --------------------------------------------------------------------------- #
+def _make_org(env: dict, label: str) -> uuid.UUID:
+    with SessionLocal() as db:
+        org = Organization(
+            name=f"{PREFIX} {label} {uuid.uuid4().hex[:8]}",
+            slug=f"{PREFIX}-{label}-{uuid.uuid4().hex[:10]}",
+            status="active",
+        )
+        db.add(org)
+        db.commit()
+        org_id = org.id
+    env["orgs"].append(org_id)
+    return org_id
+
+
+def _make_brand(env: dict, org_id: uuid.UUID, label: str) -> uuid.UUID:
+    with SessionLocal() as db:
+        brand = Brand(
+            name=f"{PREFIX} {label} {uuid.uuid4().hex[:8]}",
+            slug=f"{PREFIX}-{label}-{uuid.uuid4().hex[:10]}",
+            org_id=org_id,
+            status="active",
+        )
+        db.add(brand)
+        db.commit()
+        brand_id = brand.id
+    env["brands"].append(brand_id)
+    return brand_id
+
+
+def _make_user(env: dict, label: str, org_id: uuid.UUID, *,
+               org_role: str = "viewer",
+               brand_roles: dict[uuid.UUID, str] | None = None) -> dict:
+    uname = f"{PREFIX}_{label}_{uuid.uuid4().hex[:10]}"
+    with SessionLocal() as db:
+        user = User(
+            username=uname,
+            email=f"{uname}@{PREFIX}.test.local",
+            hashed_password=hash_password(PASSWORD),
+            full_name=uname,
+            status="active",
+        )
+        db.add(user)
+        db.flush()
+        db.add(UserOrgMember(org_id=org_id, user_id=user.id, role_code=org_role))
+        brand_permission_ids: list[uuid.UUID] = []
+        for brand_id, role_code in (brand_roles or {}).items():
+            perm = UserBrandPermission(
+                user_id=user.id, brand_id=brand_id, role_code=role_code,
+                granted_by=user.id,
+            )
+            db.add(perm)
+            db.flush()
+            brand_permission_ids.append(perm.id)
+        db.commit()
+        user_id = user.id
+    env["users"].append(user_id)
+    return {"user_id": user_id, "brand_permission_ids": brand_permission_ids}
+
+
+def _http_ctx(user: dict, org_id: uuid.UUID, *, request_id: str | None = None):
+    return context_for_http(
+        AuthContext(auth_type="jwt", user_id=str(user["user_id"]), org_id=str(org_id)),
+        request_id=request_id,
+    )
+
+
+def _api_key(env: dict, org_id: uuid.UUID, created_by: uuid.UUID,
+             brand_id: uuid.UUID) -> uuid.UUID:
+    with SessionLocal() as db:
+        record, _ = create_api_key(
+            db,
+            name=f"{PREFIX}-key-{uuid.uuid4().hex[:10]}",
+            org_id=org_id,
+            created_by=created_by,
+            role_code="org_admin",
+            scoped_brand_ids=[brand_id],
+            brand_scope_mode="restricted",
+        )
+        key_id = record.id
+    env["api_keys"].append(key_id)
+    return key_id
+
+
+def _make_agent_run(env: dict, brand_id: uuid.UUID, job_id: str) -> uuid.UUID:
+    with SessionLocal() as db:
+        run = AgentRun(
+            brand_id=brand_id,
+            mode="GROWTH",
+            goal=f"{PREFIX} worker identity chain",
+            status="running",
+            triggered_by=f"{PREFIX}-test",
+            results={"fencing_token": job_id},
+        )
+        db.add(run)
+        db.commit()
+        run_id = run.id
+    env["runs"].append(run_id)
+    return run_id
+
+
+def _make_authority_source(env: dict, brand_id: uuid.UUID) -> uuid.UUID:
+    with SessionLocal() as db:
+        source = AuthoritySource(
+            brand_id=brand_id,
+            name=f"{PREFIX} source",
+            url="https://example.test/source",
+            domain="example.test",
+            source_type="media",
+            trust_level=0.8,
+            status="active",
+        )
+        db.add(source)
+        db.commit()
+        source_id = source.id
+    env["sources"].append(source_id)
+    return source_id
+
+
+def _make_topic(env: dict, brand_id: uuid.UUID) -> uuid.UUID:
+    with SessionLocal() as db:
+        topic = ContentTopic(
+            brand_id=brand_id,
+            title=f"{PREFIX} topic",
+            content_type="blog",
+            target_audience="p1e10r1",
+            target_question="p1e10r1 question",
+            search_intent="informational",
+            keywords=[],
+            outline=[],
+            expected_effect="p1e10r1",
+            status="planned",
+        )
+        db.add(topic)
+        db.commit()
+        topic_id = topic.id
+    env["topics"].append(topic_id)
+    return topic_id
+
+
+def _make_asset(env: dict, brand_id: uuid.UUID, topic_id: uuid.UUID) -> uuid.UUID:
+    with SessionLocal() as db:
+        asset = ContentAsset(
+            brand_id=brand_id,
+            topic_id=topic_id,
+            title=f"{PREFIX} asset",
+            content_type="blog",
+            target_audience="p1e10r1",
+            target_question="p1e10r1 question",
+            keywords=[],
+            outline=[],
+            body="p1e10r1 body with claim 42%",
+            status="draft",
+        )
+        db.add(asset)
+        db.commit()
+        asset_id = asset.id
+    env["assets"].append(asset_id)
+    return asset_id
+
+
+def _make_task(env: dict, brand_id: uuid.UUID, *, action: str = "custom") -> uuid.UUID:
+    with SessionLocal() as db:
+        task = GrowthTask(
+            brand_id=brand_id,
+            title=f"{PREFIX} task",
+            category="test",
+            source_module="test",
+            source_ref={},
+            suggested_action=action,
+            action_payload={},
+            requires_approval=True,
+            status="open",
+        )
+        db.add(task)
+        db.commit()
+        task_id = task.id
+    env["tasks"].append(task_id)
+    return task_id
+
+
+def _make_approval(env: dict, brand_id: uuid.UUID, action_type: str,
+                   reviewer: str, *, task_id: uuid.UUID | None = None) -> uuid.UUID:
+    with SessionLocal() as db:
+        approval = ApprovalRequest(
+            brand_id=brand_id,
+            task_id=task_id,
+            action_type=action_type,
+            target_ref={},
+            payload={},
+            reason=f"{PREFIX} approval",
+            status="approved",
+            reviewer=reviewer,
+            reviewed_at=datetime.now(timezone.utc),
+        )
+        db.add(approval)
+        db.commit()
+        approval_id = approval.id
+    env["approvals"].append(approval_id)
+    return approval_id
+
+
+def _make_cross_brand_knowledge(env: dict, chunk_brand_id: uuid.UUID,
+                                doc_brand_id: uuid.UUID) -> None:
+    with SessionLocal() as db:
+        doc = KnowledgeDocument(
+            brand_id=doc_brand_id,
+            title=f"{PREFIX} cross brand doc",
+            doc_type="manual",
+            source_uri=f"{PREFIX}://cross-brand",
+            source_type="upload",
+            content_hash=uuid.uuid4().hex,
+            status="ready",
+            meta={},
+        )
+        db.add(doc)
+        db.flush()
+        chunk = KnowledgeChunk(
+            document_id=doc.id,
+            brand_id=chunk_brand_id,
+            chunk_index=0,
+            content=f"{PREFIX} cross brand chunk",
+            chunk_hash=uuid.uuid4().hex,
+            embedding=[0.0] * settings.embedding_dim,
+            meta={},
+        )
+        db.add(chunk)
+        db.commit()
+        env["docs"].append(doc.id)
+        env["chunks"].append(chunk.id)
+
+
+def _make_retest(env: dict, brand_id: uuid.UUID) -> uuid.UUID:
+    with SessionLocal() as db:
+        retest = GrowthRetest(
+            brand_id=brand_id,
+            retest_type="custom",
+            trigger="manual",
+            before_data={},
+            after_data={},
+            delta={},
+            test_conditions={},
+            status="pending",
+        )
+        db.add(retest)
+        db.commit()
+        retest_id = retest.id
+    env["retests"].append(retest_id)
+    return retest_id
+
+
+# --------------------------------------------------------------------------- #
+# 副作用快照
+# --------------------------------------------------------------------------- #
+SIDE_EFFECT_MODELS = (
+    WebsiteAudit, AITestRun, SourceCheck, ContentAsset, GrowthTask,
+    AgentRun, TaskLog, ApprovalRequest, KnowledgeDocument,
+)
+
+
+def _snapshot() -> tuple[int, ...]:
+    with SessionLocal() as db:
+        return tuple(
+            int(db.scalar(select(func.count()).select_from(model)) or 0)
+            for model in SIDE_EFFECT_MODELS
+        )
+
+
+def _assert_no_side_effects(before: tuple[int, ...], *, spies: ExternalSpies | None = None,
+                            queue_sink: QueueSink | None = None) -> None:
+    assert _snapshot() == before, "拒绝路径产生了业务数据库写入"
+    if spies is not None:
+        assert spies.calls == [], f"拒绝路径触发外部调用: {spies.calls}"
+    if queue_sink is not None:
+        assert queue_sink.jobs == [], f"拒绝路径新增队列任务: {queue_sink.jobs}"
+
+
+def _deny_result(result: dict, *, keyword: str | None = None) -> None:
+    assert result["ok"] is False, result
+    assert result["data"] is None, result
+    assert result["error"], result
+    if keyword:
+        assert keyword in result["error"], result
+
+
+def _audit_records(caplog) -> list[logging.LogRecord]:
+    return [
+        record for record in caplog.records
+        if record.name == AUDIT_LOGGER and getattr(record, "tool", None)
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# 00：17 个工具策略与统一入口完整性
+# --------------------------------------------------------------------------- #
+def test_00_all_17_tools_have_policy_and_guarded_impl():
+    assert len(tools_module.IMPL) == 17
+    assert set(tools_module.IMPL) == set(TOOL_PERMISSIONS) == set(TOOL_POLICIES)
+    for name, policy in TOOL_POLICIES.items():
+        assert policy.required_permission, name
+        assert policy.brand_source, name
+        assert policy.side_effect is not None, name
+        assert policy.requires_approval is not None, name
+        assert policy.allowed_execution_sources, name
+
+
+# --------------------------------------------------------------------------- #
+# 01-07：JWT 用户身份、品牌与权限
+# --------------------------------------------------------------------------- #
+def test_01_authorized_jwt_user_brand_scan_allowed(env, spies, queue_sink, caplog):
+    org_id = _make_org(env, "org-allowed")
+    brand_id = _make_brand(env, org_id, "brand-allowed")
+    owner = _make_user(env, "owner", org_id, org_role="org_admin")
+    ctx = _http_ctx(owner, org_id, request_id="req-p1e10r1-01")
+
+    before = _snapshot()
+    caplog.set_level(logging.INFO, logger=AUDIT_LOGGER)
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=ctx)
+
+    assert result["ok"] is True, result
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    records = _audit_records(caplog)
+    assert any(
+        record.__dict__.get("tool") == "brand_scan"
+        and record.__dict__.get("allowed") is True
+        and record.__dict__.get("actor_type") == "user"
+        and record.__dict__.get("actor_id") == str(owner["user_id"])
+        and record.__dict__.get("auth_type") == "jwt"
+        and record.__dict__.get("brand_id") == str(brand_id)
+        and record.__dict__.get("permission") == TOOL_PERMISSIONS["brand_scan"]
+        and record.__dict__.get("execution_source") == "http"
+        and record.__dict__.get("request_id") == "req-p1e10r1-01"
+        for record in records
+    ), records
+
+
+def test_02_same_org_unauthorized_brand_denied(env, spies, queue_sink, caplog):
+    org_id = _make_org(env, "org-same")
+    brand_owned = _make_brand(env, org_id, "brand-owned")
+    brand_other = _make_brand(env, org_id, "brand-unowned")
+    viewer = _make_user(env, "viewer-same", org_id, brand_roles={brand_owned: "brand_manager"})
+    ctx = _http_ctx(viewer, org_id)
+
+    before = _snapshot()
+    caplog.set_level(logging.INFO, logger=AUDIT_LOGGER)
+    result = call_tool("brand_scan", {"brand_id": str(brand_other)}, execution_context=ctx)
+
+    _deny_result(result, keyword="授权范围")
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    assert any(
+        record.__dict__.get("tool") == "brand_scan"
+        and record.__dict__.get("allowed") is False
+        and record.__dict__.get("brand_id") == str(brand_other)
+        for record in _audit_records(caplog)
+    )
+
+
+def test_03_cross_org_brand_denied(env, spies, queue_sink):
+    org_a = _make_org(env, "org-a")
+    org_b = _make_org(env, "org-b")
+    brand_b = _make_brand(env, org_b, "brand-b")
+    owner_a = _make_user(env, "owner-a", org_a, org_role="org_admin")
+    ctx = _http_ctx(owner_a, org_a)
+
+    before = _snapshot()
+    result = call_tool("brand_scan", {"brand_id": str(brand_b)}, execution_context=ctx)
+
+    _deny_result(result)
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_04_anonymous_cannot_create_execution_context(env):
+    with pytest.raises(PermissionError, match="anonymous"):
+        context_for_http(AuthContext())
+
+
+def test_05_call_tool_without_execution_context_fails_closed(env, spies, queue_sink):
+    org_id = _make_org(env, "org-no-ctx")
+    brand_id = _make_brand(env, org_id, "brand-no-ctx")
+    before = _snapshot()
+
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)})
+
+    _deny_result(result, keyword="ToolExecutionContext")
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_06_payload_brand_spoof_cannot_change_authorization_scope(env, spies, queue_sink):
+    org_id = _make_org(env, "org-spoof")
+    brand_allowed = _make_brand(env, org_id, "brand-spoof-allowed")
+    brand_denied = _make_brand(env, org_id, "brand-spoof-denied")
+    viewer = _make_user(env, "viewer-spoof", org_id,
+                        brand_roles={brand_allowed: "brand_manager"})
+    ctx = _http_ctx(viewer, org_id)
+    before = _snapshot()
+
+    payload = {
+        "brand_id": str(brand_denied),
+        "triggered_by": str(viewer["user_id"]),
+    }
+    result = call_tool("brand_scan", payload, execution_context=ctx)
+
+    _deny_result(result)
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_07_missing_tool_permission_denied(env, spies, queue_sink):
+    org_id = _make_org(env, "org-perm")
+    brand_id = _make_brand(env, org_id, "brand-perm")
+    allowed_permissions = [p for p in all_tool_permissions() if p != TOOL_PERMISSIONS["brand_init"]]
+    ctx = make_tool_context(brand_ids=[brand_id], permission_codes=allowed_permissions)
+    before = _snapshot()
+
+    result = call_tool("brand_init", {"brand_id": str(brand_id)}, execution_context=ctx)
+
+    _deny_result(result, keyword="权限码")
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+# --------------------------------------------------------------------------- #
+# 08-11：API Key 排队任务、Worker 委托链与任务完整性
+# --------------------------------------------------------------------------- #
+def _api_key_ctx(key_id: uuid.UUID, org_id: uuid.UUID) -> AuthContext:
+    return AuthContext(auth_type="api_key", api_key_id=str(key_id), org_id=str(org_id))
+
+
+def test_08_revoked_api_key_queued_task_denied(env, spies, queue_sink, agent_spy):
+    org_id = _make_org(env, "org-key-revoked")
+    brand_id = _make_brand(env, org_id, "brand-key-revoked")
+    owner = _make_user(env, "owner-key-revoked", org_id, org_role="org_admin")
+    key_id = _api_key(env, org_id, owner["user_id"], brand_id)
+    run_id = _make_agent_run(env, brand_id, "pending-binding")
+    params = queue_module._build_job_params(
+        str(run_id), brand_id, _api_key_ctx(key_id, org_id),
+        source="api_key", entity_label="test",
+    )
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        results = dict(run.results or {})
+        results["fencing_token"] = params["job_id"]
+        run.results = results
+        db.commit()
+    revoke_api_key(key_id)
+    before = _snapshot()
+
+    result = asyncio.run(queue_module.run_growth_agent({}, params))
+
+    assert result["status"] == "rejected", result
+    assert "已撤销" in result["reason"], result
+    assert agent_spy == [], "撤销后的 API Key 任务仍触发了 orchestrator"
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_09_expired_api_key_queued_task_denied(env, spies, queue_sink, agent_spy):
+    org_id = _make_org(env, "org-key-expired")
+    brand_id = _make_brand(env, org_id, "brand-key-expired")
+    owner = _make_user(env, "owner-key-expired", org_id, org_role="org_admin")
+    key_id = _api_key(env, org_id, owner["user_id"], brand_id)
+    run_id = _make_agent_run(env, brand_id, "pending-binding")
+    params = queue_module._build_job_params(
+        str(run_id), brand_id, _api_key_ctx(key_id, org_id),
+        source="api_key", entity_label="test",
+    )
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        results = dict(run.results or {})
+        results["fencing_token"] = params["job_id"]
+        run.results = results
+        db.commit()
+    with SessionLocal() as db:
+        record = db.get(ApiKey, key_id)
+        record.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.commit()
+    before = _snapshot()
+
+    result = asyncio.run(queue_module.run_growth_agent({}, params))
+
+    assert result["status"] == "rejected", result
+    assert "已过期" in result["reason"], result
+    assert agent_spy == [], "过期的 API Key 任务仍触发了 orchestrator"
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_10_legal_worker_delegation_preserves_identity_chain(env, spies, queue_sink, agent_spy):
+    org_id = _make_org(env, "org-worker-ok")
+    brand_id = _make_brand(env, org_id, "brand-worker-ok")
+    owner = _make_user(env, "owner-worker-ok", org_id, org_role="org_admin")
+    ctx_auth = AuthContext(auth_type="jwt", user_id=str(owner["user_id"]), org_id=str(org_id))
+    run_id = _make_agent_run(env, brand_id, "pending-binding")
+    params = queue_module._build_job_params(
+        str(run_id), brand_id, ctx_auth, source="user", entity_label="test",
+    )
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        results = dict(run.results or {})
+        results["fencing_token"] = params["job_id"]
+        run.results = results
+        db.commit()
+    before = _snapshot()
+
+    result = asyncio.run(queue_module.run_growth_agent({}, params))
+
+    assert result["status"] == "ok", result
+    assert len(agent_spy) == 1
+    passed_run_id, passed_context = agent_spy[0]
+    assert passed_run_id == str(run_id)
+    assert passed_context._trust is PRODUCTION_TRUST
+    assert passed_context.actor_type == "delegated"
+    assert passed_context.actor_id == str(owner["user_id"])
+    assert passed_context.auth_type == "jwt"
+    assert passed_context.execution_source == "worker_user"
+    assert passed_context.delegated_by == f"jwt:{owner['user_id']}"
+    assert passed_context.originating_run_id == run_id
+    assert passed_context.job_id == params["job_id"]
+    assert passed_context.fencing_token != params["job_id"]
+
+    with SessionLocal() as db:
+        claimed_run = db.get(AgentRun, run_id)
+    claimed_token = (claimed_run.results or {}).get("fencing_token")
+    assert claimed_token and passed_context.fencing_token == claimed_token
+    assert claimed_run.results.get("claimed_job_id") == params["job_id"]
+
+    replay_result = asyncio.run(queue_module.run_growth_agent({}, params))
+    assert replay_result.get("status") == "rejected", replay_result
+    assert "fencing" in replay_result.get("reason", ""), replay_result
+    assert len(agent_spy) == 1, "重放任务不得再次进入可信 Agent"
+
+    decision = authorize_tool("brand_scan", {"brand_id": str(brand_id)}, passed_context)
+    assert decision.allowed is True, decision
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_11_tampered_job_params_or_signature_rejected(env, spies, agent_spy):
+    org_id = _make_org(env, "org-tamper")
+    brand_id = _make_brand(env, org_id, "brand-tamper")
+    owner = _make_user(env, "owner-tamper", org_id, org_role="org_admin")
+    other = _make_user(env, "other-tamper", org_id, org_role="org_admin")
+    ctx_auth = AuthContext(auth_type="jwt", user_id=str(owner["user_id"]), org_id=str(org_id))
+    params = queue_module._build_job_params(
+        str(uuid.uuid4()), brand_id, ctx_auth, source="user", entity_label="test",
+    )
+    before = _snapshot()
+
+    tampered_actor = dict(params)
+    tampered_actor["user_id"] = str(other["user_id"])
+    with pytest.raises(PermissionError, match="签名"):
+        queue_module._validate_job_params(tampered_actor, "run_growth_agent")
+
+    tampered_signature = dict(params)
+    tampered_signature["signature"] = "0" * 64
+    with pytest.raises(PermissionError, match="签名"):
+        queue_module._validate_job_params(tampered_signature, "run_growth_agent")
+
+    assert agent_spy == []
+    _assert_no_side_effects(before, spies=spies)
+
+
+# --------------------------------------------------------------------------- #
+# 12-14：运行期撤权、system 默认拒绝、直接实现调用拦截
+# --------------------------------------------------------------------------- #
+def test_12_disabled_user_or_revoked_brand_role_denied_on_next_call(env, spies, queue_sink):
+    org_id = _make_org(env, "org-runtime-revoke")
+    brand_id = _make_brand(env, org_id, "brand-runtime-revoke")
+    viewer = _make_user(env, "viewer-runtime", org_id,
+                        brand_roles={brand_id: "brand_manager"})
+    ctx = _http_ctx(viewer, org_id)
+    before = _snapshot()
+
+    assert call_tool("brand_scan", {"brand_id": str(brand_id)},
+                     execution_context=ctx)["ok"] is True
+
+    with SessionLocal() as db:
+        perm = db.get(UserBrandPermission, viewer["brand_permission_ids"][0])
+        db.delete(perm)
+        db.commit()
+    _deny_result(call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=ctx))
+
+    with SessionLocal() as db:
+        user = db.get(User, viewer["user_id"])
+        user.status = "disabled"
+        db.commit()
+    _deny_result(call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=ctx))
+
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_13_system_identity_denied(env, spies, queue_sink, agent_spy):
+    org_id = _make_org(env, "org-system")
+    brand_id = _make_brand(env, org_id, "brand-system")
+    before = _snapshot()
+
+    ctx = context_for_system()
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=ctx)
+    _deny_result(result, keyword="system")
+
+    params = queue_module._build_job_params(
+        str(uuid.uuid4()), brand_id, None, source="system", entity_label="test",
+    )
+    worker_result = asyncio.run(queue_module.run_growth_agent({}, params))
+    assert worker_result["status"] == "rejected", worker_result
+    assert worker_result["reason"] == "system_agent_tool_execution_denied"
+    assert agent_spy == []
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_14_direct_t_impl_or_impl_calls_cannot_bypass_gate(env, spies, queue_sink):
+    org_id = _make_org(env, "org-direct")
+    brand_id = _make_brand(env, org_id, "brand-direct")
+    before = _snapshot()
+
+    direct_t = tools_module.t_brand_scan({"brand_id": str(brand_id)})
+    direct_impl = tools_module.IMPL["brand_scan"]({"brand_id": str(brand_id)})
+
+    _deny_result(direct_t, keyword="绕过")
+    _deny_result(direct_impl, keyword="绕过")
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+# --------------------------------------------------------------------------- #
+# 15-18：审批、资源品牌、payload 注入与审计
+# --------------------------------------------------------------------------- #
+def test_15_approval_reviewer_mismatch_denied_and_approved_flag_forgery_blocked(
+    env, spies, queue_sink
+):
+    org_id = _make_org(env, "org-approval")
+    brand_id = _make_brand(env, org_id, "brand-approval")
+    owner = _make_user(env, "owner-approval", org_id, org_role="org_admin")
+    task_id = _make_task(env, brand_id, action="custom")
+    _make_approval(env, brand_id, "custom", reviewer="someone-else", task_id=task_id)
+    ctx = _http_ctx(owner, org_id)
+    before = _snapshot()
+
+    result = call_tool(
+        "task_execute",
+        {"brand_id": str(brand_id), "task_id": str(task_id), "approved": True},
+        execution_context=ctx,
+    )
+    _deny_result(result, keyword="审批")
+
+    with pytest.raises(PermissionError):
+        execute_task(str(task_id), approved=True, execution_context=ctx)
+
+    with SessionLocal() as db:
+        task = db.get(GrowthTask, task_id)
+        assert task.status == "open", "审批失败时任务不得被改为 running"
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_16_content_resource_real_brand_mismatch_denied(env, spies, queue_sink):
+    org_id = _make_org(env, "org-content")
+    brand_target = _make_brand(env, org_id, "brand-content-target")
+    brand_other = _make_brand(env, org_id, "brand-content-other")
+    topic_other = _make_topic(env, brand_other)
+    asset_other = _make_asset(env, brand_other, topic_other)
+    ctx = make_tool_context(brand_ids=[brand_target, brand_other])
+    before = _snapshot()
+
+    gen = call_tool(
+        "content_generate",
+        {"brand_id": str(brand_target), "topic_id": str(topic_other)},
+        execution_context=ctx,
+    )
+    validate = call_tool(
+        "content_validate",
+        {"brand_id": str(brand_target), "asset_id": str(asset_other)},
+        execution_context=ctx,
+    )
+
+    _deny_result(gen, keyword="品牌")
+    _deny_result(validate, keyword="品牌")
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_17_payload_identity_injection_and_context_mutation_cannot_escalate(
+    env, spies, queue_sink
+):
+    org_id = _make_org(env, "org-injection")
+    brand_allowed = _make_brand(env, org_id, "brand-injection-allowed")
+    brand_denied = _make_brand(env, org_id, "brand-injection-denied")
+    viewer = _make_user(env, "viewer-injection", org_id,
+                        brand_roles={brand_allowed: "brand_manager"})
+    ctx = _http_ctx(viewer, org_id)
+    before = _snapshot()
+
+    injected = {
+        "brand_id": str(brand_allowed),
+        "auth_context": {"auth_type": "jwt", "user_id": str(viewer["user_id"])},
+        "allowed_brand_ids": [str(brand_denied)],
+        "permission_codes": ["*"],
+        "is_super_admin": True,
+        "execution_context": "forged",
+    }
+    _deny_result(call_tool("brand_scan", injected, execution_context=ctx), keyword="payload")
+
+    forged_ctx = replace(ctx, allowed_brand_ids=frozenset({brand_denied}))
+    _deny_result(call_tool("brand_scan", {"brand_id": str(brand_denied)},
+                           execution_context=forged_ctx))
+
+    with pytest.raises(FrozenInstanceError):
+        ctx.allowed_brand_ids = frozenset({brand_denied})  # type: ignore[misc]
+
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_18_audit_log_records_allowed_and_denied_operations(env, spies, queue_sink, caplog):
+    org_id = _make_org(env, "org-audit")
+    brand_id = _make_brand(env, org_id, "brand-audit")
+    owner = _make_user(env, "owner-audit", org_id, org_role="org_admin")
+    viewer = _make_user(env, "viewer-audit", org_id, org_role="viewer")
+    job_id = "audit-fence-001"
+    allowed_ctx = replace(
+        _http_ctx(owner, org_id),
+        originating_run_id=_make_agent_run(env, brand_id, job_id),
+        fencing_token=job_id,
+        execution_source="orchestrator",
+    )
+    denied_ctx = _http_ctx(viewer, org_id)
+    before = _snapshot()
+
+    caplog.set_level(logging.INFO, logger=AUDIT_LOGGER)
+    allowed = call_tool("brand_scan", {"brand_id": str(brand_id)},
+                        execution_context=allowed_ctx)
+    denied = call_tool("brand_init", {"brand_id": str(brand_id)},
+                       execution_context=denied_ctx)
+
+    assert allowed["ok"] is True
+    _deny_result(denied)
+    records = _audit_records(caplog)
+    assert any(
+        record.__dict__.get("allowed") is True
+        and record.__dict__.get("actor_id") == str(owner["user_id"])
+        and record.__dict__.get("brand_id") == str(brand_id)
+        and record.__dict__.get("permission") == TOOL_PERMISSIONS["brand_scan"]
+        and record.__dict__.get("originating_run_id")
+        and record.__dict__.get("fencing_token") == job_id
+        and record.__dict__.get("execution_source") == "orchestrator"
+        for record in records
+    ), records
+    assert any(
+        record.__dict__.get("allowed") is False
+        and record.__dict__.get("actor_id") == str(viewer["user_id"])
+        and record.__dict__.get("brand_id") == str(brand_id)
+        and record.__dict__.get("permission") == TOOL_PERMISSIONS["brand_init"]
+        and record.__dict__.get("execution_source") == "http"
+        for record in records
+    ), records
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+# --------------------------------------------------------------------------- #
+# 19-22：高风险工具专项补充
+# --------------------------------------------------------------------------- #
+def test_19_authority_scan_requires_real_approval_before_external_call(
+    env, spies, queue_sink
+):
+    org_id = _make_org(env, "org-authority")
+    brand_id = _make_brand(env, org_id, "brand-authority")
+    owner = _make_user(env, "owner-authority", org_id, org_role="org_admin")
+    source_id = _make_authority_source(env, brand_id)
+    ctx = _http_ctx(owner, org_id)
+    payload = {"brand_id": str(brand_id), "source_id": str(source_id)}
+    before = _snapshot()
+
+    denied = call_tool("authority_scan", payload, execution_context=ctx)
+    _deny_result(denied, keyword="审批")
+    assert spies.calls == []
+
+    _make_approval(env, brand_id, "authority_scan", reviewer=str(owner["user_id"]))
+    allowed = call_tool("authority_scan", payload, execution_context=ctx)
+    assert allowed["ok"] is True, allowed
+    assert ("authority_http", str(source_id)) in spies.calls
+    _assert_no_side_effects(before, spies=None, queue_sink=queue_sink)
+
+
+def test_20_website_audit_and_ai_test_run_denied_before_write_or_external_call(
+    env, spies, queue_sink
+):
+    org_id = _make_org(env, "org-external")
+    brand_id = _make_brand(env, org_id, "brand-external")
+    ctx = make_tool_context(
+        brand_ids=[brand_id],
+        permission_codes=["brand.view", "brand.edit", "growth.run"],
+    )
+    before = _snapshot()
+
+    audit = call_tool(
+        "website_audit",
+        {"brand_id": str(brand_id), "target_url": "https://example.test", "max_depth": 1},
+        execution_context=ctx,
+    )
+    ai_test = call_tool(
+        "ai_test_run",
+        {"brand_id": str(brand_id), "platform_id": str(uuid.uuid4())},
+        execution_context=ctx,
+    )
+
+    _deny_result(audit, keyword="权限码")
+    _deny_result(ai_test, keyword="权限码")
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_21_growth_retest_resolves_brand_from_resource(env, spies, queue_sink, caplog):
+    org_id = _make_org(env, "org-retest")
+    brand_target = _make_brand(env, org_id, "brand-retest-target")
+    brand_resource = _make_brand(env, org_id, "brand-retest-resource")
+    retest_id = _make_retest(env, brand_resource)
+    restricted_ctx = make_tool_context(brand_ids=[brand_target])
+    both_ctx = make_tool_context(brand_ids=[brand_target, brand_resource])
+    before = _snapshot()
+
+    denied = call_tool(
+        "growth_retest",
+        {"brand_id": str(brand_target), "retest_id": str(retest_id)},
+        execution_context=restricted_ctx,
+    )
+    _deny_result(denied)
+
+    caplog.set_level(logging.INFO, logger=AUDIT_LOGGER)
+    allowed = call_tool(
+        "growth_retest",
+        {"brand_id": str(brand_target), "retest_id": str(retest_id)},
+        execution_context=both_ctx,
+    )
+    assert allowed["ok"] is True, allowed
+    assert any(
+        record.__dict__.get("tool") == "growth_retest"
+        and record.__dict__.get("allowed") is True
+        and record.__dict__.get("brand_id") == str(brand_resource)
+        for record in _audit_records(caplog)
+    ), _audit_records(caplog)
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_22_knowledge_cross_brand_chunk_denied_before_embedding(env, spies, queue_sink):
+    org_id = _make_org(env, "org-knowledge")
+    brand_target = _make_brand(env, org_id, "brand-knowledge-target")
+    brand_doc = _make_brand(env, org_id, "brand-knowledge-doc")
+    _make_cross_brand_knowledge(env, brand_target, brand_doc)
+    ctx = make_tool_context(brand_ids=[brand_target, brand_doc])
+    before = _snapshot()
+
+    result = call_tool(
+        "knowledge_search",
+        {"brand_id": str(brand_target), "query": "p1e10r1", "top_k": 5},
+        execution_context=ctx,
+    )
+
+    _deny_result(result, keyword="品牌")
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_23_api_key_permission_revocation_takes_effect_on_next_tool_call(
+    env, spies, queue_sink
+):
+    org_id = _make_org(env, "org-key-perm-change")
+    brand_id = _make_brand(env, org_id, "brand-key-perm-change")
+    owner = _make_user(env, "owner-key-perm-change", org_id, org_role="org_admin")
+    key_id = _api_key(env, org_id, owner["user_id"], brand_id)
+    run_id = _make_agent_run(env, brand_id, "pending-binding")
+    ctx = context_for_worker(
+        "api_key", key_id,
+        originating_run_id=run_id, fencing_token="pending-binding",
+        job_id="pending-binding",
+    )
+    before = _snapshot()
+
+    assert authorize_tool("brand_scan", {"brand_id": str(brand_id)}, ctx).allowed is True
+
+    with SessionLocal() as db:
+        record = db.get(ApiKey, key_id)
+        record.role_code = "viewer"
+        record.permission_codes = ["dashboard.view"]
+        db.commit()
+
+    decision = authorize_tool("brand_scan", {"brand_id": str(brand_id)}, ctx)
+    assert decision.allowed is False, decision
+    assert "权限码" in decision.reason, decision
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
