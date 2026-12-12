@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 
 from app.auth.resolver import ResolvedUser
+from app.auth.worker_claim import WorkerClaimProof, validate_worker_claim
 from app.db.session import SessionLocal
 from app.models import ApiKey, Brand, User
 
@@ -61,6 +62,7 @@ class ToolExecutionContext:
     fencing_token: str | None = None
     request_id: str | None = None
     job_id: str | None = None
+    worker_claim: WorkerClaimProof | None = None
     is_super_admin: bool = False
     # 信任标记与签发令牌没有生产默认值：直接实例化的上下文一律不可信。
     _trust: object = field(default=_UNTRUSTED_TRUST, repr=False, compare=False)
@@ -191,7 +193,8 @@ def _build_context(snapshot: PrincipalSnapshot, *, actor_type: str,
                    delegated_by: str | None = None,
                    fencing_token: str | None = None,
                    request_id: str | None = None,
-                   job_id: str | None = None) -> ToolExecutionContext:
+                   job_id: str | None = None,
+                   worker_claim: WorkerClaimProof | None = None) -> ToolExecutionContext:
     issued = datetime.now(timezone.utc)
     return ToolExecutionContext(
         actor_type=actor_type,
@@ -209,6 +212,7 @@ def _build_context(snapshot: PrincipalSnapshot, *, actor_type: str,
         fencing_token=fencing_token,
         request_id=request_id,
         job_id=job_id,
+        worker_claim=worker_claim,
         is_super_admin=snapshot.is_super_admin,
         _trust=_PRODUCTION_TRUST,
         _issuer=_ISSUER_TOKEN,
@@ -241,28 +245,35 @@ def context_for_http(auth_context, *, request_id: str | None = None) -> ToolExec
     raise PermissionError("anonymous / 未知主体不能创建工具执行上下文")
 
 
-def context_for_worker(auth_type: str, principal_id: uuid.UUID | str, *,
-                       originating_run_id: uuid.UUID | str | None = None,
-                       fencing_token: str | None = None,
-                       job_id: str | None = None) -> ToolExecutionContext:
-    """Worker 委托工厂：从数据库重建原始主体，不采信排队时的权限快照。"""
-    if auth_type == "jwt":
-        snapshot = reload_jwt_principal(principal_id)
+def context_for_worker(claim: WorkerClaimProof) -> ToolExecutionContext:
+    """Worker 委托工厂：只接受真实领取后签发的证明，不接收裸字符串。
+
+    工厂会独立验证证明并重新查库确认当前 claim 有效，再从数据库重建原始主体；
+    身份、run_id、job_id、claim_token 一律来自证明，不采信普通调用方字段。
+    """
+    if not isinstance(claim, WorkerClaimProof):
+        raise PermissionError("Worker 上下文必须由已签发的 Worker Claim 证明创建")
+    state = validate_worker_claim(claim)
+    if claim.subject_type == "jwt":
+        snapshot = reload_jwt_principal(claim.subject_id)
         source = "worker_user"
-    elif auth_type == "api_key":
-        snapshot = reload_api_key_principal(principal_id)
+    elif claim.subject_type == "api_key":
+        snapshot = reload_api_key_principal(claim.subject_id)
         source = "worker_api_key"
     else:
-        raise PermissionError(f"未知 Worker 委托身份 auth_type={auth_type}")
+        raise PermissionError(f"未知 Worker 委托身份 auth_type={claim.subject_type}")
+    if snapshot.actor_id != claim.subject_id:
+        raise PermissionError("Worker Claim 主体与数据库当前主体不一致")
     return _build_context(
         snapshot,
         actor_type="delegated",
         execution_source=source,
         ttl_seconds=WORKER_CONTEXT_TTL_SECONDS,
-        originating_run_id=originating_run_id,
-        delegated_by=f"{auth_type}:{snapshot.actor_id}",
-        fencing_token=fencing_token,
-        job_id=job_id,
+        originating_run_id=state["run_id"],
+        delegated_by=f"{claim.subject_type}:{snapshot.actor_id}",
+        fencing_token=claim.claim_token,
+        job_id=claim.job_id,
+        worker_claim=claim,
     )
 
 

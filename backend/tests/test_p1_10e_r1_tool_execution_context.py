@@ -12,13 +12,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from sqlalchemy import delete, func, select
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.adapters import embedding as embedding_module
 from app.auth import tool_context as tool_context_module
@@ -35,6 +38,8 @@ from app.auth.tool_context import (
     derive_context,
     trust_level,
 )
+import app.auth.worker_claim as worker_claim_module
+from app.auth.worker_claim import WorkerClaimProof
 from app.content_factory import pipeline as content_pipeline
 from app.core.config import settings
 from app.db.session import SessionLocal
@@ -325,6 +330,21 @@ def _make_agent_run(env: dict, brand_id: uuid.UUID, job_id: str) -> uuid.UUID:
         run_id = run.id
     env["runs"].append(run_id)
     return run_id
+
+
+def _issue_worker_claim_proof(run_id: uuid.UUID, job_id: str, *,
+                              subject_type: str, subject_id: object,
+                              source: str) -> WorkerClaimProof:
+    """走真实领取函数 + 私有签发入口生成合法证明。"""
+    receipt = queue_module._claim_agent_run_fencing_token(
+        str(run_id), job_id,
+        source=source, subject_type=subject_type, subject_id=subject_id,
+    )
+    return worker_claim_module.seal_worker_claim(receipt)
+
+
+def _worker_ctx_from_proof(proof: WorkerClaimProof) -> ToolExecutionContext:
+    return context_for_worker(proof)
 
 
 def _make_authority_source(env: dict, brand_id: uuid.UUID) -> uuid.UUID:
@@ -946,9 +966,11 @@ def test_18_audit_log_records_allowed_and_denied_operations(env, spies, queue_si
     viewer = _make_user(env, "viewer-audit", org_id, org_role="viewer")
     job_id = "audit-fence-001"
     run_id = _make_agent_run(env, brand_id, job_id)
+    proof = _issue_worker_claim_proof(
+        run_id, job_id, subject_type="jwt", subject_id=owner["user_id"], source="user"
+    )
     allowed_ctx = bind_execution_source(
-        context_for_worker("jwt", owner["user_id"], originating_run_id=run_id,
-                           fencing_token=job_id, job_id=job_id),
+        context_for_worker(proof),
         execution_source="orchestrator",
     )
     denied_ctx = _http_ctx(viewer, org_id)
@@ -969,7 +991,7 @@ def test_18_audit_log_records_allowed_and_denied_operations(env, spies, queue_si
         and record.__dict__.get("brand_id") == str(brand_id)
         and record.__dict__.get("permission") == TOOL_PERMISSIONS["brand_scan"]
         and record.__dict__.get("originating_run_id")
-        and record.__dict__.get("fencing_token") == job_id
+        and record.__dict__.get("fencing_token") == proof.claim_token
         and record.__dict__.get("execution_source") == "orchestrator"
         for record in records
     ), records
@@ -1097,11 +1119,11 @@ def test_23_api_key_permission_revocation_takes_effect_on_next_tool_call(
     owner = _make_user(env, "owner-key-perm-change", org_id, org_role="org_admin")
     key_id = _api_key(env, org_id, owner["user_id"], brand_id)
     run_id = _make_agent_run(env, brand_id, "pending-binding")
-    ctx = context_for_worker(
-        "api_key", key_id,
-        originating_run_id=run_id, fencing_token="pending-binding",
-        job_id="pending-binding",
+    proof = _issue_worker_claim_proof(
+        run_id, "pending-binding", subject_type="api_key",
+        subject_id=key_id, source="api_key"
     )
+    ctx = context_for_worker(proof)
     before = _snapshot()
 
     assert authorize_tool("brand_scan", {"brand_id": str(brand_id)}, ctx).allowed is True
@@ -1335,16 +1357,17 @@ def test_h1_14_worker_factory_still_creates_valid_context(env, spies, queue_sink
     owner = _make_user(env, "owner-h1-worker", org_id, org_role="org_admin")
     key_id = _api_key(env, org_id, owner["user_id"], brand_id)
     run_id = _make_agent_run(env, brand_id, "h1-worker-binding")
-    ctx = context_for_worker(
-        "api_key", key_id,
-        originating_run_id=run_id, fencing_token="h1-worker-binding",
-        job_id="h1-worker-binding",
+    proof = _issue_worker_claim_proof(
+        run_id, "h1-worker-binding", subject_type="api_key",
+        subject_id=key_id, source="api_key"
     )
+    ctx = context_for_worker(proof)
 
     assert trust_level(ctx) == "production"
     assert ctx.execution_source == "worker_api_key"
     assert ctx.originating_run_id == run_id
-    assert ctx.fencing_token == "h1-worker-binding"
+    assert ctx.fencing_token == proof.claim_token
+    assert ctx.fencing_token != "h1-worker-binding"
 
     before = _snapshot()
     result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=ctx)
@@ -1392,11 +1415,11 @@ def test_h1_16_direct_impl_and_t_star_calls_still_blocked(env):
 # P1-10E-R1-H2：封闭 with_run_binding 对 fencing token 的绕过路径
 # --------------------------------------------------------------------------- #
 def _worker_bound_ctx(user: dict, run_id: uuid.UUID, job_id: str) -> ToolExecutionContext:
-    """生产 Worker 工厂上下文：fencing token 只能由任务领取流程提供。"""
-    return context_for_worker(
-        "jwt", user["user_id"],
-        originating_run_id=run_id, fencing_token=job_id, job_id=job_id,
+    """生产 Worker 工厂上下文：fencing token 只能来自真实领取后的证明。"""
+    proof = _issue_worker_claim_proof(
+        run_id, job_id, subject_type="jwt", subject_id=user["user_id"], source="user"
     )
+    return context_for_worker(proof)
 
 
 def test_h2_01_http_context_cannot_set_fencing_token(env, spies, queue_sink, monkeypatch):
@@ -1519,25 +1542,52 @@ def test_h2_06_no_leftover_with_run_binding_call_sites():
     assert not hasattr(ToolExecutionContext, "with_run_binding")
 
 
-def test_h2_07_worker_factory_still_binds_fencing_token(env, spies, queue_sink, caplog):
+def test_h2_07_worker_factory_still_binds_fencing_token(
+    env, spies, queue_sink, caplog, monkeypatch
+):
     org_id = _make_org(env, "org-h2-worker-fence")
     brand_id = _make_brand(env, org_id, "brand-h2-worker-fence")
     owner = _make_user(env, "owner-h2-worker-fence", org_id, org_role="org_admin")
     job_id = "h2-claim-005"
     run_id = _make_agent_run(env, brand_id, job_id)
-    ctx = _worker_bound_ctx(owner, run_id, job_id)
+
+    # 旧接口：任意字符串直接换生产 Worker 上下文，必须已经不存在。
+    with pytest.raises(TypeError):
+        context_for_worker(
+            "jwt", owner["user_id"], originating_run_id=run_id,
+            fencing_token=job_id, job_id=job_id,
+        )
+
+    # 即使直接在生产上下文上塞回原始 job_id，没有领取证明也必须拒绝。
+    http_ctx = _http_ctx(owner, org_id)
+    forged = replace(http_ctx, originating_run_id=run_id, job_id=job_id,
+                     fencing_token=job_id)
+    impl_calls = _impl_spy(monkeypatch)
+    forged_before = _snapshot()
+    forged_result = call_tool("brand_scan", {"brand_id": str(brand_id)},
+                              execution_context=forged)
+    _deny_result(forged_result, keyword="Worker Claim 证明")
+    assert impl_calls == []
+    _assert_no_side_effects(forged_before, spies=spies, queue_sink=queue_sink)
+
+    # 合法领取后，fencing token 才是轮换值，授权服务放行。
+    proof = _issue_worker_claim_proof(
+        run_id, job_id, subject_type="jwt", subject_id=owner["user_id"], source="user"
+    )
+    ctx = context_for_worker(proof)
     before = _snapshot()
 
     caplog.set_level(logging.INFO, logger=AUDIT_LOGGER)
     result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=ctx)
 
     assert result["ok"] is True, result
-    assert ctx.fencing_token == job_id
+    assert ctx.fencing_token == proof.claim_token
+    assert ctx.fencing_token != job_id
     assert ctx.execution_source == "worker_user"
     records = _audit_records(caplog)
     assert any(
         record.__dict__.get("allowed") is True
-        and record.__dict__.get("fencing_token") == job_id
+        and record.__dict__.get("fencing_token") == proof.claim_token
         and record.__dict__.get("execution_source") == "worker_user"
         for record in records
     ), records
@@ -1672,3 +1722,368 @@ def test_h2_12_all_fencing_rejections_have_no_side_effects(env, spies, queue_sin
 
     assert impl_calls == [], "拒绝路径不得执行 IMPL"
     _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+# --------------------------------------------------------------------------- #
+# P1-10E-R1-H3：Worker Claim Provenance 与 fencing token 可信签发
+# --------------------------------------------------------------------------- #
+def _h3_setup(env, name: str, *, source: str = "user", job_id: str | None = None) -> dict:
+    org_id = _make_org(env, f"org-h3-{name}")
+    brand_id = _make_brand(env, org_id, f"brand-h3-{name}")
+    owner = _make_user(env, f"owner-h3-{name}", org_id, org_role="org_admin")
+    key_id = None
+    if source == "api_key":
+        key_id = _api_key(env, org_id, owner["user_id"], brand_id)
+    resolved_job = job_id or f"h3-{name}-job"
+    run_id = _make_agent_run(env, brand_id, resolved_job)
+    if source == "api_key":
+        subject_type, subject_id, claim_source = "api_key", key_id, "api_key"
+    else:
+        subject_type, subject_id, claim_source = "jwt", owner["user_id"], "user"
+    proof = _issue_worker_claim_proof(
+        run_id, resolved_job, subject_type=subject_type,
+        subject_id=subject_id, source=claim_source,
+    )
+    ctx = context_for_worker(proof)
+    return {
+        "org_id": org_id,
+        "brand_id": brand_id,
+        "owner": owner,
+        "key_id": key_id,
+        "job_id": resolved_job,
+        "run_id": run_id,
+        "proof": proof,
+        "ctx": ctx,
+        "subject_type": subject_type,
+        "subject_id": subject_id,
+        "claim_source": claim_source,
+    }
+
+
+def _h3_denied(ctx, brand_id, spies, queue_sink, monkeypatch, keyword: str):
+    impl_calls = _impl_spy(monkeypatch)
+    before = _snapshot()
+    decision = authorize_tool("brand_scan", {"brand_id": str(brand_id)}, ctx)
+    assert decision.allowed is False, decision
+    result = call_tool("brand_scan", {"brand_id": str(brand_id)}, execution_context=ctx)
+    _deny_result(result, keyword=keyword)
+    assert impl_calls == [], "拒绝路径不得执行 IMPL"
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+    return result
+
+
+def test_h3_01_raw_job_id_cannot_create_worker_authorization(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "raw-job")
+    with pytest.raises(TypeError):
+        context_for_worker(
+            "jwt", data["owner"]["user_id"],
+            originating_run_id=data["run_id"], fencing_token=data["job_id"],
+            job_id=data["job_id"],
+        )
+    forged = replace(
+        _http_ctx(data["owner"], data["org_id"]),
+        originating_run_id=data["run_id"], job_id=data["job_id"],
+        fencing_token=data["job_id"],
+    )
+    _h3_denied(forged, data["brand_id"], spies, queue_sink, monkeypatch,
+               "Worker Claim 证明")
+
+
+def test_h3_02_arbitrary_fencing_string_cannot_authorize(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "arbitrary-fence")
+    forged = replace(data["ctx"], fencing_token="arbitrary-fencing-string")
+    _h3_denied(forged, data["brand_id"], spies, queue_sink, monkeypatch,
+               "fencing token 与 AgentRun 绑定不一致")
+
+
+def test_h3_03_unclaimed_run_cannot_issue_proof(env):
+    org_id = _make_org(env, "org-h3-unclaimed")
+    brand_id = _make_brand(env, org_id, "brand-h3-unclaimed")
+    owner = _make_user(env, "owner-h3-unclaimed", org_id, org_role="org_admin")
+    run_id = _make_agent_run(env, brand_id, "h3-unclaimed-job")
+    with pytest.raises(PermissionError):
+        _issue_worker_claim_proof(
+            run_id, "different-job", subject_type="jwt",
+            subject_id=owner["user_id"], source="user",
+        )
+    with pytest.raises(PermissionError):
+        worker_claim_module.new_worker_claim_receipt(
+            run_id=run_id, job_id="h3-unclaimed-job",
+            claim_token="h3-unclaimed-job", subject_type="jwt",
+            subject_id=owner["user_id"], source="user",
+            claimed_at=datetime.now(timezone.utc), _issuer=object(),
+        )
+    with pytest.raises(PermissionError):
+        worker_claim_module.seal_worker_claim(object())
+
+
+def test_h3_04_no_provenance_cannot_create_or_authorize(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "no-proof")
+    with pytest.raises(PermissionError):
+        context_for_worker(None)  # type: ignore[arg-type]
+    no_proof = replace(data["ctx"], worker_claim=None)
+    _h3_denied(no_proof, data["brand_id"], spies, queue_sink, monkeypatch,
+               "Worker Claim 证明")
+
+
+def test_h3_05_forged_proof_rejected(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "forged-proof")
+    forged_proof = replace(data["proof"], signature="00" * 32)
+    forged_ctx = replace(data["ctx"], worker_claim=forged_proof)
+    _h3_denied(forged_ctx, data["brand_id"], spies, queue_sink, monkeypatch,
+               "签名校验失败")
+
+
+def test_h3_06_tampered_run_id_rejected(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "tamper-run")
+    fake_run = uuid.uuid4()
+    fake_proof = replace(data["proof"], run_id=fake_run)
+    fake_ctx = replace(data["ctx"], worker_claim=fake_proof, originating_run_id=fake_run)
+    _h3_denied(fake_ctx, data["brand_id"], spies, queue_sink, monkeypatch,
+               "签名校验失败")
+
+
+def test_h3_07_tampered_job_id_rejected(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "tamper-job")
+    fake_job = "h3-tampered-job"
+    fake_proof = replace(data["proof"], job_id=fake_job)
+    fake_ctx = replace(data["ctx"], worker_claim=fake_proof, job_id=fake_job)
+    _h3_denied(fake_ctx, data["brand_id"], spies, queue_sink, monkeypatch,
+               "claim_token 不是领取后轮换值")
+
+
+def test_h3_08_tampered_subject_id_rejected(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "tamper-subject")
+    other = _make_user(env, "owner2-h3-tamper-subject", data["org_id"],
+                       org_role="org_admin")
+    fake_subject = str(other["user_id"])
+    fake_proof = replace(data["proof"], subject_id=fake_subject)
+    fake_ctx = replace(data["ctx"], worker_claim=fake_proof, actor_id=fake_subject)
+    _h3_denied(fake_ctx, data["brand_id"], spies, queue_sink, monkeypatch,
+               "签名校验失败")
+
+
+def test_h3_09_tampered_claim_token_rejected(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "tamper-token")
+    fake_token = f"{data['job_id']}:forged"
+    fake_proof = replace(data["proof"], claim_token=fake_token)
+    fake_ctx = replace(data["ctx"], worker_claim=fake_proof, fencing_token=fake_token)
+    _h3_denied(fake_ctx, data["brand_id"], spies, queue_sink, monkeypatch,
+               "签名校验失败")
+
+
+def test_h3_10_expired_proof_rejected(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "expired-proof")
+    expired_payload = replace(
+        data["proof"], expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)
+    )
+    expired_proof = worker_claim_module._replace_proof_for_signing(
+        expired_payload,
+        worker_claim_module._sign(expired_payload),
+        worker_claim_module._SEALED,
+    )
+    expired_ctx = replace(data["ctx"], worker_claim=expired_proof)
+    _h3_denied(expired_ctx, data["brand_id"], spies, queue_sink, monkeypatch,
+               "证明已过期")
+
+
+def test_h3_11_rotated_claim_old_proof_rejected(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "rotated")
+    with SessionLocal() as db:
+        run = db.get(AgentRun, data["run_id"])
+        results = dict(run.results or {})
+        results["fencing_token"] = "h3-rotated-new-token"
+        results["claimed_job_id"] = data["job_id"]
+        run.results = results
+        flag_modified(run, "results")
+        db.commit()
+    _h3_denied(data["ctx"], data["brand_id"], spies, queue_sink, monkeypatch,
+               "fencing token 与 AgentRun 绑定不一致")
+
+
+def test_h3_12_finished_agent_run_rejected(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "finished-run")
+    with SessionLocal() as db:
+        run = db.get(AgentRun, data["run_id"])
+        run.status = "done"
+        db.commit()
+    _h3_denied(data["ctx"], data["brand_id"], spies, queue_sink, monkeypatch,
+               "AgentRun 已结束")
+
+
+def test_h3_13_replaying_same_job_cannot_claim_twice(env):
+    data = _h3_setup(env, "replay")
+    with pytest.raises(PermissionError):
+        _issue_worker_claim_proof(
+            data["run_id"], data["job_id"], subject_type="jwt",
+            subject_id=data["owner"]["user_id"], source="user",
+        )
+
+
+def test_h3_14_http_context_cannot_obtain_worker_claim(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "http-claim")
+    http_ctx = _http_ctx(data["owner"], data["org_id"])
+    assert http_ctx.worker_claim is None
+    forged = replace(
+        http_ctx, worker_claim=data["proof"],
+        originating_run_id=data["run_id"], job_id=data["job_id"],
+        fencing_token=data["proof"].claim_token,
+    )
+    _h3_denied(forged, data["brand_id"], spies, queue_sink, monkeypatch,
+               "HTTP 上下文不得携带 Worker Claim 证明")
+
+
+def test_h3_15_test_context_cannot_upgrade_to_worker(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "test-upgrade")
+    test_ctx = make_tool_context(brand_ids=[data["brand_id"]])
+    forged = replace(
+        test_ctx, execution_source="worker_user", worker_claim=data["proof"],
+        originating_run_id=data["run_id"], job_id=data["job_id"],
+        fencing_token=data["proof"].claim_token,
+    )
+    _h3_denied(forged, data["brand_id"], spies, queue_sink, monkeypatch,
+               "测试信任标记不能用于生产来源")
+
+
+def test_h3_16_legal_claim_signs_proof_and_executes(env, spies, queue_sink, agent_spy):
+    data = _h3_setup(env, "legal")
+    assert isinstance(data["proof"], WorkerClaimProof)
+    assert isinstance(data["proof"].signature, str) and data["proof"].signature
+    assert data["proof"].claim_token.startswith(f"{data['job_id']}:")
+    assert data["proof"].claim_token != data["job_id"]
+    assert worker_claim_module.validate_worker_claim(data["proof"])["run_id"] == data["run_id"]
+    before = _snapshot()
+    result = call_tool("brand_scan", {"brand_id": str(data["brand_id"])},
+                       execution_context=data["ctx"])
+    assert result["ok"] is True, result
+    _assert_no_side_effects(before, spies=spies, queue_sink=queue_sink)
+
+
+def test_h3_17_revoked_api_key_worker_execution_rejected(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "revoked-key", source="api_key")
+    with SessionLocal() as db:
+        key = db.get(ApiKey, data["key_id"])
+        key.status = "revoked"
+        db.commit()
+    _h3_denied(data["ctx"], data["brand_id"], spies, queue_sink, monkeypatch,
+               "API Key 已失效")
+
+
+def test_h3_18_claim_metadata_invalidation_prevents_impl(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "claim-invalid")
+    with SessionLocal() as db:
+        run = db.get(AgentRun, data["run_id"])
+        results = dict(run.results or {})
+        results["claimed_job_id"] = "different-job"
+        run.results = results
+        flag_modified(run, "results")
+        db.commit()
+    _h3_denied(data["ctx"], data["brand_id"], spies, queue_sink, monkeypatch,
+               "claimed_job_id")
+
+
+def test_h3_19_concurrent_claims_only_one_wins(env):
+    org_id = _make_org(env, "org-h3-concurrent")
+    brand_id = _make_brand(env, org_id, "brand-h3-concurrent")
+    owner = _make_user(env, "owner-h3-concurrent", org_id, org_role="org_admin")
+    job_id = "h3-concurrent-job"
+    run_id = _make_agent_run(env, brand_id, job_id)
+    barrier = threading.Barrier(2)
+
+    def _claim():
+        barrier.wait()
+        try:
+            return _issue_worker_claim_proof(
+                run_id, job_id, subject_type="jwt",
+                subject_id=owner["user_id"], source="user",
+            )
+        except PermissionError as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _: _claim(), range(2)))
+
+    winners = [item for item in outcomes if isinstance(item, WorkerClaimProof)]
+    losers = [item for item in outcomes if isinstance(item, str)]
+    assert len(winners) == 1, outcomes
+    assert len(losers) == 1, outcomes
+    assert "fencing token" in losers[0], outcomes
+
+
+def test_h3_20_duplicate_delivery_rejected_after_first_claim(env, spies, queue_sink, agent_spy):
+    org_id = _make_org(env, "org-h3-duplicate")
+    brand_id = _make_brand(env, org_id, "brand-h3-duplicate")
+    owner = _make_user(env, "owner-h3-duplicate", org_id, org_role="org_admin")
+    run_id = _make_agent_run(env, brand_id, "pending-binding")
+    ctx_auth = AuthContext(auth_type="jwt", user_id=str(owner["user_id"]), org_id=str(org_id))
+    params = queue_module._build_job_params(
+        str(run_id), brand_id, ctx_auth, source="user", entity_label="h3-test",
+    )
+    with SessionLocal() as db:
+        run = db.get(AgentRun, run_id)
+        results = dict(run.results or {})
+        results["fencing_token"] = params["job_id"]
+        run.results = results
+        db.commit()
+
+    first = asyncio.run(queue_module.run_growth_agent({}, params))
+    second = asyncio.run(queue_module.run_growth_agent({}, params))
+    assert first["status"] == "ok", first
+    assert second["status"] == "rejected", second
+    assert "fencing token" in second["reason"], second
+    assert len(agent_spy) == 1, "重复投递不得再次进入 orchestrator"
+
+
+def test_h3_21_old_worker_denied_after_new_claim(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "new-claim")
+    new_job = "h3-new-claim-job"
+    with SessionLocal() as db:
+        run = db.get(AgentRun, data["run_id"])
+        results = dict(run.results or {})
+        results["fencing_token"] = new_job
+        run.results = results
+        flag_modified(run, "results")
+        db.commit()
+    _issue_worker_claim_proof(
+        data["run_id"], new_job, subject_type="jwt",
+        subject_id=data["owner"]["user_id"], source="user",
+    )
+    _h3_denied(data["ctx"], data["brand_id"], spies, queue_sink, monkeypatch,
+               "fencing token 与 AgentRun 绑定不一致")
+
+
+def test_h3_22_authorization_revoked_during_worker_execution(
+    env, spies, queue_sink, monkeypatch
+):
+    data = _h3_setup(env, "authz-revoke", source="api_key")
+    with SessionLocal() as db:
+        key = db.get(ApiKey, data["key_id"])
+        key.role_code = "viewer"
+        key.permission_codes = ["dashboard.view"]
+        db.commit()
+    _h3_denied(data["ctx"], data["brand_id"], spies, queue_sink, monkeypatch,
+               "权限码")
+
+
+def test_h3_23_api_key_revoked_during_worker_execution(env, spies, queue_sink, monkeypatch):
+    data = _h3_setup(env, "key-revoke", source="api_key")
+    with SessionLocal() as db:
+        revoke_api_key(db, data["key_id"])
+        db.commit()
+    _h3_denied(data["ctx"], data["brand_id"], spies, queue_sink, monkeypatch,
+               "API Key 已失效")
+
+
+def test_h3_24_expired_queued_job_does_not_issue_claim(env, spies, queue_sink, agent_spy):
+    org_id = _make_org(env, "org-h3-expired-queue")
+    brand_id = _make_brand(env, org_id, "brand-h3-expired-queue")
+    owner = _make_user(env, "owner-h3-expired-queue", org_id, org_role="org_admin")
+    run_id = _make_agent_run(env, brand_id, "pending-binding")
+    ctx_auth = AuthContext(auth_type="jwt", user_id=str(owner["user_id"]), org_id=str(org_id))
+    params = queue_module._build_job_params(
+        str(run_id), brand_id, ctx_auth, source="user", entity_label="h3-expired",
+    )
+    params["expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    with pytest.raises(PermissionError, match="任务已过期"):
+        queue_module._verify_job_signature(params, "run_growth_agent")
+    assert agent_spy == []

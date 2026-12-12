@@ -17,6 +17,7 @@ from app.auth.tool_context import (
     reload_jwt_principal,
     trust_level,
 )
+from app.auth.worker_claim import validate_worker_claim
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models import (
@@ -71,7 +72,7 @@ _UNTRUSTED_PAYLOAD_KEYS = frozenset({
     "auth_type", "api_key_id", "org_id", "allowed_brand_ids", "brand_ids",
     "permission_codes", "is_super_admin", "delegated_by", "fencing_token",
     "authorization_timestamp", "expires_at", "originating_run_id", "request_id",
-    "job_id", "_trust",
+    "job_id", "worker_claim", "_trust", "_issuer",
 })
 
 
@@ -226,14 +227,33 @@ def _check_run_binding(db, context: ToolExecutionContext, trusted: str,
     if trusted == "test":
         return None
     delegated = bool(context.delegated_by) or context.execution_source.startswith("worker_")
-    # fencing token 只能来自 Worker 任务领取结果，且必须与 run 绑定成对出现；
-    # HTTP/普通派生上下文凭空携带的 fencing token 一律拒绝。
+    # fencing token 只能来自 Worker 原子领取后签发的证明；HTTP/普通派生上下文
+    # 即使伪造 run_id/job_id/token 字符串也一律拒绝。
     if context.fencing_token and context.originating_run_id is None:
         return "fencing token 缺少 run 绑定，拒绝执行"
     if delegated and not (context.fencing_token and (context.job_id or context.originating_run_id)):
         return "委托执行缺少 job/run 绑定与 fencing token"
+    if context.fencing_token and context.worker_claim is None:
+        return "fencing token 缺少有效 Worker Claim 证明，拒绝执行"
+    if delegated and context.worker_claim is None:
+        return "委托执行缺少 Worker Claim 证明，拒绝执行"
     if context.originating_run_id is None:
         return None
+
+    proof = context.worker_claim
+    if proof is not None:
+        if context.execution_source == "http":
+            return "HTTP 上下文不得携带 Worker Claim 证明"
+        validate_worker_claim(proof, db=db)
+        if proof.run_id != context.originating_run_id:
+            return "Worker Claim 与上下文 run 绑定不一致"
+        if proof.job_id != context.job_id:
+            return "Worker Claim 与上下文 job 绑定不一致"
+        if proof.claim_token != context.fencing_token:
+            return "fencing token 与 AgentRun 绑定不一致"
+        if proof.subject_type != context.auth_type or proof.subject_id != context.actor_id:
+            return "Worker Claim 与上下文主体绑定不一致"
+
     run = db.get(AgentRun, context.originating_run_id)
     if run is None:
         return "绑定的 AgentRun 不存在"
@@ -241,11 +261,22 @@ def _check_run_binding(db, context: ToolExecutionContext, trusted: str,
         return "AgentRun 品牌与目标品牌不一致"
     if run.status not in {"queued", "running"}:
         return "绑定的 AgentRun 已结束或状态无效"
-    fenced = (run.results or {}).get("fencing_token")
+    results = dict(run.results or {})
+    fenced = results.get("fencing_token")
     if delegated and not fenced:
         return "AgentRun 未绑定有效 fencing token"
     if fenced and fenced != context.fencing_token:
         return "fencing token 与 AgentRun 绑定不一致"
+    if proof is not None:
+        if str(results.get("claimed_job_id") or "") != proof.job_id:
+            return "Worker Claim 的 claimed_job_id 与当前任务不一致"
+        subject = results.get("claimed_subject")
+        if (
+            not isinstance(subject, dict)
+            or subject.get("auth_type") != proof.subject_type
+            or str(subject.get("subject_id") or "") != proof.subject_id
+        ):
+            return "Worker Claim 的 claimed_subject 与上下文主体不一致"
     return None
 
 

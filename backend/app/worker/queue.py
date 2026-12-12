@@ -30,6 +30,11 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.auth.context import AuthContext
+from app.auth.worker_claim import (
+    _ISSUER_TOKEN,
+    new_worker_claim_receipt,
+    seal_worker_claim,
+)
 from app.core.config import settings
 from app.db.session import SessionLocal
 # 业务 pipeline 函数延迟 import（Worker 内部按需加载，避免顶层 pgvector 依赖链阻塞模块加载）
@@ -92,10 +97,20 @@ def _verify_job_signature(job_params: dict, job_name: str) -> None:
         raise PermissionError(f"[{job_name}] 任务签名校验失败，拒绝执行")
 
 
-def _claim_agent_run_fencing_token(entity_id: object, job_id: object) -> str:
-    """原子消费签名任务的 job_id fencing token；重复执行必须拒绝。"""
+def _claim_agent_run_fencing_token(entity_id: object, job_id: object, *,
+                                   source: str, subject_type: str,
+                                   subject_id: object):
+    """原子消费签名任务的 job_id，并生成可签发 Worker Claim 的领取回执。
+
+    只有签名任务校验通过后的 Worker 领取路径可以调用；函数会追加签发证明所需的
+    claim 元数据，后续 seal_worker_claim 还会重新查库校验，未领取/重复领取都无法签发。
+    """
     if not job_id:
         raise PermissionError("任务缺少 job_id，拒绝执行")
+    if source not in _ALLOWED_SOURCES or source == "system":
+        raise PermissionError("system/未知来源不能在 Worker 中领取 AgentRun")
+    if subject_type not in {"jwt", "api_key"} or not subject_id:
+        raise PermissionError("Worker Claim 主体标识缺失或非法，拒绝领取")
     try:
         run_id = uuid.UUID(str(entity_id))
     except (ValueError, TypeError, AttributeError):
@@ -115,12 +130,28 @@ def _claim_agent_run_fencing_token(entity_id: object, job_id: object) -> str:
         if not current_token or str(current_token) != job_token:
             raise PermissionError("任务 fencing token 已失效或疑似重放，拒绝执行")
         claim_token = f"{job_token}:{uuid.uuid4()}"
+        claimed_at = datetime.now(timezone.utc)
         results["fencing_token"] = claim_token
         results["claimed_job_id"] = job_token
+        results["claim_issued_at"] = claimed_at.isoformat()
+        results["claimed_subject"] = {
+            "auth_type": subject_type,
+            "subject_id": str(subject_id),
+            "source": source,
+        }
         run.results = results
         flag_modified(run, "results")
         db.commit()
-    return claim_token
+    return new_worker_claim_receipt(
+        run_id=run_id,
+        job_id=job_token,
+        claim_token=claim_token,
+        subject_type=subject_type,
+        subject_id=str(subject_id),
+        source=source,
+        claimed_at=claimed_at,
+        _issuer=_ISSUER_TOKEN,
+    )
 
 
 def get_redis_settings() -> RedisSettings:
@@ -744,32 +775,35 @@ async def run_growth_agent(ctx: dict, job_params: dict | str) -> dict:
             return {"status": "rejected", "reason": str(exc)}
 
         source = parsed["source"]
+        if source == "user":
+            if not parsed["user_id"]:
+                return {"status": "rejected", "reason": "missing user_id"}
+            subject_type = "jwt"
+            subject_id = parsed["user_id"]
+        elif source == "api_key":
+            if not parsed["api_key_id"]:
+                return {"status": "rejected", "reason": "missing api_key_id"}
+            subject_type = "api_key"
+            subject_id = parsed["api_key_id"]
+        else:
+            return {"status": "rejected", "reason": f"unsupported source={source}"}
+
         try:
-            claim_token = _claim_agent_run_fencing_token(entity_id, parsed["job_id"])
+            claim_receipt = _claim_agent_run_fencing_token(
+                entity_id, parsed["job_id"],
+                source=source, subject_type=subject_type, subject_id=subject_id,
+            )
+            worker_claim = seal_worker_claim(claim_receipt)
         except PermissionError as exc:
             logger.warning("run_growth_agent fencing 校验失败: %s", exc)
             return {"status": "rejected", "reason": str(exc)}
 
-        if source == "user":
-            if not parsed["user_id"]:
-                return {"status": "rejected", "reason": "missing user_id"}
-            from app.auth.tool_context import context_for_worker
-            tool_context = context_for_worker(
-                "jwt", parsed["user_id"],
-                originating_run_id=parsed["originating_run_id"] or entity_id,
-                fencing_token=claim_token,
-                job_id=parsed["job_id"],
-            )
-        elif source == "api_key":
-            from app.auth.tool_context import context_for_worker
-            tool_context = context_for_worker(
-                "api_key", parsed["api_key_id"],
-                originating_run_id=parsed["originating_run_id"] or entity_id,
-                fencing_token=claim_token,
-                job_id=parsed["job_id"],
-            )
-        else:
-            return {"status": "rejected", "reason": f"unsupported source={source}"}
+        from app.auth.tool_context import context_for_worker
+        try:
+            tool_context = context_for_worker(worker_claim)
+        except PermissionError as exc:
+            logger.warning("run_growth_agent Worker Claim 证明校验失败: %s", exc)
+            return {"status": "rejected", "reason": str(exc)}
 
         logger.info("执行增长 Agent 任务: %s (brand=%s, source=%s)",
                      entity_id, expected_brand_id, parsed["source"])
