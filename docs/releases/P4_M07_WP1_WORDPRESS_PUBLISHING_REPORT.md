@@ -114,9 +114,17 @@ node node_modules/next/dist/bin/next build
 
 ## 6. CI 与最终 HEAD
 
-- 最终 HEAD：见下方「交付提交」（推送后回填）
-- CI Run：见下方（推送后回填）
-- 三个 Job：backend / frontend / （e2e）
+- 代码交付提交：`fdcadb434deaac3800949a69fcb84a22e0b54ec0`（`feat(publishing): add WordPress publishing integration`）
+- 对应 CI Run：`49126178810`（workflow `CI`），结论 **success**
+- 三个 Job：
+
+| Job | 结果 |
+| --- | --- |
+| Backend Tests (pytest) | success |
+| Database Migrations (Alembic + pgvector) | success |
+| Frontend Checks (tsc + Next build) | success |
+
+- 本报告的 CI 证据回填为 docs-only 提交，最终 HEAD 为其后的 `master` 顶端提交；功能代码仍以 `fdcadb4` 为交付基线。
 
 ## 7. 尚未完成的事项
 
