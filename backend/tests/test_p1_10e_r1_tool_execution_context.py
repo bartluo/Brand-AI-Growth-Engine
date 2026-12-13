@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.adapters import embedding as embedding_module
@@ -2120,16 +2120,14 @@ def _rotate_claim_for_run(env: dict, data: dict) -> dict:
     """模拟新 job 重新排队后由另一个 Worker 完成真实 claim 轮换。"""
     next_job = f"{data['job_id']}-rotated-{uuid.uuid4().hex[:8]}"
     # 模拟另一个 Worker 进程：先重置排队 token，再走真实领取函数。
-    # 当前测试线程可能处于旧 invocation guard 中，需显式隔离该跨 Worker 提交。
-    with lease_module.suspended_invocation_guard():
-        with SessionLocal() as db:
-            run = db.get(AgentRun, data["run_id"])
-            assert run is not None
-            results = dict(run.results or {})
-            results["fencing_token"] = next_job
-            run.results = results
-            flag_modified(run, "results")
-            db.commit()
+    # H5：跨 Worker 提交通过可信 claim 轮换事务入口完成（只改 results 的 claim 字段）。
+    def _set_queued_token(results: dict) -> None:
+        results["fencing_token"] = next_job
+
+    lease_module.rotate_claim_transaction(
+        data["run_id"], _set_queued_token,
+        _issuer=worker_claim_module._ISSUER_TOKEN,
+    )
     proof = _issue_worker_claim_proof(
         data["run_id"], next_job,
         subject_type=data["subject_type"], subject_id=data["subject_id"],
@@ -2532,3 +2530,326 @@ def test_h4_14_pre_impl_rejection_leaves_no_valid_invocation_or_side_effects(
     assert results.get("active_invocation") is None
     assert not [item for item in (results.get("invocation_history") or [])
                 if item.get("status") == "running"]
+
+
+# --------------------------------------------------------------------------- #
+# P1-10E-R1-H5：Invocation Commit Fencing 原子性（真实 PostgreSQL 事务与行锁）
+# --------------------------------------------------------------------------- #
+_H5_LOCK_WAIT_TIMEOUT = 15.0
+
+
+def _h5_activate(data: dict):
+    lease = lease_module.activate_invocation(
+        data["ctx"], tool="brand_scan", brand_id=data["brand_id"],
+    )
+    assert lease is not None
+    return lease
+
+
+def _h5_new_topic(env: dict, brand_id: uuid.UUID) -> ContentTopic:
+    topic = ContentTopic(
+        id=uuid.uuid4(),
+        brand_id=brand_id,
+        title=f"{PREFIX} h5 commit probe",
+        content_type="blog",
+        target_audience="p1e10r1-h5",
+        target_question="p1e10r1-h5 question",
+        search_intent="informational",
+        keywords=[],
+        outline=[],
+        expected_effect="p1e10r1-h5",
+        status="planned",
+    )
+    env["topics"].append(topic.id)
+    return topic
+
+
+def _h5_commit_topic(env: dict, brand_id: uuid.UUID) -> uuid.UUID:
+    """普通业务提交：只有提交保护放行时才会真正落库。"""
+    topic = _h5_new_topic(env, brand_id)
+    topic_id = topic.id
+    with SessionLocal() as db:
+        db.add(topic)
+        db.commit()
+    return topic_id
+
+
+def _h5_open_locked_tx(env: dict, brand_id: uuid.UUID):
+    """打开一个已写入业务数据、随后由 checkpoint 持有 AgentRun 行锁的事务。"""
+    db = SessionLocal()
+    db.add(_h5_new_topic(env, brand_id))
+    db.flush()
+    return db
+
+
+def _h5_wait_blocked_query(marker: str, timeout: float = _H5_LOCK_WAIT_TIMEOUT) -> None:
+    """确定性同步点：等到确实有会话被别的会话阻塞，且阻塞语句命中 marker。
+
+    行级锁等待在 pg_locks 中体现为 transactionid 等待，而不是关系级未授予锁，
+    因此改用 pg_blocking_pids() 判定真实阻塞；不靠固定 sleep 猜时序。
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with SessionLocal() as db:
+            waiting = int(db.execute(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() "
+                    "AND cardinality(pg_blocking_pids(pid)) > 0 "
+                    "AND query LIKE :marker"
+                ),
+                {"marker": f"%{marker}%"},
+            ).scalar_one())
+        if waiting:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"等待 {marker} 行锁阻塞超时")
+
+
+def test_h5_01_worker_b_claim_rotation_waits_for_a_locked_commit(env):
+    data = _h3_setup(env, "h5-01-lock-wait")
+    lease = _h5_activate(data)
+    before = _topic_count(data["brand_id"])
+    db = _h5_open_locked_tx(env, data["brand_id"])
+    lease_module.checkpoint_invocation(lease, db=db)  # 业务 Session 持有 AgentRun 行锁
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(_rotate_claim_for_run, env, data)
+    try:
+        _h5_wait_blocked_query("FROM agent_runs")
+        assert not future.done(), "A 提交前 B 不得完成 claim 轮换"
+        with lease_module.invocation_scope(lease):
+            db.commit()
+        rotated = future.result(timeout=_H5_LOCK_WAIT_TIMEOUT)
+    finally:
+        db.rollback()
+        db.close()
+        pool.shutdown(wait=True)
+    assert _topic_count(data["brand_id"]) == before + 1
+    assert _run_results(data["run_id"])["fencing_token"] == rotated["ctx"].fencing_token
+
+
+def test_h5_02_claim_rotated_before_commit_blocks_a_db_commit(env):
+    data = _h3_setup(env, "h5-02-rotate-before-commit")
+    lease = _h5_activate(data)
+    _rotate_claim_for_run(env, data)
+    before = _topic_count(data["brand_id"])
+    with lease_module.invocation_scope(lease):
+        with pytest.raises(PermissionError, match="claim"):
+            _h5_commit_topic(env, data["brand_id"])
+    assert _topic_count(data["brand_id"]) == before
+    _assert_no_valid_lease(data["run_id"])
+
+
+def test_h5_03_b_rotation_waits_then_succeeds_after_a_rollback(env):
+    data = _h3_setup(env, "h5-03-rollback")
+    lease = _h5_activate(data)
+    before = _topic_count(data["brand_id"])
+    db = _h5_open_locked_tx(env, data["brand_id"])
+    lease_module.checkpoint_invocation(lease, db=db)
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(_rotate_claim_for_run, env, data)
+    try:
+        _h5_wait_blocked_query("FROM agent_runs")
+        assert not future.done()
+        db.rollback()
+        db.close()
+        rotated = future.result(timeout=_H5_LOCK_WAIT_TIMEOUT)
+    finally:
+        pool.shutdown(wait=True)
+    assert _topic_count(data["brand_id"]) == before
+    assert _run_results(data["run_id"])["fencing_token"] == rotated["ctx"].fencing_token
+
+
+def test_h5_04_second_invocation_waits_then_denied_while_first_running(env):
+    data = _h3_setup(env, "h5-04-serialize")
+    lease = _h5_activate(data)
+    db = _h5_open_locked_tx(env, data["brand_id"])
+    lease_module.checkpoint_invocation(lease, db=db)
+    pool = ThreadPoolExecutor(max_workers=1)
+    future = pool.submit(
+        lease_module.activate_invocation, data["ctx"],
+        tool="brand_scan", brand_id=data["brand_id"],
+    )
+    try:
+        _h5_wait_blocked_query("FROM agent_runs")
+        assert not future.done(), "同一 AgentRun 的第二个 invocation 必须先等待行锁"
+        with lease_module.invocation_scope(lease):
+            db.commit()
+        db.close()
+        with pytest.raises(PermissionError, match="已有执行中"):
+            future.result(timeout=_H5_LOCK_WAIT_TIMEOUT)
+    finally:
+        db.rollback()
+        db.close()
+        pool.shutdown(wait=True)
+
+
+def test_h5_05_expired_invocation_cannot_commit(env):
+    data = _h3_setup(env, "h5-05-expired-lease")
+    lease = _h5_activate(data)
+    expired = replace(
+        lease, expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)
+    )
+    before = _topic_count(data["brand_id"])
+    with lease_module.invocation_scope(expired):
+        with pytest.raises(PermissionError, match="过期"):
+            _h5_commit_topic(env, data["brand_id"])
+    assert _topic_count(data["brand_id"]) == before
+
+
+def test_h5_06_cancelled_run_blocks_commit(env):
+    data = _h3_setup(env, "h5-06-cancelled-run")
+    lease = _h5_activate(data)
+    with SessionLocal() as db:
+        run = db.get(AgentRun, data["run_id"])
+        assert run is not None
+        run.status = "cancelled"
+        db.commit()
+    before = _topic_count(data["brand_id"])
+    with lease_module.invocation_scope(lease):
+        with pytest.raises(PermissionError, match="AgentRun"):
+            _h5_commit_topic(env, data["brand_id"])
+    assert _topic_count(data["brand_id"]) == before
+
+
+def test_h5_07_api_key_revoked_before_commit_denied(env):
+    data = _h3_setup(env, "h5-07-key-revoked", source="api_key")
+    lease = _h5_activate(data)
+    with SessionLocal() as db:
+        revoke_api_key(db, data["key_id"])
+        db.commit()
+    before = _topic_count(data["brand_id"])
+    with lease_module.invocation_scope(lease):
+        with pytest.raises(PermissionError, match="API Key"):
+            _h5_commit_topic(env, data["brand_id"])
+    assert _topic_count(data["brand_id"]) == before
+
+
+def test_h5_08_invocation_principal_lock_blocks_revocation_until_commit(env):
+    data = _h3_setup(env, "h5-08-key-lock", source="api_key")
+    lease = _h5_activate(data)
+    db = _h5_open_locked_tx(env, data["brand_id"])
+    lease_module.checkpoint_invocation(lease, db=db)  # 先锁 AgentRun，再锁 ApiKey
+
+    def _revoke() -> None:
+        with SessionLocal() as session:
+            revoke_api_key(session, data["key_id"])
+            session.commit()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_revoke)
+        try:
+            _h5_wait_blocked_query("api_keys")
+            assert not future.done(), "撤销事务必须等待 invocation 的主体行锁"
+            with lease_module.invocation_scope(lease):
+                db.commit()
+            db.close()
+            future.result(timeout=_H5_LOCK_WAIT_TIMEOUT)
+        finally:
+            db.rollback()
+            db.close()
+    with SessionLocal() as session:
+        assert session.get(ApiKey, data["key_id"]).status == "revoked"
+
+
+def test_h5_09_user_disabled_before_commit_denied(env):
+    data = _h3_setup(env, "h5-09-user-disabled")
+    lease = _h5_activate(data)
+    with SessionLocal() as db:
+        db.execute(
+            update(User).where(User.id == data["owner"]["user_id"]).values(status="disabled")
+        )
+        db.commit()
+    before = _topic_count(data["brand_id"])
+    with lease_module.invocation_scope(lease):
+        with pytest.raises(PermissionError, match="JWT 主体"):
+            _h5_commit_topic(env, data["brand_id"])
+    assert _topic_count(data["brand_id"]) == before
+
+
+def test_h5_10_no_public_suspend_entry_and_issuer_required(env):
+    assert not hasattr(lease_module, "suspended_invocation_guard")
+    data = _h3_setup(env, "h5-10-public-entry")
+    with pytest.raises(PermissionError, match="可信"):
+        lease_module.rotate_claim_transaction(
+            data["run_id"], lambda results: None, _issuer=object()
+        )
+    with pytest.raises(TypeError):
+        lease_module.rotate_claim_transaction(data["run_id"], lambda results: None)
+
+
+def test_h5_11_rotation_exception_restores_invocation_context(env):
+    data = _h3_setup(env, "h5-11-restore-context")
+    lease = _h5_activate(data)
+
+    def _boom(results: dict) -> None:
+        results["fencing_token"] = "h5-tampered-token"
+        raise RuntimeError("h5 rotation failure")
+
+    with lease_module.invocation_scope(lease):
+        with pytest.raises(RuntimeError):
+            lease_module.rotate_claim_transaction(
+                data["run_id"], _boom, _issuer=worker_claim_module._ISSUER_TOKEN
+            )
+        assert lease_module.current_invocation() is lease
+    assert _run_results(data["run_id"])["fencing_token"] == lease.claim_token
+
+
+def test_h5_12_commit_protection_active_after_rotation_transaction(env):
+    data = _h3_setup(env, "h5-12-after-rotation")
+    lease = _h5_activate(data)
+    before = _topic_count(data["brand_id"])
+    with lease_module.invocation_scope(lease):
+        _rotate_claim_for_run(env, data)
+        assert lease_module.current_invocation() is lease
+        with pytest.raises(PermissionError, match="claim"):
+            _h5_commit_topic(env, data["brand_id"])
+    assert _topic_count(data["brand_id"]) == before
+
+
+def test_h5_13_stale_identity_map_run_cannot_bypass_fencing(env):
+    data = _h3_setup(env, "h5-13-identity-map")
+    lease = _h5_activate(data)
+    db = SessionLocal()
+    cached = db.get(AgentRun, data["run_id"])
+    assert cached is not None
+    assert cached.results["fencing_token"] == lease.claim_token
+    _rotate_claim_for_run(env, data)
+    # identity map 中仍是旧 claim，但提交保护必须读取数据库当前值。
+    assert db.get(AgentRun, data["run_id"]).results["fencing_token"] == lease.claim_token
+    db.add(_h5_new_topic(env, data["brand_id"]))
+    with lease_module.invocation_scope(lease):
+        with pytest.raises(PermissionError, match="claim"):
+            db.commit()
+    db.rollback()
+    db.close()
+
+
+def test_h5_14_valid_lease_allows_protected_commit(env):
+    data = _h3_setup(env, "h5-14-valid-commit")
+    lease = _h5_activate(data)
+    before = _topic_count(data["brand_id"])
+    with lease_module.invocation_scope(lease):
+        _h5_commit_topic(env, data["brand_id"])
+    assert _topic_count(data["brand_id"]) == before + 1
+
+
+def test_h5_15_rotation_and_protected_commit_complete_without_deadlock(env):
+    data = _h3_setup(env, "h5-15-deadlock")
+    lease = _h5_activate(data)
+
+    def _commit_path() -> str:
+        try:
+            with lease_module.invocation_scope(lease):
+                _h5_commit_topic(env, data["brand_id"])
+            return "committed"
+        except PermissionError:
+            return "denied"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        commit_future = pool.submit(_commit_path)
+        rotate_future = pool.submit(_rotate_claim_for_run, env, data)
+        outcome = commit_future.result(timeout=20)
+        rotate_future.result(timeout=20)
+    assert outcome in {"committed", "denied"}
+    _assert_no_valid_lease(data["run_id"])

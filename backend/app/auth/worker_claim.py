@@ -147,15 +147,25 @@ def _verify_claim_fields(proof: object) -> None:
 
 
 def _load_state(db, proof: WorkerClaimProof, *, for_update: bool = True) -> dict:
+    """读取 AgentRun 当前 claim 状态。
+
+    P1-10E-R1-H5：for_update=True 时用列级 `SELECT ... FOR UPDATE`，
+    既加行锁又直接读数据库当前值，完全不经过 SQLAlchemy identity map：
+      - 不会返回 identity map 中缓存的旧 claim；
+      - 也不会刷新/丢弃本事务中尚未 flush 的合法写入（SessionLocal 为 autoflush=False）；
+    锁由传入 Session 的事务持有，直到该事务 commit/rollback。
+    """
     from app.models import AgentRun
 
-    stmt = select(AgentRun).where(AgentRun.id == proof.run_id)
+    stmt = select(
+        AgentRun.id, AgentRun.brand_id, AgentRun.status, AgentRun.results
+    ).where(AgentRun.id == proof.run_id)
     if for_update:
         stmt = stmt.with_for_update()
-    run = db.execute(stmt).scalar_one_or_none()
-    if run is None:
+    row = db.execute(stmt).one_or_none()
+    if row is None:
         raise PermissionError("Worker Claim 绑定的 AgentRun 不存在")
-    results = dict(run.results or {})
+    results = dict(row.results or {})
     if str(results.get("fencing_token") or "") != proof.claim_token:
         raise PermissionError(
             "fencing token 与 AgentRun 绑定不一致：当前 claim 不一致"
@@ -172,9 +182,15 @@ def _load_state(db, proof: WorkerClaimProof, *, for_update: bool = True) -> dict
         or str(subject.get("subject_id") or "") != proof.subject_id
     ):
         raise PermissionError("Worker Claim 的主体与 AgentRun 当前领取不一致")
-    if run.status not in _ACTIVE_RUN_STATUSES:
+    if row.status not in _ACTIVE_RUN_STATUSES:
         raise PermissionError("Worker Claim 绑定的 AgentRun 已结束或状态无效")
-    return {"run_id": run.id, "brand_id": run.brand_id, "status": run.status}
+    return {
+        "run_id": row.id,
+        "brand_id": row.brand_id,
+        "status": row.status,
+        # H5：返回锁定读取到的当前 results，供提交保护在同一事务内复核租约。
+        "results": results,
+    }
 
 
 def load_claim_state(proof: object, *, db=None) -> dict:

@@ -8,6 +8,15 @@ AgentRun.results JSONB，在短事务内用行锁原子登记/释放；完整 IM
 租约绑定 AgentRun / claim_token / job_id / invocation_id / tool_name / 主体 /
 签发时间与有效期。claim 轮换、run 结束、租约过期或主体撤销后，旧 invocation
 不得提交受保护的数据库写入（由 Session.before_commit 统一拦截）。
+
+P1-10E-R1-H5（提交原子性收口）：
+  - checkpoint_invocation() 在业务 Session 内对 AgentRun 加 `FOR UPDATE`，
+    锁持有到该事务 commit/rollback，消除"检查通过后 claim 被轮换仍提交"的窗口；
+  - claim 轮换（rotate_claim_transaction）使用同一 AgentRun 行锁；
+  - 主体校验（ApiKey/User）同样加行锁，锁顺序固定为 AgentRun → 主体行；
+  - 加锁读取统一使用列级 SELECT（不经过 ORM identity map），因此既不会读到
+    缓存旧值，也不会刷新/丢弃本事务中尚未 flush 的合法写入；
+  - 不再暴露公开的无参暂停入口，提交保护只允许在 claim 轮换事务内暂停。
 """
 from __future__ import annotations
 
@@ -24,8 +33,8 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.auth.tool_context import ToolExecutionContext, trust_level
 from app.auth.worker_claim import (
+    _ISSUER_TOKEN,
     WorkerClaimProof,
-    assert_claim_current,
     validate_worker_claim,
 )
 from app.db.session import SessionLocal
@@ -91,13 +100,52 @@ def current_invocation() -> InvocationLease | None:
 
 
 @contextmanager
-def suspended_invocation_guard() -> Iterator[None]:
-    """临时暂停提交保护；仅用于可信 claim 轮换事务本身。"""
+def _suspended_commit_guard() -> Iterator[None]:
+    """模块私有：仅在 rotate_claim_transaction() 内部临时暂停提交保护。
+
+    P1-10E-R1-H5：不再对外暴露无参 context manager，普通业务代码无法直接
+    暂停提交保护；暂停范围严格等于一次 claim 轮换事务，异常/取消均恢复。
+    """
     token = _ACTIVE_INVOCATIONS.set(())
     try:
         yield
     finally:
         _ACTIVE_INVOCATIONS.reset(token)
+
+
+def rotate_claim_transaction(run_id: uuid.UUID | str, mutate, *,
+                             _issuer: object) -> dict:
+    """可信 Worker claim 轮换事务入口（唯一允许暂停提交保护的位置）。
+
+    设计约束（H5-03）：
+      - 必须持有 worker_claim 的私有签发令牌 `_issuer`，普通业务代码无法构造；
+      - 事务内先对 AgentRun 行加 `FOR UPDATE`，与受保护提交共用同一把锁，
+        保证"提交 ↔ claim 轮换"串行；
+      - 回调只接收 results dict（纯数据），拿不到 Session，无法借暂停窗口
+        写入其它业务表；
+      - 暂停范围 = 本次轮换事务本身，异常/取消由 finally 恢复原上下文。
+    """
+    if _issuer is not _ISSUER_TOKEN:
+        raise PermissionError("claim 轮换事务只能由可信 Worker 领取路径调用")
+    resolved = run_id if isinstance(run_id, uuid.UUID) else _as_uuid(run_id)
+    if resolved is None:
+        raise PermissionError("claim 轮换缺少合法 AgentRun ID")
+    with _suspended_commit_guard():
+        with SessionLocal() as db:
+            run = db.execute(
+                select(AgentRun)
+                .where(AgentRun.id == resolved)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if run is None:
+                raise PermissionError("AgentRun 不存在，拒绝执行")
+            results = dict(run.results or {})
+            mutate(results)
+            run.results = results
+            flag_modified(run, "results")
+            db.commit()
+            return results
 
 
 @contextmanager
@@ -146,22 +194,46 @@ def mark_invocation_invalidated(results: dict, *, reason: str,
     )
 
 
+def _lock_principal_row(db: Session, model, row_id: uuid.UUID, columns: tuple):
+    """锁定主体行并读取数据库当前值（H5-02）。
+
+    使用列级 `SELECT ... FOR UPDATE`：锁由本 Session 的事务持有到 commit/rollback，
+    且完全不经过 SQLAlchemy identity map（既不返回缓存的旧对象，也不刷新/丢弃
+    本事务中尚未 flush 的写入 —— SessionLocal 配置为 autoflush=False）。
+
+    锁顺序固定为 AgentRun → ApiKey/User：所有受保护路径都先锁 AgentRun，
+    撤销/禁用事务只写主体行本身，不反向获取 AgentRun 锁，因此无环、无死锁。
+    """
+    return db.execute(
+        select(*columns).where(model.id == row_id).with_for_update()
+    ).one_or_none()
+
+
 def _verify_principal(context: ToolExecutionContext, db: Session) -> None:
     if context.auth_type == "api_key":
         key_id = _as_uuid(context.api_key_id or context.actor_id)
-        record = db.get(ApiKey, key_id) if key_id is not None else None
-        if record is None or getattr(record, "status", "active") != "active":
+        row = (
+            _lock_principal_row(
+                db, ApiKey, key_id,
+                (ApiKey.status, ApiKey.revoked_at, ApiKey.expires_at),
+            )
+            if key_id is not None else None
+        )
+        if row is None or getattr(row, "status", "active") != "active":
             raise PermissionError("API Key 已失效")
         now = _now()
-        revoked_at = getattr(record, "revoked_at", None)
-        expires_at = getattr(record, "expires_at", None)
+        revoked_at = getattr(row, "revoked_at", None)
+        expires_at = getattr(row, "expires_at", None)
         if revoked_at is not None or (expires_at is not None and expires_at <= now):
             raise PermissionError("API Key 已撤销或过期")
         return
     if context.auth_type == "jwt":
         user_id = _as_uuid(context.actor_id)
-        user = db.get(User, user_id) if user_id is not None else None
-        if user is None or getattr(user, "status", "active") != "active":
+        row = (
+            _lock_principal_row(db, User, user_id, (User.status,))
+            if user_id is not None else None
+        )
+        if row is None or getattr(row, "status", "active") != "active":
             raise PermissionError("JWT 主体已失效")
         return
     raise PermissionError(f"未知 auth_type={context.auth_type}")
@@ -277,16 +349,14 @@ def checkpoint_invocation(lease: InvocationLease | None = None,
         raise PermissionError("invocation 租约已过期")
 
     def _check(session: Session) -> None:
-        assert_claim_current(lease.context.worker_claim, db=session)
+        # 1) AgentRun 行锁：与 claim 轮换使用同一把锁，且由本 Session 的事务持有，
+        #    直到真正 commit/rollback；列级加锁读取直接读数据库当前 claim，
+        #    不复用 identity map 中可能缓存的旧状态。
+        state = validate_worker_claim(lease.context.worker_claim, db=session)
+        # 2) 主体行锁（锁顺序：AgentRun → ApiKey/User）。
         _verify_principal(lease.context, session)
-        row = session.execute(
-            select(AgentRun.status, AgentRun.results).where(AgentRun.id == lease.run_id)
-        ).one_or_none()
-        if row is None:
-            raise PermissionError("invocation 绑定的 AgentRun 不存在")
-        if row.status not in _ACTIVE_RUN_STATUSES:
-            raise PermissionError("invocation 绑定的 AgentRun 已结束或状态无效")
-        results = dict(row.results or {})
+        # 3) 在同一已加锁事务内复核 invocation 租约记录。
+        results = dict(state.get("results") or {})
         active = results.get(_ACTIVE_KEY)
         if not isinstance(active, dict):
             raise PermissionError("invocation 租约已释放")
@@ -314,7 +384,10 @@ def release_invocation(lease: InvocationLease | None, *, outcome: str) -> None:
     finished = _now()
     with SessionLocal() as db:
         run = db.execute(
-            select(AgentRun).where(AgentRun.id == lease.run_id).with_for_update()
+            select(AgentRun)
+            .where(AgentRun.id == lease.run_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if run is None:
             return
