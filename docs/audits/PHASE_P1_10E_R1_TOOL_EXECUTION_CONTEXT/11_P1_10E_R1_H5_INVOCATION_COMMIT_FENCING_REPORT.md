@@ -393,14 +393,28 @@ AgentRun 之外，不可能出现 `AgentRun → 主体 → AgentRun` 的环。
 
 ## 13. CI 验证记录
 
-首次提交的 CI 结果将在回填提交中补充（回填提交仅修改本 Markdown 文档，不含源码、测试、迁移或前端改动）。
-最终以"最终 HEAD 的 CI `head_sha` 与最终 HEAD 完全一致、三个 Job 全部 success"为准。
+推送代码 + 报告首次提交 `5bb9036` 后触发的 CI 运行：
 
-| Job | 期望 |
-|---|---|
-| Backend Tests (pytest) | success |
-| Frontend Checks (tsc + Next build) | success |
-| Database Migrations (Alembic + pgvector) | success |
+- CI Run ID：`49083347065`
+- Workflow：`CI`（event=`push`，branch=`master`）
+- CI head_sha：`5bb9036fc74925d25375c2c394ee412e4e3ed2f8`（与推送时 HEAD 完全一致）
+- 运行链接：https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/49083347065
+- 总体结论：`success`
+
+| Job | Job ID | 结果 | 耗时 |
+|---|---|---|---|
+| Backend Tests (pytest) | 150983111929 | success | 4m18s |
+| Frontend Checks (tsc + Next build) | 150983111645 | success | 1m03s |
+| Database Migrations (Alembic + pgvector) | 150983111902 | success | 58s |
+
+各 Job 关键步骤：
+
+- Backend Tests：`Apply migrations (test schema)`、`Run pytest (full backend suite, JUnit report)`、`Upload JUnit report` 全部 success。
+- Frontend Checks：`TypeScript type check`、`Next.js production build` 全部 success。
+- Database Migrations：`Assert single Alembic head`、`Upgrade head (fresh database)`、`Re-run upgrade head (idempotency)` 全部 success。
+
+回填本报告 CI 证据产生的提交仅修改 Markdown 文档，不含源码、测试、迁移或前端改动，不改变 CI 验证结论；
+最终 HEAD 的 CI `head_sha` 与最终 HEAD 的一致性核实结果见第 17 节。
 
 ---
 
@@ -446,13 +460,13 @@ AgentRun 之外，不可能出现 `AgentRun → 主体 → AgentRun` 的环。
 
 ---
 
-## 17. 交付清单（提交后回填）
+## 17. 交付清单
 
 | 项 | 值 |
 |---|---|
-| 代码提交 SHA | 见回填 |
-| 报告提交 SHA | 见回填 |
-| 最终 HEAD SHA | 见回填 |
+| 代码提交 SHA | `5bb9036fc74925d25375c2c394ee412e4e3ed2f8`（CI Run `49083347065`，三 Job success） |
+| 报告提交 SHA | 本报告所在提交（CI 证据回填提交），即本轮最终 HEAD |
+| 最终 HEAD SHA | 本报告所在提交；其 CI `head_sha` 与最终 HEAD 完全一致、三个 Job 全部 success（见第 13 节与最终交付说明） |
 
 修改文件：
 
@@ -465,3 +479,7 @@ AgentRun 之外，不可能出现 `AgentRun → 主体 → AgentRun` 的环。
 | `docs/audits/PHASE_P1_10E_R1_TOOL_EXECUTION_CONTEXT/11_P1_10E_R1_H5_INVOCATION_COMMIT_FENCING_REPORT.md` | 本报告 |
 
 本轮交付到此停止，等待项目负责人独立验收。
+
+回填 CI 证据的提交仅修改本 Markdown 文档，不含源码、测试、迁移或前端改动；
+其触发的最新 CI 运行 ID、`head_sha` 与最终 HEAD 的一致性核实，以及三个 Job 状态，
+同时记录于第 13 节与向项目负责人提交的最终交付说明中。
