@@ -146,7 +146,8 @@ def _verify_claim_fields(proof: object) -> None:
         raise PermissionError("Worker Claim 证明已过期")
 
 
-def _load_state(db, proof: WorkerClaimProof, *, for_update: bool = True) -> dict:
+def _load_state(db, proof: WorkerClaimProof, *, for_update: bool = True,
+                require_active: bool = True) -> dict:
     """读取 AgentRun 当前 claim 状态。
 
     P1-10E-R1-H5：for_update=True 时用列级 `SELECT ... FOR UPDATE`，
@@ -154,6 +155,11 @@ def _load_state(db, proof: WorkerClaimProof, *, for_update: bool = True) -> dict
       - 不会返回 identity map 中缓存的旧 claim；
       - 也不会刷新/丢弃本事务中尚未 flush 的合法写入（SessionLocal 为 autoflush=False）；
     锁由传入 Session 的事务持有，直到该事务 commit/rollback。
+
+    P1-10E-R1-H6：require_active=False 只跳过"run 仍处于 queued/running"这一
+    状态约束，claim 的身份校验（签名/有效期/run/job/主体/claim_token）完全不变。
+    仅供 AgentRun 生命周期入口使用：它需要在 claim 有效时给出更精确的
+    状态转换拒绝原因（已取消 / 已完成 / 已失败）。默认仍为严格模式。
     """
     from app.models import AgentRun
 
@@ -182,7 +188,7 @@ def _load_state(db, proof: WorkerClaimProof, *, for_update: bool = True) -> dict
         or str(subject.get("subject_id") or "") != proof.subject_id
     ):
         raise PermissionError("Worker Claim 的主体与 AgentRun 当前领取不一致")
-    if row.status not in _ACTIVE_RUN_STATUSES:
+    if require_active and row.status not in _ACTIVE_RUN_STATUSES:
         raise PermissionError("Worker Claim 绑定的 AgentRun 已结束或状态无效")
     return {
         "run_id": row.id,
@@ -193,18 +199,18 @@ def _load_state(db, proof: WorkerClaimProof, *, for_update: bool = True) -> dict
     }
 
 
-def load_claim_state(proof: object, *, db=None) -> dict:
+def load_claim_state(proof: object, *, db=None, require_active: bool = True) -> dict:
     """独立验证入口：签名 + 有效期 + 数据库当前 claim 必须同时一致。"""
     _verify_claim_fields(proof)
     if db is not None:
-        return _load_state(db, proof)  # type: ignore[arg-type]
+        return _load_state(db, proof, require_active=require_active)  # type: ignore[arg-type]
     with SessionLocal() as session:
-        return _load_state(session, proof)  # type: ignore[arg-type]
+        return _load_state(session, proof, require_active=require_active)  # type: ignore[arg-type]
 
 
-def validate_worker_claim(proof: object, *, db=None) -> dict:
+def validate_worker_claim(proof: object, *, db=None, require_active: bool = True) -> dict:
     """授权服务使用的公开验证入口；任何不一致都抛 PermissionError。"""
-    return load_claim_state(proof, db=db)
+    return load_claim_state(proof, db=db, require_active=require_active)
 
 
 def verify_claim_proof(proof: object) -> None:
