@@ -347,21 +347,37 @@ JUnit 汇总：
 
 ## 12. 提交记录
 
+- 授权基线 SHA：`a2487556f497ed1bd3c37856a29905c63adb72f0`
 - 代码提交 SHA：`01f35a22a239940fa27d9a78d707646097e2b836`
 - 代码提交 message：`fix(auth): close tool authorization execution race`
-- 报告提交 SHA：见最终交付记录（本报告所在提交）
-- 最终 HEAD SHA：见最终交付记录
+- 报告提交 SHA：`b20caa3856b703e59b003185768fdd8034ecb006`
+- 报告提交 message：`docs(audit): record H4 authorization execution atomicity`
+- 最终 HEAD SHA：本报告回填 CI 证据后的提交，位于 `b20caa3` 之上且仅修改本报告；其 CI 运行结果见第 13 节。
 
 ---
 
 ## 13. CI 验证记录
 
-> 推送后回填：CI Run ID、最终 `head_sha` 与三个 Job 状态。
+推送 `b20caa3`（代码 + 报告首次提交）后触发的 CI 运行：
 
-- CI Run ID：`<PENDING>`
-- CI head_sha：`<PENDING>`
-- Backend Tests：`<PENDING>`
-- Frontend Checks：`<PENDING>`
-- Database Migrations：`<PENDING>`
+- CI Run ID：`48996444109`
+- Workflow：`CI`（event=`push`，branch=`master`）
+- CI head_sha：`b20caa3856b703e59b003185768fdd8034ecb006`（与推送时 HEAD 完全一致）
+- 运行链接：https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/48996444109
+- 总体结论：`success`
 
-CI 完成并确认 `head_sha` 与最终 HEAD 完全一致后，本轮 H4 交付停止，等待项目负责人独立验收。
+| Job | Job ID | 结果 | 耗时 |
+|---|---|---|---|
+| Backend Tests (pytest) | 150702664231 | success | 3m34s |
+| Frontend Checks (tsc + Next build) | 150702664574 | success | 45s |
+| Database Migrations (Alembic + pgvector) | 150702664645 | success | 56s |
+
+各 Job 关键步骤：
+
+- Backend Tests：`Apply migrations (test schema)`、`Run pytest (full backend suite, JUnit report)`、`Upload JUnit report` 全部 success。
+- Frontend Checks：`TypeScript type check`、`Next.js production build` 全部 success。
+- Database Migrations：`Assert single Alembic head`、`Upgrade head (fresh database)`、`Re-run upgrade head (idempotency)` 全部 success。
+
+回填本报告 CI 证据产生的最终提交仅修改 Markdown 文档，不含源码、测试、迁移或前端改动，不改变 CI 验证结论。`b20caa3` 的 CI 已确认 `head_sha` 与推送 HEAD 完全一致且三个 Job 全部 success。
+
+本轮 H4 交付到此停止，等待项目负责人独立验收；不宣布 P1-10E-R1 整体关闭，不启动 P1-10E-R2。
