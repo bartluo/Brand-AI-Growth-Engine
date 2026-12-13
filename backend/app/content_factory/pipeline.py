@@ -123,6 +123,9 @@ def transition_asset(asset_id: uuid.UUID, action: str, note: str | None = None,
         asset.status = allowed[asset.status]
         if action == "reject":
             asset.reviewer_note = note
+        elif action == "approve" and note:
+            # P4-M07-WP1：审批说明作为发布闸门的审批证据（存在无法核验事实时必须留痕）
+            asset.reviewer_note = note
         if action == "publish":
             asset.published_at = datetime.now(timezone.utc)
         # 审核动作产生新版本，保留审核轨迹

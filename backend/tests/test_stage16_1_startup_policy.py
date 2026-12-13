@@ -29,6 +29,12 @@ def _reset_env(monkeypatch):
     monkeypatch.setattr(settings, "queue_job_ttl_seconds", 1800)
     # 数据库密码与运行环境解耦：本文件只验证启动策略，不依赖本地 .env 的 dev 密码
     monkeypatch.setattr(settings, "postgres_password", "Str0ngP@ssw0rd!2026")
+    # P4-M07-WP1：站点应用密码加密密钥必须独立且非默认值；生产禁止发布到内网
+    monkeypatch.setattr(
+        settings, "publishing_credential_encryption_key",
+        "test-prod-publishing-key-0123456789abcdef",
+    )
+    monkeypatch.setattr(settings, "publishing_allow_private", False)
     yield
 
 
@@ -80,3 +86,20 @@ def test_non_production_skips_validation(monkeypatch) -> None:
     monkeypatch.setattr(settings, "rbac_strict", False)  # dev 允许宽松
     monkeypatch.setattr(settings, "env_api_key_full_access", True)  # dev 允许（默认收敛开关）
     assert settings.validate_production() == []
+
+
+def test_production_default_publishing_key_rejected(monkeypatch) -> None:
+    """P4-M07-WP1：发布凭证加密密钥保留默认值/空值时生产拒绝启动。"""
+    monkeypatch.setattr(
+        settings, "publishing_credential_encryption_key",
+        "dev-insecure-publishing-credential-key-change-me",
+    )
+    errors = settings.validate_production()
+    assert any("PUBLISHING_CREDENTIAL_ENCRYPTION_KEY" in e for e in errors)
+
+
+def test_production_publishing_allow_private_rejected(monkeypatch) -> None:
+    """P4-M07-WP1：生产允许发布到内网站点会绕过 SSRF 防护，拒绝启动。"""
+    monkeypatch.setattr(settings, "publishing_allow_private", True)
+    errors = settings.validate_production()
+    assert any("PUBLISHING_ALLOW_PRIVATE" in e for e in errors)

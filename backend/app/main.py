@@ -30,6 +30,7 @@ from app.routers import (
     health,
     knowledge,
     products,
+    publishing,
     questions,
     rbac,
     website_audits,
@@ -114,6 +115,7 @@ def create_app() -> FastAPI:
     app.include_router(growth_m13.router)
     app.include_router(dashboard.router)
     app.include_router(commercial.router)
+    app.include_router(publishing.router)    # P4-M07-WP1：WordPress 发布
     app.include_router(audit_logs.router)    # 阶段 17：审计日志查询（仅 super_admin）
     return app
 

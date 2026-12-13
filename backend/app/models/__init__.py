@@ -37,6 +37,7 @@ from app.models.billing import (
 from app.models.fact import BrandFact
 from app.models.knowledge import KnowledgeChunk, KnowledgeDocument
 from app.models.product import Product
+from app.models.publishing import PublishingConnection, PublishingRecord
 from app.models.rbac import (
     Organization,
     User,
@@ -67,6 +68,8 @@ __all__ = [
     # M14 商业化
     "AICallLog", "CostBudget", "AuditLog", "Plan", "BrandPlanQuota",
     "ApprovalRequest", "TaskLog",
+    # P4-M07 发布连接
+    "PublishingConnection", "PublishingRecord",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",

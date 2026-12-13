@@ -127,12 +127,12 @@ type RoleCode = string;
 
 const ROLE_MENUS: Record<RoleCode, string[]> = {
   super_admin:  ["dashboard", "", "brands", "products", "facts", "knowledge", "search", "audits",
-                 "questions", "ai-tests", "ai-metrics", "content", "authority", "competitors", "growth", "reports", "audit-logs"],
+                 "questions", "ai-tests", "ai-metrics", "content", "publishing", "authority", "competitors", "growth", "reports", "audit-logs"],
   org_admin:    ["dashboard", "", "brands", "products", "facts", "knowledge", "search", "audits",
-                 "questions", "content", "authority", "competitors", "reports"],
+                 "questions", "content", "publishing", "authority", "competitors", "reports"],
   brand_manager:["dashboard", "", "brands", "products", "facts", "knowledge", "search", "audits",
-                 "content", "authority", "reports"],
-  content_editor:["dashboard", "", "facts", "knowledge", "search", "content"],
+                 "content", "publishing", "authority", "reports"],
+  content_editor:["dashboard", "", "facts", "knowledge", "search", "content", "publishing"],
   analyst:      ["dashboard", "", "reports", "ai-metrics"],
   viewer:       ["dashboard", ""],
 };

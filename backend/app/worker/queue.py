@@ -418,6 +418,37 @@ async def enqueue_agent_run(
         await redis.aclose()
 
 
+async def enqueue_publishing(
+    record_id: str,
+    brand_id: uuid.UUID | None = None,
+    ctx: AuthContext | None = None,
+    source: str = "user",
+) -> None:
+    """把 WordPress 发布任务投递到 Redis 队列（发布记录必须已持久化）。"""
+    if brand_id is None:
+        from app.models import PublishingRecord
+        db = SessionLocal()
+        try:
+            record = db.get(PublishingRecord, record_id)
+            if record is None:
+                raise ValueError(f"发布记录 {record_id} 不存在")
+            brand_id = record.brand_id
+        finally:
+            db.close()
+
+    if source != "system":
+        _verify_brand_access(brand_id, ctx, "enqueue_publishing")
+
+    params = _build_job_params(
+        record_id, brand_id, ctx, source, "enqueue_publishing"
+    )
+    redis = await create_pool(get_redis_settings())
+    try:
+        await redis.enqueue_job("publish_content_to_wordpress", params)
+    finally:
+        await redis.aclose()
+
+
 # ============================================================
 # Worker 执行阶段（arq 独立进程，无 HTTP 上下文）
 # ============================================================
@@ -818,6 +849,55 @@ async def run_growth_agent(ctx: dict, job_params: dict | str) -> dict:
         db.close()
 
 
+async def publish_content_to_wordpress(ctx: dict, job_params: dict | str) -> dict:
+    """执行 WordPress 发布任务。
+
+    P4-M07-WP1：
+    - 执行前复核任务签名、品牌归属与记录归属（复用现有 Worker 信任链）；
+    - 业务闸门（审批状态、站点启用、凭证）由 `execute_publish` 在行锁内复核；
+    - 所有异常收敛为返回值，避免 ARQ 自动重试造成重复建文（幂等状态机自收敛）。
+    """
+    try:
+        parsed = _validate_job_params(job_params, "publish_content_to_wordpress")
+    except PermissionError:
+        logger.warning("publish_content_to_wordpress 授权校验失败，跳过")
+        return {"status": "rejected", "reason": "auth_validation_failed"}
+
+    entity_id = parsed["entity_id"]
+    expected_brand_id = parsed["brand_id"]
+
+    from app.models import PublishingRecord
+    db = SessionLocal()
+    try:
+        record = db.get(PublishingRecord, entity_id)
+        if record is None:
+            logger.warning("发布记录 %s 不存在，跳过", entity_id)
+            return {"status": "skipped", "reason": "entity_not_found"}
+
+        try:
+            _verify_entity_and_authorize(
+                record.brand_id, expected_brand_id,
+                parsed["source"], parsed["user_id"],
+                "publish_content_to_wordpress", parsed["api_key_id"],
+            )
+        except PermissionError as exc:
+            logger.warning("publish_content_to_wordpress 授权失败: %s", exc)
+            return {"status": "rejected", "reason": str(exc)}
+
+        record_id = record.id
+    finally:
+        db.close()
+
+    logger.info("执行 WordPress 发布任务: %s (brand=%s, source=%s)",
+                record_id, expected_brand_id, parsed["source"])
+    from app.publishing.service import execute_publish
+    try:
+        return await execute_publish(record_id)
+    except Exception:  # pragma: no cover - execute_publish 内部已收敛
+        logger.exception("WordPress 发布任务异常: %s", record_id)
+        return {"status": "failed", "reason": "worker_error"}
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
     functions = [
@@ -826,6 +906,7 @@ class WorkerSettings:
         run_ai_test_task,
         generate_content_asset,
         run_growth_agent,
+        publish_content_to_wordpress,
     ]
     max_tries = 3
     job_timeout = 600

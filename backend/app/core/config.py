@@ -93,6 +93,21 @@ class Settings(BaseSettings):
     # RBAC 严格模式：true = 强制 JWT 权限检查；false = 开发宽松模式（允许 API Key / 无鉴权）
     rbac_strict: bool = Field(default=False)
 
+    # ===== P4-M07-WP1：WordPress 发布连接器 =====
+    # 发布站点凭证（Application Password）的服务端加密密钥；
+    # 生产必须显式注入独立随机值，默认值仅用于本地开发。
+    publishing_credential_encryption_key: str = Field(
+        default="dev-insecure-publishing-credential-key-change-me"
+    )
+    # 仅本地验收允许连接 127.0.0.1 测试站点；生产必须保持 false（SSRF 防护）
+    publishing_allow_private: bool = Field(default=False)
+    publishing_connect_timeout_seconds: float = Field(default=10.0)
+    publishing_read_timeout_seconds: float = Field(default=30.0)
+    # 真实 WordPress 集成测试入口（默认跳过；凭证不得写入仓库）
+    wp_test_site_url: str = Field(default="")
+    wp_test_username: str = Field(default="")
+    wp_test_application_password: str = Field(default="")
+
     # ===== CORS（阶段 17 生产加固）=====
     # 逗号分隔的允许来源；默认仅本地开发
     cors_origins_raw: str = Field(default="http://localhost:3000,http://127.0.0.1:3000")
@@ -141,6 +156,15 @@ class Settings(BaseSettings):
             errors.append("生产环境必须 RBAC_STRICT=true（缺失或 false 均拒绝启动）")
         if self.env_api_key_full_access:
             errors.append("生产环境禁止 ENV_API_KEY_FULL_ACCESS=true（静态 Key 不得跨品牌全量放行）")
+        # 必须：发布凭证加密密钥不能使用默认值
+        if (not self.publishing_credential_encryption_key
+                or self.publishing_credential_encryption_key
+                == "dev-insecure-publishing-credential-key-change-me"):
+            errors.append(
+                "生产环境必须设置 PUBLISHING_CREDENTIAL_ENCRYPTION_KEY（不能为空或默认值）"
+            )
+        if self.publishing_allow_private:
+            errors.append("生产环境禁止 PUBLISHING_ALLOW_PRIVATE=true（SSRF 防护必须开启）")
         if "*" in self.cors_origins:
             errors.append("生产环境 CORS 不允许通配符 *")
         if "http://localhost" in self.cors_origins_raw or "http://127.0.0.1" in self.cors_origins_raw:
