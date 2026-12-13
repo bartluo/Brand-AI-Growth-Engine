@@ -6,7 +6,8 @@
 | --- | --- |
 | 授权基线 SHA | `e9a7657bd356c6c62987a3c7ce97f277d157e88b` |
 | 代码实施提交 SHA | `5316bfdb7c0725c59a5a334c85297156f0da44a1` |
-| 本报告提交 SHA | 见 `git log --grep "H6 report"`（回填 CI 证据后为本目录最终 HEAD） |
+| 报告提交 SHA（本报告第 16 节 CI 证据来源） | `01a9a71e7c85fbcdd3a369265f70a7e35bedea21` |
+| 本报告 CI 回填提交 SHA | 最终 HEAD，见交付汇报（其 CI 三 Job 结果同步核对） |
 | 新增测试 | 20 项真实 PostgreSQL 专项（要求 ≥15） |
 | 历史安全回归 | 407 passed（23 个文件，含 P0 / P1-07 / P1-08 / P1-09 / P1-10A/B/C/D/E/E-R1(H1–H5)/F / P1 tenant / Stage16.1(6) / Stage17(2) / Risk-BE1(2)） |
 | 全量后端测试 | 617 passed, 0 failed, 0 error, 0 skipped（基线 597 + 新增 20） |
@@ -257,11 +258,15 @@ orchestrator 的 `except` 分支只调用 `fail_run`，随后重新抛出原异�
 
 | 项目 | 值 |
 | --- | --- |
-| CI Run ID | 待回填 |
-| head_sha | 待回填 |
-| Backend Tests | 待回填 |
-| Frontend Checks | 待回填 |
-| Database Migrations | 待回填 |
+| CI Run ID | `49111325920` |
+| head_sha | `01a9a71e7c85fbcdd3a369265f70a7e35bedea21`（与推送 HEAD 完全一致） |
+| Backend Tests (pytest) | success |
+| Frontend Checks (tsc + Next build) | success |
+| Database Migrations (Alembic + pgvector) | success |
+
+说明：上表为本报告所在提交的真实 CI 证据。CI 证据回填提交（最终 HEAD）仅修改本文档，
+其自身 CI 必须满足同样的约束（head_sha 与最终 HEAD 完全一致、三个 Job 全部 success），
+结果随交付汇报提交，且不改变任何实现或测试代码。
 
 ## 17. 未解决风险（汇总）
 
