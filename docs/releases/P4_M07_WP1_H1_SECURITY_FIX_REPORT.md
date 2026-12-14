@@ -39,10 +39,10 @@
 
 ## 6. CI 与提交
 
-- 功能修复提交：推送后填入。
-- 最终 HEAD：推送后填入。
-- CI Run ID：推送后填入。
-- 三个 Job：Backend Tests、Database Migrations、Frontend Checks 的结果待 CI 运行后回填。
+- 功能修复提交：`c39e081e67f44492f8f6aee8c4d11ce5bfdd1a61`（`fix(publishing): harden WordPress credentials and outbound requests`）。
+- 对应 CI Run ID：`49219662030`，结论 **success**，对应功能提交 `c39e081`。
+- 三个 Job：`Backend Tests (pytest)` **success**、`Database Migrations (Alembic + pgvector)` **success**、`Frontend Checks (tsc + Next build)` **success**。
+- 本报告的 CI 结果回填作为独立 docs-only 提交；最终 HEAD 以该提交为准，其 CI 也须通过后才完成交付。
 
 ## 7. 尚未验证与上线前动作
 
