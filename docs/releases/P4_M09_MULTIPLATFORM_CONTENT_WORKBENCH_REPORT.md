@@ -6,7 +6,8 @@
 | --- | --- |
 | 授权基线 SHA | `405903c12c5c03173a0f5a642e1c39d9d7396b1b` |
 | 实施提交 SHA | `463cd4e46315dc949834cffb90188cefc9dd65a8` |
-| 最终 HEAD | `9fc5259ad5a8cce8f2562a889ab7573ca1ba18e3`（报告提交，仅文档） |
+| 最终功能 HEAD（代码） | `9d134b13552a2d106759391dfaa88784fda6f38e` |
+| 交付报告提交 | 文档提交，见 `master` 最新 HEAD；不改动功能代码 |
 | 分支 | `master` |
 | 远程 master（开发前） | `405903c`（无更新，未回退任何提交） |
 | Alembic head | `0015`（单一 head，上一 head `0014_publishing_wordpress`） |
@@ -23,7 +24,7 @@
 | `backend/app/schemas/platform_variant.py` | 请求/响应 Schema，请求体 `extra="forbid"` |
 | `backend/app/routers/platform_adaptation.py` | `/api/v1/content/platform-adaptation` 路由 |
 | `backend/tests/test_p4_m09_platform_adaptation.py` | M09 后端专项测试（15 项） |
-| `frontend/src/app/content/PlatformAdaptationPanel.tsx` | 平台适配工作台面板（选平台/生成/预览/编辑/规则/审核/历史/对比/导出） |
+| `frontend/src/app/content/PlatformAdaptationPanel.tsx` | 平台适配工作台面板（选平台/生成/预览/编辑/规则/审核/历史/对比/导出；规则检查按适配器真实对象结构 `checks{name:{pass,note,value,min,max}}` 渲染） |
 
 ### 修改
 
@@ -102,12 +103,14 @@
 {
   "all_passed": false,
   "scope": "format_only",
-  "checks": [
-    {"name": "body_length", "label": "正文长度", "passed": false, "detail": "120/800-2000", "missing": false},
-    {"name": "has_citations", "label": "必要引用", "passed": false, "detail": "缺失来源标注段落（原文未提供引用）", "missing": true}
-  ],
+  "checks": {
+    "title_length": {"pass": true, "value": 12, "max": 60, "note": "标题长度"},
+    "body_length": {"pass": false, "value": 120, "min": 800, "max": 2000, "note": "正文长度"},
+    "paragraph_count": {"pass": true, "value": 3, "max": 50, "note": "段落数量"},
+    "has_citations": {"pass": false, "note": "缺失来源标注段落（原文未提供引用）"}
+  },
   "failed_checks": ["body_length", "has_citations"],
-  "disclaimer": null
+  "disclaimer": "规则检查仅验证平台格式与长度规范，不代表事实准确或已通过人工审核。"
 }
 ```
 
@@ -216,13 +219,13 @@ M09 前端用例覆盖：平台选择、生成与预览、批量生成、编辑�
 
 | 项 | 值 |
 | --- | --- |
-| CI Run ID | 实施提交 `463cd4e` → Run `49235715638`；最终 HEAD `9fc5259` → Run `49236400245` |
-| 对应 HEAD | `463cd4e46315dc949834cffb90188cefc9dd65a8` / `9fc5259ad5a8cce8f2562a889ab7573ca1ba18e3` |
-| Job 1 — Backend Tests (pytest) | success / success |
-| Job 2 — Frontend Checks (tsc + Next build) | success / success |
-| Job 3 — Database Migrations (Alembic + pgvector) | success / success |
+| CI Run ID | `49235715638`（`463cd4e`）、`49236400245`（`9fc5259`）、`49237266783`（最终功能 HEAD `9d134b1`） |
+| 对应 HEAD | 最终功能 HEAD `9d134b13552a2d106759391dfaa88784fda6f38e` |
+| Job 1 — Backend Tests (pytest) | success（三个 Run 均成功） |
+| Job 2 — Frontend Checks (tsc + Next build) | success（三个 Run 均成功） |
+| Job 3 — Database Migrations (Alembic + pgvector) | success（三个 Run 均成功） |
 
-说明：两个 Run 的三个 Job 均全部成功。最终 HEAD `9fc5259` 仅在实施提交 `463cd4e` 之上新增本报告文档，代码内容与 `463cd4e` 一致。
+说明：最终功能 HEAD `9d134b1` 相对实施提交 `463cd4e` 的差异仅为「规则检查渲染改为适配器真实对象结构」的前端修正及其测试同步，对应 Run `49237266783` 三个 Job 全部成功。后续交付报告提交仅新增/修订 Markdown 文档，不改动功能代码。
 
 ## 十、NOT_VERIFIED
 
