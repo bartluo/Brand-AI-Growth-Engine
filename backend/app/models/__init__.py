@@ -68,6 +68,12 @@ from app.models.rbac import (
     UserBrandPermission,
 )
 from app.models.api_key import ApiKey
+from app.models.growth_performance import (
+    CampaignSpend,
+    CampaignSpendHistory,
+    GrowthDecision,
+    GrowthDecisionHistory,
+)
 from app.models.seo_optimization import SEOOptimizationTask, SEOOptimizationTaskHistory
 from app.models.tracking import (
     ConversionAttribution,
@@ -110,6 +116,9 @@ __all__ = [
     # P4-M14 第一方行为追踪与转化归因
     "TrackingProperty", "TrackingVisitor", "TrackingSession", "TrackingEvent",
     "ConversionDefinition", "ConversionAttribution",
+    # P4-M15 增长表现分析与资源投入决策
+    "CampaignSpend", "CampaignSpendHistory",
+    "GrowthDecision", "GrowthDecisionHistory",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",

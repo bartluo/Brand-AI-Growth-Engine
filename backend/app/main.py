@@ -30,6 +30,7 @@ from app.routers import (
     facts,
     growth,
     growth_m13,
+    growth_performance,
     health,
     knowledge,
     platform_adaptation,
@@ -111,6 +112,7 @@ def create_app() -> FastAPI:
     app.include_router(analytics.router)      # P4-M12 SEO/GEO 数据分析
     app.include_router(seo_optimization.router)  # P4-M13 SEO/GEO 内容优化闭环
     app.include_router(tracking.router)          # P4-M14 第一方行为追踪与转化归因
+    app.include_router(growth_performance.router)  # P4-M15 增长表现分析与投入决策
     app.include_router(products.router)
     app.include_router(facts.router)
     app.include_router(knowledge.router)
