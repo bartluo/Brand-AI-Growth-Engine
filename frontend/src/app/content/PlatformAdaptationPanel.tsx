@@ -20,16 +20,18 @@ type PlatformRule = {
   publish_connector: string | null;
 };
 
+type RuleItem = {
+  pass: boolean;
+  note?: string;
+  value?: number;
+  min?: number;
+  max?: number;
+};
+
 type RuleCheck = {
   all_passed?: boolean;
   scope?: string;
-  checks?: {
-    name: string;
-    label: string;
-    passed: boolean;
-    detail: string | null;
-    missing?: boolean;
-  }[];
+  checks?: Record<string, RuleItem>;
   failed_checks?: string[];
   disclaimer?: string | null;
 };
@@ -120,8 +122,39 @@ function fmtTime(value: string | null): string {
   return value.slice(0, 19).replace("T", " ");
 }
 
-function checkLabel(check: { name: string; label: string }): string {
-  return check.label || check.name;
+const CHECK_LABEL: Record<string, string> = {
+  title_length: "标题长度",
+  body_length: "正文长度",
+  paragraph_count: "段落数量",
+  paragraph_length: "单段最大长度",
+  has_citations: "必要引用",
+  has_disclaimer: "免责声明",
+  call_to_action: "行动引导",
+  hashtag_count: "话题标签数量",
+  xiaohongshu_tags: "小红书话题标签",
+  qa_structure: "问答对结构",
+  question_answer_structure: "问答结构",
+};
+
+function checkLabel(name: string): string {
+  return CHECK_LABEL[name] || name;
+}
+
+function checkDetail(item: RuleItem): string {
+  const parts: string[] = [];
+  if (item.note) parts.push(item.note);
+  if (typeof item.value === "number") {
+    if (typeof item.min === "number" && typeof item.max === "number") {
+      parts.push(`${item.value}/${item.min}-${item.max}`);
+    } else if (typeof item.max === "number") {
+      parts.push(`${item.value}/${item.max}`);
+    }
+  }
+  return parts.join(" · ");
+}
+
+function isMissing(name: string, item: RuleItem): boolean {
+  return !item.pass && (name === "has_citations" || name === "has_disclaimer");
 }
 
 export default function PlatformAdaptationPanel({
@@ -538,21 +571,19 @@ export default function PlatformAdaptationPanel({
                   </p>
                 )}
                 <div className="space-y-1">
-                  {checks.map((c) => (
-                    <div key={c.name} className="flex gap-2 items-start text-xs">
-                      <span className={c.passed ? "text-green-700" : c.missing ? "text-red-600" : "text-amber-700"}>
-                        {c.passed ? "✓" : c.missing ? "缺失" : "✗"}
+                  {Object.entries(checks).map(([name, item]) => (
+                    <div key={name} className="flex gap-2 items-start text-xs">
+                      <span className={item.pass ? "text-green-700" : isMissing(name, item) ? "text-red-600" : "text-amber-700"}>
+                        {item.pass ? "✓" : isMissing(name, item) ? "缺失" : "✗"}
                       </span>
-                      <span className="font-medium">{checkLabel(c)}</span>
-                      <span className="text-slate-500">{c.detail || ""}</span>
+                      <span className="font-medium">{checkLabel(name)}</span>
+                      <span className="text-slate-500">{checkDetail(item)}</span>
                     </div>
                   ))}
-                  {checks.length === 0 && <p className="text-xs text-slate-500">暂无规则检查结果</p>}
+                  {Object.keys(checks).length === 0 && <p className="text-xs text-slate-500">暂无规则检查结果</p>}
                 </div>
-                {rule.scope === "format_only" && (
-                  <p className="text-[11px] text-slate-500">
-                    以上仅覆盖格式规范，不构成事实准确性或人工审核结论。
-                  </p>
+                {rule.disclaimer && (
+                  <p className="text-[11px] text-slate-500">{rule.disclaimer}</p>
                 )}
               </div>
 

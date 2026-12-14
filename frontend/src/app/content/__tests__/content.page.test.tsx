@@ -95,12 +95,12 @@ const RULE_CHECK = {
   all_passed: false,
   scope: "format_only",
   failed_checks: ["body_length", "has_citations"],
-  disclaimer: null,
-  checks: [
-    { name: "title_length", label: "标题长度", passed: true, detail: "12/60" },
-    { name: "body_length", label: "正文长度", passed: false, detail: "120/800-2000", missing: false },
-    { name: "has_citations", label: "必要引用", passed: false, detail: "原文未提供引用", missing: true },
-  ],
+  disclaimer: "规则检查仅验证平台格式与长度规范，不代表事实准确或已通过人工审核。",
+  checks: {
+    title_length: { pass: true, value: 12, max: 60, note: "标题长度" },
+    body_length: { pass: false, value: 120, min: 800, max: 2000, note: "正文长度" },
+    has_citations: { pass: false, note: "缺失来源标注段落（原文未提供引用）" },
+  },
 };
 
 function variantVersion(overrides: Record<string, unknown> = {}) {
@@ -446,7 +446,7 @@ describe("ContentPage (P4-M08 内容工作台)", () => {
     expect(await screen.findByText("正文长度")).toBeTruthy();
     expect(screen.getByText("必要引用")).toBeTruthy();
     expect(screen.getAllByText(/未通过/).length).toBeGreaterThan(0);
-    expect(screen.getByText(/仅覆盖格式规范，不构成事实准确性或人工审核结论/)).toBeTruthy();
+    expect(screen.getByText(/不代表事实准确或已通过人工审核/)).toBeTruthy();
     expect(screen.getByText(/标题上限 60/)).toBeTruthy();
   });
 
