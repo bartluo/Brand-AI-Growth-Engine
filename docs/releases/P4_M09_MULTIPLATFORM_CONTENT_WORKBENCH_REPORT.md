@@ -6,7 +6,7 @@
 | --- | --- |
 | 授权基线 SHA | `405903c12c5c03173a0f5a642e1c39d9d7396b1b` |
 | 实施提交 SHA | `463cd4e46315dc949834cffb90188cefc9dd65a8` |
-| 最终 HEAD | 待回填（见第七节） |
+| 最终 HEAD | `9fc5259ad5a8cce8f2562a889ab7573ca1ba18e3`（报告提交，仅文档） |
 | 分支 | `master` |
 | 远程 master（开发前） | `405903c`（无更新，未回退任何提交） |
 | Alembic head | `0015`（单一 head，上一 head `0014_publishing_wordpress`） |
@@ -216,13 +216,13 @@ M09 前端用例覆盖：平台选择、生成与预览、批量生成、编辑�
 
 | 项 | 值 |
 | --- | --- |
-| CI Run ID | `49235715638` |
-| 对应 HEAD | `463cd4e46315dc949834cffb90188cefc9dd65a8` |
-| Job 1 — Backend Tests (pytest) | success |
-| Job 2 — Frontend Checks (tsc + Next build) | success |
-| Job 3 — Database Migrations (Alembic + pgvector) | success |
+| CI Run ID | 实施提交 `463cd4e` → Run `49235715638`；最终 HEAD `9fc5259` → Run `49236400245` |
+| 对应 HEAD | `463cd4e46315dc949834cffb90188cefc9dd65a8` / `9fc5259ad5a8cce8f2562a889ab7573ca1ba18e3` |
+| Job 1 — Backend Tests (pytest) | success / success |
+| Job 2 — Frontend Checks (tsc + Next build) | success / success |
+| Job 3 — Database Migrations (Alembic + pgvector) | success / success |
 
-说明：CI 针对实施提交 `463cd4e` 的三个 Job 全部成功；本报告的最终 HEAD 为该提交之后的报告提交（仅新增本文档，不改动代码）。
+说明：两个 Run 的三个 Job 均全部成功。最终 HEAD `9fc5259` 仅在实施提交 `463cd4e` 之上新增本报告文档，代码内容与 `463cd4e` 一致。
 
 ## 十、NOT_VERIFIED
 
