@@ -258,6 +258,8 @@ class CampaignOverviewOut(BaseModel):
     actual: dict[str, Any]
     metrics: list[CampaignMetricOut]
     platform_distribution: list[dict[str, Any]]
+    # P4-M12：真实搜索/站点表现；未连接数据源时为 not_connected
+    search_performance: dict[str, Any] = Field(default_factory=dict)
 
 
 class CampaignDetailOut(CampaignOut):

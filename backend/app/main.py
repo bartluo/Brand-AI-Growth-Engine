@@ -14,6 +14,7 @@ from app.core.rate_limit import RateLimitMiddleware
 from app.core.security_headers import SecurityHeadersMiddleware
 from app.routers import (
     ai_tests,
+    analytics,
     api_keys,
     audit_logs,
     auth,
@@ -105,6 +106,7 @@ def create_app() -> FastAPI:
     app.include_router(health.router)
     app.include_router(brands.router)
     app.include_router(campaigns.router)      # P4-M11 增长活动工作台
+    app.include_router(analytics.router)      # P4-M12 SEO/GEO 数据分析
     app.include_router(products.router)
     app.include_router(facts.router)
     app.include_router(knowledge.router)

@@ -110,6 +110,41 @@ class Settings(BaseSettings):
     wp_test_username: str = Field(default="")
     wp_test_application_password: str = Field(default="")
 
+    # ===== P4-M12：Google Search Console / GA4 只读数据接入 =====
+    # OAuth 客户端凭证只能由服务端环境变量注入，绝不下发浏览器；
+    # 未配置时连接管理与授权流程仍可测试，但会明确标记"生产授权未验证"。
+    google_oauth_client_id: str = Field(default="")
+    google_oauth_client_secret: str = Field(default="")
+    google_oauth_redirect_uri: str = Field(default="")
+    google_oauth_authorize_endpoint: str = Field(
+        default="https://accounts.google.com/o/oauth2/v2/auth"
+    )
+    google_oauth_token_endpoint: str = Field(default="https://oauth2.googleapis.com/token")
+    # Search Console 站点属性列表 / 搜索分析查询
+    google_search_console_endpoint: str = Field(
+        default="https://searchconsole.googleapis.com/webmasters/v3"
+    )
+    # GA4 Data API runReport
+    google_analytics_data_endpoint: str = Field(
+        default="https://analyticsdata.googleapis.com/v1beta"
+    )
+    analytics_http_timeout_seconds: float = Field(default=20.0)
+    # 单次同步最多翻多少页（防止配额被单次任务吃光）
+    analytics_sync_max_pages: int = Field(default=20)
+    # Search Console 数据延迟较高：默认回补最近 N 天
+    analytics_sync_default_days: int = Field(default=3)
+    # 同一同步任务内部最多尝试次数（受控重试，不无限重试）
+    analytics_sync_max_attempts: int = Field(default=3)
+
+    @property
+    def google_oauth_configured(self) -> bool:
+        """OAuth 是否具备真实可用配置（false 时不得声称已完成授权）。"""
+        return bool(
+            self.google_oauth_client_id
+            and self.google_oauth_client_secret
+            and self.google_oauth_redirect_uri
+        )
+
     # ===== CORS（阶段 17 生产加固）=====
     # 逗号分隔的允许来源；默认仅本地开发
     cors_origins_raw: str = Field(default="http://localhost:3000,http://127.0.0.1:3000")

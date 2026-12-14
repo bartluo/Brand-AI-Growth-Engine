@@ -6,6 +6,13 @@ from app.models.ai_test import (
     Citation,
     QueryQuestion,
 )
+from app.models.analytics import (
+    AnalyticsConnection,
+    AnalyticsPageMapping,
+    AnalyticsSyncJob,
+    SearchPerformanceDaily,
+    WebAnalyticsDaily,
+)
 from app.models.audit import WebsiteAudit, WebsitePage
 from app.models.brand import Brand
 from app.models.content import ContentAsset, ContentTopic, ContentVersion
@@ -86,6 +93,9 @@ __all__ = [
     "ApprovalRequest", "TaskLog",
     # P4-M07 发布连接
     "PublishingConnection", "PublishingRecord",
+    # P4-M12 SEO/GEO 数据分析
+    "AnalyticsConnection", "SearchPerformanceDaily", "WebAnalyticsDaily",
+    "AnalyticsSyncJob", "AnalyticsPageMapping",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",

@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 const WITH_LAYOUT_PREFIXES = [
   "/dashboard", "/brands", "/products", "/facts", "/knowledge",
   "/search", "/audits", "/questions", "/ai-tests", "/ai-metrics",
-  "/content", "/calendar", "/campaigns", "/authority", "/competitors", "/growth", "/reports",
+  "/content", "/calendar", "/campaigns", "/analytics", "/authority", "/competitors", "/growth", "/reports",
 ];
 
 // 根路径 "/" 也需要布局，除了 /login /register

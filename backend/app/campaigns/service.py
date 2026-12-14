@@ -465,6 +465,7 @@ def _overview_payload(db: Session, campaign: GrowthCampaign, stats: dict[str, An
         "actual": stats,
         "metrics": _metrics_payload(db, campaign, stats),
         "platform_distribution": stats["platform_distribution"],
+        "search_performance": _campaign_search_performance(db, campaign),
     }
 
 
@@ -596,6 +597,31 @@ def get_campaign_detail(db: Session, auth: AuthContext, campaign_id: uuid.UUID) 
         "activity": _activity(db, row),
     })
     return result
+
+
+def _campaign_search_performance(db: Session, campaign: GrowthCampaign) -> dict[str, Any]:
+    """活动维度的真实搜索/站点表现（P4-M12）。
+
+    只基于已确认的内容页面 URL 关联；未连接数据源时返回 not_connected，不展示虚构的 0。
+    """
+    from app.analytics import service as analytics_service
+
+    asset_ids = set(
+        db.scalars(
+            select(CampaignContent.content_asset_id).where(
+                CampaignContent.campaign_id == campaign.id
+            )
+        ).all()
+    )
+    start = campaign.start_at.date() if campaign.start_at else campaign.created_at.date()
+    end = campaign.end_at.date() if campaign.end_at else start
+    return analytics_service.campaign_search_performance(
+        db,
+        brand_id=campaign.brand_id,
+        content_asset_ids=asset_ids,
+        start=start,
+        end=end,
+    )
 
 
 def get_overview(db: Session, auth: AuthContext, campaign_id: uuid.UUID) -> dict[str, Any]:

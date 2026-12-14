@@ -449,6 +449,39 @@ async def enqueue_publishing(
         await redis.aclose()
 
 
+async def enqueue_analytics_sync(
+    job_id: str,
+    brand_id: uuid.UUID | None = None,
+    ctx: AuthContext | None = None,
+    source: str = "user",
+) -> None:
+    """把 SEO/GA4 同步任务投递到 Redis 队列。
+
+    安全：品牌来自数据库中的同步任务记录；队列参数只用于 Worker 执行期复核，
+    不能成为品牌授权依据（Worker 会重新校验任务 brand_id 与记录 brand_id 一致）。
+    """
+    if brand_id is None:
+        from app.models import AnalyticsSyncJob
+        db = SessionLocal()
+        try:
+            job = db.get(AnalyticsSyncJob, job_id)
+            if job is None:
+                raise ValueError(f"同步任务 {job_id} 不存在")
+            brand_id = job.brand_id
+        finally:
+            db.close()
+
+    if source != "system":
+        _verify_brand_access(brand_id, ctx, "enqueue_analytics_sync")
+
+    params = _build_job_params(job_id, brand_id, ctx, source, "enqueue_analytics_sync")
+    redis = await create_pool(get_redis_settings())
+    try:
+        await redis.enqueue_job("sync_analytics_connection", params)
+    finally:
+        await redis.aclose()
+
+
 # ============================================================
 # Worker 执行阶段（arq 独立进程，无 HTTP 上下文）
 # ============================================================
@@ -1021,6 +1054,133 @@ async def recover_stale_content_schedules(ctx: dict) -> dict:
         return {"status": "failed", "reason": str(exc)}
 
 
+async def sync_analytics_connection(ctx: dict, job_params: dict | str) -> dict:
+    """执行 SEO/GA4 同步任务。
+
+    复用现有 Worker 信任链：签名、有效期、实体归属与主体授权全部复核；
+    真正的同步动作在 `app.analytics.service.run_sync_job` 中完成，
+    数据库是任务状态的事实来源，失败不会被标记为成功。
+    """
+    try:
+        parsed = _validate_job_params(job_params, "sync_analytics_connection")
+    except PermissionError:
+        logger.warning("sync_analytics_connection 授权校验失败，跳过")
+        return {"status": "rejected", "reason": "auth_validation_failed"}
+
+    entity_id = parsed["entity_id"]
+    expected_brand_id = parsed["brand_id"]
+
+    from app.models import AnalyticsSyncJob
+    db = SessionLocal()
+    try:
+        job = db.get(AnalyticsSyncJob, entity_id)
+        if job is None:
+            logger.warning("同步任务 %s 不存在，跳过", entity_id)
+            return {"status": "skipped", "reason": "entity_not_found"}
+        try:
+            _verify_entity_and_authorize(
+                job.brand_id, expected_brand_id,
+                parsed["source"], parsed["user_id"],
+                "sync_analytics_connection", parsed["api_key_id"],
+            )
+        except PermissionError as exc:
+            logger.warning("sync_analytics_connection 授权失败: %s", exc)
+            return {"status": "rejected", "reason": str(exc)}
+        job_uuid = job.id
+    finally:
+        db.close()
+
+    import asyncio
+    from app.analytics.service import run_sync_job
+    try:
+        return await asyncio.to_thread(run_sync_job, job_uuid)
+    except Exception as exc:  # pragma: no cover - run_sync_job 内部已收敛
+        logger.exception("同步任务 %s 异常", job_uuid)
+        return {"status": "failed", "reason": f"worker_error:{type(exc).__name__}"}
+
+
+async def sync_due_analytics_connections(ctx: dict) -> dict:
+    """周期扫描：为到期的已连接数据源创建并投递同步任务。
+
+    数据库是事实来源：已有排队/运行中任务的连接不会重复入队；
+    最近同步成功过的连接不动，避免把配额浪费在重复拉取上。
+    """
+    from app.models import AnalyticsConnection, AnalyticsSyncJob
+
+    current = datetime.now(timezone.utc)
+    cutoff = current - timedelta(hours=20)
+    today = current.date()
+    window_days = max(1, int(settings.analytics_sync_default_days))
+    date_from = today - timedelta(days=window_days - 1)
+
+    created: list[tuple[uuid.UUID, uuid.UUID, dict]] = []
+    db = SessionLocal()
+    try:
+        candidates = db.execute(
+            select(AnalyticsConnection)
+            .where(
+                AnalyticsConnection.connection_status == "connected",
+                AnalyticsConnection.encrypted_credentials.is_not(None),
+            )
+            .order_by(AnalyticsConnection.last_sync_at.asc().nulls_first())
+            .limit(25)
+        ).scalars().all()
+        for connection in candidates:
+            last_sync = connection.last_sync_at
+            if last_sync is not None and last_sync > cutoff:
+                continue
+            pending = db.scalar(
+                select(AnalyticsSyncJob.id).where(
+                    AnalyticsSyncJob.connection_id == connection.id,
+                    AnalyticsSyncJob.sync_status.in_(("queued", "running")),
+                )
+            )
+            if pending is not None:
+                continue
+            job = AnalyticsSyncJob(
+                connection_id=connection.id,
+                brand_id=connection.brand_id,
+                provider=connection.provider,
+                date_from=date_from,
+                date_to=today,
+                sync_status="queued",
+                triggered_by="scheduler",
+            )
+            db.add(job)
+            db.flush()
+            params = _build_job_params(
+                job.id, connection.brand_id, None, "system", "sync_due_analytics_connections"
+            )
+            created.append((job.id, connection.brand_id, params))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+    dispatched = 0
+    for job_id, _brand_id, params in created:
+        try:
+            redis = await create_pool(get_redis_settings())
+            try:
+                await redis.enqueue_job("sync_analytics_connection", params)
+            finally:
+                await redis.aclose()
+            dispatched += 1
+        except Exception as exc:
+            logger.warning("同步任务 %s 入队失败: %s", job_id, exc)
+            with SessionLocal() as fail_db:
+                row = fail_db.get(AnalyticsSyncJob, job_id)
+                if row is not None and row.sync_status == "queued":
+                    row.sync_status = "failed"
+                    row.error_code = "ENQUEUE_FAILED"
+                    row.error_message = str(exc)[:500]
+                    row.completed_at = datetime.now(timezone.utc)
+                    fail_db.commit()
+    return {"created": len(created), "dispatched": dispatched}
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
     functions = [
@@ -1031,11 +1191,14 @@ class WorkerSettings:
         run_growth_agent,
         publish_content_to_wordpress,
         execute_content_schedule,
+        sync_analytics_connection,
     ]
     # P4-M10：数据库是排期事实来源，Worker 重启后仍可由周期扫描恢复。
+    # P4-M12：数据源同步同样以数据库任务记录为准，按到期时间增量补采。
     cron_jobs = [
         cron(dispatch_due_content_schedules, second={0, 30}),
         cron(recover_stale_content_schedules, second=0),
+        cron(sync_due_analytics_connections, hour={3}, minute={20}),
     ]
     max_tries = 3
     job_timeout = 600
