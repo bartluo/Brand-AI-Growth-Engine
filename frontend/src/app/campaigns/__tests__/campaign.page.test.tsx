@@ -168,6 +168,19 @@ vi.mock("@/lib/api", () => ({
       }];
     }
 
+    if (url.startsWith("/api/v1/content/calendar?")) {
+      return [{
+        id: "schedule-1",
+        content_asset_id: "content-1",
+        content_version_id: "version-1",
+        platform: "小红书",
+        scheduled_at: "2026-01-10T09:00:00Z",
+        schedule_status: "scheduled",
+        publish_status: "pending",
+        last_error_code: null,
+      }];
+    }
+
     if (url.startsWith("/api/v1/publishing/content/publishable")) {
       return [{ content_id: "content-1", title: "可发布内容", status: "approved", current_version: 3 }];
     }
@@ -308,6 +321,28 @@ describe("P4-M11 增长活动真实交互", () => {
       expect(body?.content_version_id).toBe("version-1");
       expect(body).not.toHaveProperty("brand_id");
       expect(body).not.toHaveProperty("content_version");
+    });
+    expect(await screen.findByText("内容已加入活动计划")).toBeTruthy();
+  });
+
+  it("内容关联可绑定真实排期并保留内容版本溯源", async () => {
+    render(<CampaignPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "查看活动 春季品牌增长" }));
+    await screen.findByTestId("detail-contents");
+
+    await waitFor(() => {
+      expect((screen.getByLabelText("关联已有排期") as HTMLSelectElement).options.length).toBeGreaterThan(1);
+    });
+    fireEvent.change(screen.getByLabelText("关联已有排期"), { target: { value: "schedule-1" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加内容到计划" }));
+
+    await waitFor(() => {
+      const body = bodyOf("/api/v1/campaigns/campaign-1/contents");
+      expect(body).toBeDefined();
+      expect(body?.content_asset_id).toBe("content-1");
+      expect(body?.content_version_id).toBe("version-1");
+      expect(body?.content_schedule_id).toBe("schedule-1");
+      expect(body).not.toHaveProperty("brand_id");
     });
     expect(await screen.findByText("内容已加入活动计划")).toBeTruthy();
   });

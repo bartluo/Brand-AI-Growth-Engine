@@ -62,6 +62,17 @@ type CampaignContent = {
   schedule?: ScheduleDetail | null;
 };
 
+type ScheduleOption = {
+  id: string;
+  content_asset_id: string | null;
+  content_version_id: string | null;
+  platform: string;
+  scheduled_at: string;
+  schedule_status: string;
+  publish_status: string;
+  last_error_code: string | null;
+};
+
 type TrackingLink = {
   id: string;
   base_url?: string;
@@ -316,8 +327,10 @@ export default function CampaignPanel() {
 
   const [assets, setAssets] = useState<PublishableAsset[]>([]);
   const [versions, setVersions] = useState<AssetVersion[]>([]);
+  const [schedules, setSchedules] = useState<ScheduleOption[]>([]);
   const [contentAssetId, setContentAssetId] = useState("");
   const [contentVersionId, setContentVersionId] = useState("");
+  const [contentScheduleId, setContentScheduleId] = useState("");
   const [contentRole, setContentRole] = useState("primary");
   const [plannedPublishAt, setPlannedPublishAt] = useState("");
   const [utmForm, setUtmForm] = useState<UtmForm>({
@@ -377,8 +390,11 @@ export default function CampaignPanel() {
 
   const loadAssets = useCallback(async (brandId: string) => {
     setAssets([]);
+    setVersions([]);
+    setSchedules([]);
     setContentAssetId("");
     setContentVersionId("");
+    setContentScheduleId("");
     if (!brandId) return;
     try {
       const encoded = encodeURIComponent(brandId);
@@ -398,6 +414,7 @@ export default function CampaignPanel() {
   const loadVersions = useCallback(async (assetId: string, expectedVersion?: number) => {
     setVersions([]);
     setContentVersionId("");
+    setContentScheduleId("");
     if (!assetId) return;
     try {
       const list = await apiFetch<AssetVersion[]>(`/api/v1/content/assets/${encodeURIComponent(assetId)}/versions`);
@@ -409,6 +426,21 @@ export default function CampaignPanel() {
       setContentVersionId(chosen?.id || "");
     } catch {
       setVersions([]);
+    }
+  }, []);
+
+  const loadSchedules = useCallback(async (brandId: string, startAt?: string, endAt?: string) => {
+    setSchedules([]);
+    setContentScheduleId("");
+    if (!brandId) return;
+    try {
+      const params = new URLSearchParams({ brand_id: brandId });
+      if (startAt) params.set("start", startAt);
+      if (endAt) params.set("end", endAt);
+      const list = await apiFetch<ScheduleOption[]>(`/api/v1/content/calendar?${params.toString()}`);
+      setSchedules(Array.isArray(list) ? list : []);
+    } catch {
+      setSchedules([]);
     }
   }, []);
 
@@ -432,13 +464,14 @@ export default function CampaignPanel() {
       setActivity(Array.isArray(base?.activity) ? base.activity : []);
       setUtmForm((prev) => ({ ...prev, utm_campaign: prev.utm_campaign || base?.name || "" }));
       await loadAssets(base?.brand_id || "");
+      await loadSchedules(base?.brand_id || "", base?.start_at, base?.end_at);
     } catch (e) {
       if (isForbiddenError(e)) setForbidden(true);
       else setDetailError(errorMessage(e));
     } finally {
       setDetailLoading(false);
     }
-  }, [loadAssets]);
+  }, [loadAssets, loadSchedules]);
 
   useEffect(() => {
     void loadBrands();
@@ -535,6 +568,7 @@ export default function CampaignPanel() {
       content_role: contentRole,
       planned_publish_at: plannedPublishAt ? new Date(plannedPublishAt).toISOString() : null,
       status: "planned",
+      ...(contentScheduleId ? { content_schedule_id: contentScheduleId } : {}),
     };
     try {
       await apiFetch(`/api/v1/campaigns/${encodeURIComponent(selectedId)}/contents`, {
@@ -836,6 +870,16 @@ export default function CampaignPanel() {
                       {Object.entries(CONTENT_ROLE_LABEL).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                     </select>
                     <input className="input" type="datetime-local" aria-label="计划发布时间" value={plannedPublishAt} onChange={(e) => setPlannedPublishAt(e.target.value)} />
+                    <select className="input md:col-span-3" aria-label="关联已有排期" value={contentScheduleId} onChange={(e) => setContentScheduleId(e.target.value)}>
+                      <option value="">不关联排期</option>
+                      {schedules
+                        .filter((item) => item.content_asset_id === contentAssetId && item.content_version_id === contentVersionId)
+                        .map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {`${formatDate(item.scheduled_at)} · ${item.platform} · ${item.schedule_status}${item.publish_status ? ` · 发布 ${item.publish_status}` : ""}`}
+                          </option>
+                        ))}
+                    </select>
                     <button className="btn md:col-span-4" onClick={linkContent}>添加内容到计划</button>
                   </div>
                 )}
