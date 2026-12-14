@@ -38,6 +38,10 @@ function shouldProactiveRefresh(): boolean {
 // 导出格式 → 后端无法提供文件名时的安全默认名（扩展名与后端 export_report 保持一致）
 const DEFAULT_BLOB_FILENAMES: Record<string, string> = {
   markdown: "report.md",
+  md: "report.md",
+  txt: "report.txt",
+  text: "report.txt",
+  html: "report.html",
   csv: "report.csv",
   json: "report.json",
 };

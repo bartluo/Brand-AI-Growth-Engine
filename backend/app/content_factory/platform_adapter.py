@@ -259,9 +259,11 @@ def adapt_to_platform(
             adapted_body += _build_citation_section(citations)
         if spec.get("needs_disclaimer"):
             adapted_body += "\n\n*本文仅供信息参考，不构成任何产品承诺。*"
+        if spec.get("call_to_action") and "联系我们" not in adapted_body:
+            adapted_body += "\n\n👉 想了解更多？联系我们获取完整方案。"
 
-    # 规则检查
-    rule_check = _check_rules(adapted_title, adapted_body, spec)
+    # 规则检查（仅格式/长度规范，不代表事实准确或人工审核通过）
+    rule_check = _check_rules(adapted_title, adapted_body, spec, platform=platform)
 
     return {
         "platform": platform,
@@ -275,34 +277,101 @@ def adapt_to_platform(
     }
 
 
-def _check_rules(title: str, body: str, spec: dict) -> dict:
-    """检查是否符合平台规范，返回每项检查的 pass/fail。"""
+def _check_rules(title: str, body: str, spec: dict, *, platform: str = "") -> dict:
+    """检查是否符合平台规范，返回每项检查的 pass/fail 与具体原因。
+
+    规则检查只代表“格式与长度符合平台规范”，不代表事实准确或人工审核通过。
+    原文缺失引用/免责声明时如实标记为未通过并给出缺失项，不虚构来源。
+    """
     result: dict[str, dict] = {}
     result["title_length"] = {
         "pass": len(title) <= spec["title_max_len"],
         "value": len(title),
         "max": spec["title_max_len"],
+        "note": "标题长度",
     }
+    body_len = len(body)
     result["body_length"] = {
-        "pass": spec["target_length"][0] <= len(body) <= spec["target_length"][1],
-        "value": len(body),
+        "pass": spec["target_length"][0] <= body_len <= spec["target_length"][1],
+        "value": body_len,
         "min": spec["target_length"][0],
         "max": spec["target_length"][1],
+        "note": "正文长度",
     }
-    paragraphs = body.count("\n\n") + 1
+    paragraphs = [p for p in body.split("\n\n") if p.strip()]
+    para_count = len(paragraphs)
     result["paragraph_count"] = {
-        "pass": paragraphs <= spec.get("max_paragraphs", 50),
-        "value": paragraphs,
+        "pass": para_count <= spec.get("max_paragraphs", 50),
+        "value": para_count,
         "max": spec.get("max_paragraphs", 50),
+        "note": "段落数量",
     }
-    if spec.get("needs_citations"):
-        result["has_citations"] = {
-            "pass": "来源" in body or "[S" in body,
-            "note": "需要来源标注段落",
+    para_max = spec.get("paragraph_max")
+    if para_max:
+        longest = max((len(p) for p in paragraphs), default=0)
+        result["paragraph_length"] = {
+            "pass": longest <= para_max,
+            "value": longest,
+            "max": para_max,
+            "note": "单段最大长度",
         }
+    if spec.get("needs_citations"):
+        has = "来源" in body or "[S" in body
+        result["has_citations"] = {
+            "pass": has,
+            "note": "需要来源标注段落" if has else "缺失来源标注段落（原文未提供引用）",
+        }
+    if spec.get("needs_disclaimer"):
+        has = "仅供信息参考" in body or "免责" in body
+        result["has_disclaimer"] = {
+            "pass": has,
+            "note": "需要免责声明" if has else "缺失免责声明",
+        }
+    if spec.get("call_to_action"):
+        has = "联系我们" in body or "了解更多" in body or "欢迎" in body or "👇" in body
+        if platform == "小红书":
+            # 小红书的行动引导体现为末尾话题标签
+            has = has or bool(re.search(r"#\S+", body))
+        result["call_to_action"] = {
+            "pass": has,
+            "note": "需要行动引导" if has else "缺少行动引导（CTA）",
+        }
+    if spec.get("hashtag_max"):
+        tags = re.findall(r"#\w+", body)
+        result["hashtag_count"] = {
+            "pass": len(tags) <= spec["hashtag_max"],
+            "value": len(tags),
+            "max": spec["hashtag_max"],
+            "note": "话题标签数量",
+        }
+    if spec.get("max_paragraphs") and platform == "小红书":
+        # 小红书规范：话题标签放在末尾且不超过 8 个
+        tags = re.findall(r"#\S+", body)
+        result["xiaohongshu_tags"] = {
+            "pass": 0 < len(tags) <= 8 and body.rstrip().split("\n")[-1].strip().startswith("#"),
+            "value": len(tags),
+            "max": 8,
+            "note": "小红书话题标签需位于正文末尾且不超过 8 个",
+        }
+    if spec.get("structure") == "qa_pairs":
+        result["qa_structure"] = {
+            "pass": body.count("**Q:") >= 1 and body.count("A:") >= 1,
+            "note": "FAQ 需要问答对结构",
+        }
+    if spec.get("structure") == "question_answer":
+        result["question_answer_structure"] = {
+            "pass": "?" in body or "？" in body or "回答" in body,
+            "note": "行业社区需要问答结构",
+        }
+    checks = {k: {kk: vv for kk, vv in v.items()} for k, v in result.items()}
+    failed = [k for k, v in checks.items() if not v["pass"]]
     return {
-        "all_passed": all(r["pass"] for r in result.values()),
-        "checks": result,
+        "all_passed": not failed,
+        "checks": checks,
+        "failed_checks": failed,
+        # 明确区分：格式合规 ≠ 事实准确 ≠ 人工审核通过
+        "scope": "format_only",
+        "disclaimer": "规则检查仅验证平台格式与长度规范，不代表事实准确或已通过人工审核。",
     }
 
 

@@ -14,6 +14,10 @@ const state = vi.hoisted(() => ({
   canEdit: true,
   canReview: true,
   assetStatus: "reviewing",
+  variantEmpty: false,
+  variantFail: false,
+  variantStatus: "draft",
+  blobs: [] as { url: string; format: string }[],
 }));
 
 vi.mock("@/components/protected-route", () => ({
@@ -78,11 +82,114 @@ const VERSIONS = [
     unverifiable_count: 0, is_current: false },
 ];
 
+const PLATFORM_RULES = [
+  { platform: "官网博客", target_length: [800, 2000], title_max_len: 60, format: "markdown",
+    paragraph_max: 400, needs_citations: true, needs_disclaimer: false, call_to_action: true,
+    meta: {}, publish_connector: "wordpress" },
+  { platform: "小红书", target_length: [300, 800], title_max_len: 20, format: "plain",
+    paragraph_max: 200, needs_citations: false, needs_disclaimer: false, call_to_action: true,
+    meta: {}, publish_connector: null },
+];
+
+const RULE_CHECK = {
+  all_passed: false,
+  scope: "format_only",
+  failed_checks: ["body_length", "has_citations"],
+  disclaimer: null,
+  checks: [
+    { name: "title_length", label: "标题长度", passed: true, detail: "12/60" },
+    { name: "body_length", label: "正文长度", passed: false, detail: "120/800-2000", missing: false },
+    { name: "has_citations", label: "必要引用", passed: false, detail: "原文未提供引用", missing: true },
+  ],
+};
+
+function variantVersion(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "pv-1", variant_id: "variant-1", asset_id: "asset-1", platform: "官网博客",
+    version: 1, source_version: 3, source_title: "GEO 入门指南",
+    adapted_title: "GEO 指南：三步落地", adapted_body: "第一段适配正文。\n第二段。",
+    adapted_summary: "适配摘要", platform_meta: {}, rule_check: RULE_CHECK,
+    review_status: state.variantStatus, review_note: null, reviewed_by: null, reviewed_at: null,
+    change_note: "规则适配生成", origin: "generated", created_by: "user:u1",
+    created_at: "2026-12-14T08:00:00Z", is_current: true,
+    ...overrides,
+  };
+}
+
+function variantSummary(overrides: Record<string, unknown> = {}) {
+  return {
+    variant_id: "variant-1", asset_id: "asset-1", platform: "官网博客", current_version: 1,
+    review_status: state.variantStatus, review_note: null, adapted_title: "GEO 指南：三步落地",
+    adapted_summary: "适配摘要", source_version: 3, rule_all_passed: false,
+    rule_failed_checks: ["body_length", "has_citations"],
+    created_at: "2026-12-14T08:00:00Z", updated_at: "2026-12-14T08:00:00Z",
+    ...overrides,
+  };
+}
+
+function platformFetch(url: string, method: string, body: Record<string, unknown> | undefined) {
+  if (state.variantFail) throw new Error("平台适配服务不可用");
+  if (url.endsWith("/platforms")) return PLATFORM_RULES;
+  if (url.includes("/variants/batch") && method === "POST") {
+    return [
+      variantSummary(),
+      variantSummary({ variant_id: "variant-2", platform: "小红书" }),
+    ];
+  }
+  if (/\/variants\/[^/]+$/.test(url) && method === "POST") {
+    return { variant_id: "variant-1", asset_id: "asset-1", platform: decodeURIComponent(url.split("/").pop()!),
+      current_version: 1, review_status: "draft", current: variantVersion(),
+      asset_title: "GEO 入门指南", asset_status: "approved", asset_version: 3 };
+  }
+  if (url.includes("/reviews") && method === "POST") {
+    state.variantStatus = body?.action === "approve" ? "approved" : "reviewing";
+    return variantVersion({ review_status: state.variantStatus,
+      review_note: body?.note ?? null, reviewed_by: "user:u1", reviewed_at: "2026-12-14T09:00:00Z" });
+  }
+  if (url.includes("/versions") && method === "PUT") {
+    return variantVersion({ version: 2, review_status: "draft", origin: "edited",
+      adapted_title: String(body?.title ?? ""), adapted_body: String(body?.body ?? "") });
+  }
+  if (url.includes("/compare")) {
+    return { variant_id: "variant-1", base_version: 1, target_version: 2,
+      fields: [{ field: "title", base: "旧标题", target: "新标题", changed: true }],
+      body_diff: [{ kind: "added", text: "新增段落" }],
+      rule_check_changed: true, review_status: { base: "draft", target: "reviewing" } };
+  }
+  if (/\/variants\/variant-\d+\/versions\/\d+$/.test(url)) {
+    return variantVersion({ version: Number(url.split("/").pop()), is_current: false,
+      adapted_body: "历史平台正文" });
+  }
+  if (/\/variants\/variant-\d+\/versions$/.test(url)) {
+    return [
+      variantVersion(),
+      variantVersion({ id: "pv-2", version: 2, origin: "edited", review_status: "reviewing", is_current: false }),
+    ];
+  }
+  if (/\/variants\/[^/?]+$/.test(url) && !url.includes("/assets/") && !/\/versions/.test(url)) {
+    return { variant_id: "variant-1", asset_id: "asset-1", platform: "官网博客",
+      current_version: 1, review_status: state.variantStatus, current: variantVersion(),
+      asset_title: "GEO 入门指南", asset_status: "approved", asset_version: 3 };
+  }
+  if (url.endsWith("/variants")) {
+    return state.variantEmpty ? [] : [variantSummary()];
+  }
+  return null;
+}
+
 vi.mock("@/lib/api", () => ({
+  apiFetchBlob: vi.fn(async (url: string) => {
+    const format = /[?&]format=([a-z0-9]+)/i.exec(url)?.[1] || "";
+    state.blobs.push({ url, format });
+    return { blob: new Blob(["x"]), filename: `platform-variant-${format}.${format}` };
+  }),
   apiFetch: vi.fn(async (url: string, init?: RequestInit) => {
     const method = (init?.method || "GET").toUpperCase();
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     state.calls.push({ url, method, body });
+    if (url.startsWith("/api/v1/content/platform-adaptation")) {
+      return platformFetch(url, method, body);
+    }
     if (state.fail) throw new Error("后端不可用");
     if (url.startsWith("/api/v1/brands")) {
       return { items: [{ id: "brand-1", name: "测试品牌" }], total: 1, page: 1, page_size: 100 };
@@ -157,6 +264,10 @@ describe("ContentPage (P4-M08 内容工作台)", () => {
     state.canEdit = true;
     state.canReview = true;
     state.assetStatus = "reviewing";
+    state.variantEmpty = false;
+    state.variantFail = false;
+    state.variantStatus = "draft";
+    state.blobs.length = 0;
   });
   afterEach(() => cleanup());
 
@@ -302,5 +413,172 @@ describe("ContentPage (P4-M08 内容工作台)", () => {
     expect(await screen.findByText(/v3 · 提交审核/)).toBeTruthy();
     expect(screen.getByText(/发布闸门未通过/)).toBeTruthy();
     expect(screen.getByText(/最近审核说明：曾驳回：来源不足/)).toBeTruthy();
+  });
+
+  // ---------------------------------------------------------------- P4-M09
+  it("M09 平台适配：加载平台规则与已有版本，未批准内容禁用生成", async () => {
+    render(<ContentPage />);
+    fireEvent.click(await screen.findByText("GEO 入门指南"));
+    await screen.findByText("当前版本 v3");
+    fireEvent.click(screen.getByText("平台适配"));
+    expect(await screen.findByText("平台选择")).toBeTruthy();
+    expect(findCall("/platform-adaptation/platforms")).toBeTruthy();
+    expect(findCall("/assets/asset-1/variants")).toBeTruthy();
+    expect(await screen.findByText(/只有已批准的内容才能生成平台适配版本/)).toBeTruthy();
+    const generate = screen.getByText("生成适配版本") as HTMLButtonElement;
+    expect(generate.disabled).toBe(true);
+    fireEvent.click(generate);
+    expect(state.calls.some((c) => c.method === "POST" && c.url.includes("/variants/"))).toBe(false);
+  });
+
+  it("M09 平台适配：选择平台生成版本并展示规则检查失败项（不伪造通过）", async () => {
+    state.assetStatus = "approved";
+    render(<ContentPage />);
+    fireEvent.click(await screen.findByText("GEO 入门指南"));
+    await screen.findByText("当前版本 v3");
+    fireEvent.click(screen.getByText("平台适配"));
+    await screen.findByText("平台选择");
+
+    fireEvent.change(screen.getByLabelText("选择平台"), { target: { value: "小红书" } });
+    fireEvent.click(screen.getByText("生成适配版本"));
+    await waitFor(() => expect(findCall("/variants/%E5%B0%8F%E7%BA%A2%E4%B9%A6", "POST")).toBeTruthy());
+
+    expect(await screen.findByText("正文长度")).toBeTruthy();
+    expect(screen.getByText("必要引用")).toBeTruthy();
+    expect(screen.getAllByText(/未通过/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/仅覆盖格式规范，不构成事实准确性或人工审核结论/)).toBeTruthy();
+    expect(screen.getByText(/标题上限 60/)).toBeTruthy();
+  });
+
+  it("M09 平台适配：批量生成全部平台", async () => {
+    state.assetStatus = "approved";
+    render(<ContentPage />);
+    fireEvent.click(await screen.findByText("GEO 入门指南"));
+    await screen.findByText("当前版本 v3");
+    fireEvent.click(screen.getByText("平台适配"));
+    await screen.findByText("平台选择");
+    fireEvent.click(screen.getByText("批量生成全部平台"));
+    await waitFor(() => expect(findCall("/variants/batch", "POST")).toBeTruthy());
+    expect(findCall("/variants/batch", "POST")!.body?.platforms).toEqual(["官网博客", "小红书"]);
+    await waitFor(() => expect(screen.getByText(/已批量生成 2 个平台版本/)).toBeTruthy());
+  });
+
+  it("M09 平台适配：编辑保存生成新版本，请求体不含 brand_id / review_status", async () => {
+    state.assetStatus = "approved";
+    render(<ContentPage />);
+    fireEvent.click(await screen.findByText("GEO 入门指南"));
+    await screen.findByText("当前版本 v3");
+    fireEvent.click(screen.getByText("平台适配"));
+    await screen.findByText("平台选择");
+
+    const titleInput = await screen.findByDisplayValue("GEO 指南：三步落地");
+    fireEvent.change(titleInput, { target: { value: "新的平台标题" } });
+    fireEvent.click(screen.getByText("保存为新平台版本（重置为草稿）"));
+    await waitFor(() => expect(findCall("/versions", "PUT")).toBeTruthy());
+    const put = findCall("/versions", "PUT")!;
+    expect(put.body?.title).toBe("新的平台标题");
+    expect(put.body?.base_version).toBe(1);
+    expect(put.body?.brand_id).toBeUndefined();
+    expect(put.body?.review_status).toBeUndefined();
+    expect(put.body?.source_version).toBeUndefined();
+    await waitFor(() => expect(screen.getByText(/已保存为新的平台版本/)).toBeTruthy());
+  });
+
+  it("M09 平台适配：审核必须填说明，提交后进入审核中", async () => {
+    state.assetStatus = "approved";
+    render(<ContentPage />);
+    fireEvent.click(await screen.findByText("GEO 入门指南"));
+    await screen.findByText("当前版本 v3");
+    fireEvent.click(screen.getByText("平台适配"));
+    await screen.findByText("平台选择");
+
+    fireEvent.click(await screen.findByText("提交审核"));
+    await waitFor(() => expect(findCall("/reviews", "POST")).toBeTruthy());
+    expect(findCall("/reviews", "POST")!.body?.action).toBe("submit");
+    await waitFor(() => expect(screen.getAllByText("审核中").length).toBeGreaterThan(0));
+
+    fireEvent.click(await screen.findByText("批准"));
+    expect(await screen.findByText(/批准或驳回必须填写审核说明/)).toBeTruthy();
+    expect(state.calls.filter((c) => c.url.includes("/reviews") && c.body?.action === "approve").length).toBe(0);
+
+    fireEvent.change(screen.getByPlaceholderText(/批准\/驳回必须填写说明/), {
+      target: { value: "格式已人工确认" },
+    });
+    fireEvent.click(screen.getByText("批准"));
+    await waitFor(() => {
+      expect(state.calls.find((c) => c.url.includes("/reviews") && c.body?.action === "approve")).toBeTruthy();
+    });
+    await waitFor(() => expect(screen.getByText(/已通过人工审核，可进入发布流程/)).toBeTruthy());
+  });
+
+  it("M09 平台适配：审核权限不足时按钮禁用", async () => {
+    state.assetStatus = "approved";
+    state.variantStatus = "reviewing";
+    state.canReview = false;
+    render(<ContentPage />);
+    fireEvent.click(await screen.findByText("GEO 入门指南"));
+    await screen.findByText("当前版本 v3");
+    fireEvent.click(screen.getByText("平台适配"));
+    await screen.findByText("平台选择");
+    const approve = await screen.findByText("批准");
+    expect((approve as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("M09 平台适配：历史版本只读、查看与版本对比", async () => {
+    state.assetStatus = "approved";
+    render(<ContentPage />);
+    fireEvent.click(await screen.findByText("GEO 入门指南"));
+    await screen.findByText("当前版本 v3");
+    fireEvent.click(screen.getByText("平台适配"));
+    await screen.findByText("平台选择");
+    expect(screen.getAllByText("版本历史（2）").length).toBeGreaterThan(0);
+    expect(screen.getByText(/历史版本只读/)).toBeTruthy();
+
+    fireEvent.click(screen.getAllByText("查看")[0]);
+    await waitFor(() => expect(screen.getByDisplayValue("历史平台正文")).toBeTruthy());
+
+    fireEvent.click(screen.getAllByText("设为对比基准")[0]);
+    fireEvent.click(screen.getAllByText("设为对比目标")[0]);
+    fireEvent.click(screen.getByText("对比版本"));
+    expect(await screen.findByText("v1 → v2")).toBeTruthy();
+    expect(screen.getByText(/新增段落/)).toBeTruthy();
+    expect(findCall("/compare")).toBeTruthy();
+  });
+
+  it("M09 平台适配：导出 Markdown / 纯文本 / HTML 走鉴权下载", async () => {
+    state.assetStatus = "approved";
+    render(<ContentPage />);
+    fireEvent.click(await screen.findByText("GEO 入门指南"));
+    await screen.findByText("当前版本 v3");
+    fireEvent.click(screen.getByText("平台适配"));
+    await screen.findByText("平台选择");
+
+    fireEvent.click(await screen.findByText("导出 Markdown"));
+    await waitFor(() => expect(state.blobs.some((b) => b.format === "markdown")).toBe(true));
+    fireEvent.click(screen.getByText("导出 纯文本"));
+    await waitFor(() => expect(state.blobs.some((b) => b.format === "txt")).toBe(true));
+    fireEvent.click(screen.getByText("导出 HTML"));
+    await waitFor(() => expect(state.blobs.some((b) => b.format === "html")).toBe(true));
+    expect(state.blobs[0].url).toContain("/export?format=markdown");
+  });
+
+  it("M09 平台适配：空状态与错误状态", async () => {
+    state.assetStatus = "approved";
+    state.variantEmpty = true;
+    render(<ContentPage />);
+    fireEvent.click(await screen.findByText("GEO 入门指南"));
+    await screen.findByText("当前版本 v3");
+    fireEvent.click(screen.getByText("平台适配"));
+    expect(await screen.findByText("暂无平台版本")).toBeTruthy();
+    expect(screen.getByText("尚未选择平台版本")).toBeTruthy();
+    cleanup();
+
+    state.variantEmpty = false;
+    state.variantFail = true;
+    render(<ContentPage />);
+    fireEvent.click(await screen.findByText("GEO 入门指南"));
+    await screen.findByText("当前版本 v3");
+    fireEvent.click(screen.getByText("平台适配"));
+    expect(await screen.findByText("平台适配服务不可用")).toBeTruthy();
   });
 });

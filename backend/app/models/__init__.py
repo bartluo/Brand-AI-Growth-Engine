@@ -16,6 +16,10 @@ from app.models.content_strategy import (
     ContentPlatformVersion,
     ContentStrategy,
 )
+from app.models.platform_variant import (
+    ContentPlatformVariant,
+    ContentPlatformVariantVersion,
+)
 from app.models.authority import AuthoritySource, SourceCheck
 from app.models.competitor import Competitor, CompetitorSnapshot
 from app.models.growth import AgentRun, ApprovalRequest, GrowthTask, TaskLog
@@ -60,6 +64,8 @@ __all__ = [
     "ContentTopic", "ContentAsset", "ContentVersion",
     "ContentStrategy", "ContentCluster", "ContentGap",
     "ContentPlatformVersion", "ContentPerformance",
+    # P4-M09 多平台适配
+    "ContentPlatformVariant", "ContentPlatformVariantVersion",
     "AuthoritySource", "SourceCheck",
     "Competitor", "CompetitorSnapshot",
     "AgentRun", "GrowthTask", "GrowthDiagnosis",

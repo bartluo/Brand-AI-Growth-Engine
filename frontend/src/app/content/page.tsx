@@ -5,6 +5,7 @@ import { apiFetch } from "@/lib/api";
 import { payloadCanAction } from "@/lib/auth";
 import ProtectedRoute from "@/components/protected-route";
 import { EmptyState, ErrorState, LoadingState } from "@/components/states";
+import PlatformAdaptationPanel from "./PlatformAdaptationPanel";
 
 type Brand = { id: string; name: string };
 type Topic = {
@@ -184,7 +185,7 @@ function ContentPageContent() {
   const [message, setMessage] = useState("");
 
   const [asset, setAsset] = useState<Asset | null>(null);
-  const [detailTab, setDetailTab] = useState<"edit" | "quality" | "versions" | "review">("edit");
+  const [detailTab, setDetailTab] = useState<"edit" | "quality" | "versions" | "review" | "platforms">("edit");
   const [versions, setVersions] = useState<Version[]>([]);
   const [reviews, setReviews] = useState<ReviewInfo | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
@@ -640,11 +641,21 @@ function ContentPageContent() {
             </div>
 
             <div className="flex gap-2 flex-wrap">
-              {([["edit", "编辑器"], ["quality", "质量评估"], ["versions", `版本历史（${versions.length}）`], ["review", "审核记录"]] as const).map(([key, label]) => (
+              {([["edit", "编辑器"], ["quality", "质量评估"], ["versions", `版本历史（${versions.length}）`], ["review", "审核记录"], ["platforms", "平台适配"]] as const).map(([key, label]) => (
                 <button key={key} className={`btn-ghost ${detailTab === key ? "bg-brand text-white" : ""}`}
                   onClick={() => setDetailTab(key)}>{label}</button>
               ))}
             </div>
+
+            {detailTab === "platforms" && (
+              <PlatformAdaptationPanel
+                assetId={asset.id}
+                assetStatus={asset.status}
+                canEdit={canEdit}
+                canReview={canReview}
+                onNotify={setMessage}
+              />
+            )}
 
             {detailTab === "edit" && (
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

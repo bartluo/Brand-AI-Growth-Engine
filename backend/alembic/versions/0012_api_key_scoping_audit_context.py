@@ -134,5 +134,6 @@ def downgrade() -> None:
         conn.execute(sa.text("DELETE FROM permissions WHERE code = :pc"), {"pc": pc})
 
     for col in reversed(_AUDIT_NEW_COLUMNS):
-        op.drop_column("audit_logs", col.name)
+        # _AUDIT_NEW_COLUMNS 为 (name, type, nullable) 元组，旧写法 col.name 会在 downgrade 崩溃
+        op.drop_column("audit_logs", col[0])
     op.drop_table("api_keys")
