@@ -43,7 +43,13 @@ class InMemoryRateLimiter:
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """每 brand_id 限流；API Key 中间件之前已注入 request.state.brand_id。"""
 
-    SKIP_PREFIXES = ("/health", "/ready", "/live", "/metrics", "/openapi.json", "/docs")
+    SKIP_PREFIXES = (
+        "/health", "/ready", "/live", "/metrics", "/openapi.json", "/docs",
+        # P4-M14：公开采集入口按"属性 + 客户端"独立限流（app/tracking/privacy.py），
+        # 不走按 brand_id 的全局限流，避免所有匿名站点共享同一计数桶。
+        "/api/v1/tracking/events",
+        "/api/v1/tracking/sdk.js",
+    )
     _instance: "RateLimitMiddleware | None" = None  # 模块级引用，测试用
 
     def __init__(self, app, window_seconds: int = DEFAULT_WINDOW_SECONDS,

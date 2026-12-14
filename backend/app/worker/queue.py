@@ -1221,6 +1221,18 @@ async def scan_seo_opportunities(ctx: dict) -> dict:
     return {"scanned": scanned, "created": created, "skipped": skipped, "failed": failures}
 
 
+async def purge_tracking_retention(ctx: dict) -> dict:
+    """P4-M14：按各追踪属性的保留期清理过期第一方事件/会话/访客。
+
+    数据保留期是隐私约束的一部分，因此由周期任务兜底执行，不依赖人工操作。
+    """
+    from app.tracking import service as tracking_service
+
+    result = tracking_service.purge_all_brands()
+    logger.info("tracking retention purge: %s", result)
+    return result
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
     functions = [
@@ -1233,6 +1245,7 @@ class WorkerSettings:
         execute_content_schedule,
         sync_analytics_connection,
         scan_seo_opportunities,
+        purge_tracking_retention,
     ]
     # P4-M10：数据库是排期事实来源，Worker 重启后仍可由周期扫描恢复。
     # P4-M12：数据源同步同样以数据库任务记录为准，按到期时间增量补采。
@@ -1241,6 +1254,7 @@ class WorkerSettings:
         cron(recover_stale_content_schedules, second=0),
         cron(sync_due_analytics_connections, hour={3}, minute={20}),
         cron(scan_seo_opportunities, hour={4}, minute={10}),
+        cron(purge_tracking_retention, hour={4}, minute={30}),
     ]
     max_tries = 3
     job_timeout = 600

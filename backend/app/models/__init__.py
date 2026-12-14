@@ -69,6 +69,14 @@ from app.models.rbac import (
 )
 from app.models.api_key import ApiKey
 from app.models.seo_optimization import SEOOptimizationTask, SEOOptimizationTaskHistory
+from app.models.tracking import (
+    ConversionAttribution,
+    ConversionDefinition,
+    TrackingEvent,
+    TrackingProperty,
+    TrackingSession,
+    TrackingVisitor,
+)
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -99,6 +107,9 @@ __all__ = [
     "AnalyticsSyncJob", "AnalyticsPageMapping",
     # P4-M13 SEO/GEO 内容优化闭环
     "SEOOptimizationTask", "SEOOptimizationTaskHistory",
+    # P4-M14 第一方行为追踪与转化归因
+    "TrackingProperty", "TrackingVisitor", "TrackingSession", "TrackingEvent",
+    "ConversionDefinition", "ConversionAttribution",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",

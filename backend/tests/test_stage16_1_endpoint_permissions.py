@@ -20,6 +20,11 @@ PUBLIC_PREFIXES = (
     "/api/v1/auth/login",
     "/api/v1/auth/register",
     "/api/v1/auth/refresh",
+    # P4-M14：第一方追踪的公开采集入口。它们按设计无需登录，
+    # 由"公开 tracking key + 域名白名单 + 属性/客户端两级限流 + 参数校验"保护，
+    # 不使用 RBAC；管理类接口（properties/conversions/attribution 等）仍强制守卫。
+    "/api/v1/tracking/events",
+    "/api/v1/tracking/sdk.js",
 )
 
 GUARD_KINDS = ("authenticated", "role", "permission")
