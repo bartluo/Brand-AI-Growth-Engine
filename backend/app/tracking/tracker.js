@@ -30,6 +30,10 @@
   var flushTimer = null;
   var lastPath = "";
   var initialState = null;
+  // 已发出但尚未完成的请求（用于撤回同意 / reset 时中止）
+  var inflight = [];
+  // 队列世代：每次清空队列自增，旧世代的请求不会再重试或回填
+  var epoch = 0;
 
   function log() {
     if (config.debug && window.console) {
@@ -142,25 +146,65 @@
     else if (!flushTimer) flushTimer = window.setTimeout(flush, 1200);
   }
 
+  // 统一清理：清空未发送队列、取消待触发的 flush、中止尚未完成的请求。
+  // 只影响"尚未发送"的事件；服务端已接收的数据无法通过此函数撤回。
+  function clearQueue() {
+    queue = [];
+    epoch += 1;
+    if (flushTimer) {
+      try { window.clearTimeout(flushTimer); } catch (e) {}
+      flushTimer = null;
+    }
+    var pending = inflight;
+    inflight = [];
+    pending.forEach(function (controller) {
+      try { controller.abort(); } catch (e) {}
+    });
+    return true;
+  }
+
   function send(batch, attempt) {
     var url = endpoint() + "/api/v1/tracking/events/batch";
     var body = JSON.stringify({ tracking_key: config.trackingKey, events: batch });
-    var done = function () {};
+    var myEpoch = epoch;
+    var controller = null;
     try {
       if (window.fetch) {
-        window.fetch(url, {
+        var options = {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: body,
           keepalive: true,
           credentials: "omit",
           mode: "cors"
-        }).then(function (res) {
+        };
+        if (window.AbortController) {
+          controller = new window.AbortController();
+          options.signal = controller.signal;
+          inflight.push(controller);
+        }
+        var settle = function () {
+          var index = inflight.indexOf(controller);
+          if (index >= 0) inflight.splice(index, 1);
+        };
+        window.fetch(url, options).then(function (res) {
+          settle();
+          if (myEpoch !== epoch) return;
           if (!res.ok && res.status >= 500 && attempt < MAX_RETRY) {
-            window.setTimeout(function () { send(batch, attempt + 1); }, 800 * (attempt + 1));
+            window.setTimeout(function () {
+              if (myEpoch !== epoch) return;
+              send(batch, attempt + 1);
+            }, 800 * (attempt + 1));
           }
         }).catch(function () {
-          if (attempt < MAX_RETRY) window.setTimeout(function () { send(batch, attempt + 1); }, 800 * (attempt + 1));
+          settle();
+          if (myEpoch !== epoch) return;
+          if (attempt < MAX_RETRY) {
+            window.setTimeout(function () {
+              if (myEpoch !== epoch) return;
+              send(batch, attempt + 1);
+            }, 800 * (attempt + 1));
+          }
         });
         return true;
       }
@@ -174,7 +218,6 @@
       xhr.send(body);
       return true;
     } catch (e) {
-      done();
       return false;
     }
   }
@@ -182,8 +225,11 @@
   function flush() {
     if (flushTimer) { window.clearTimeout(flushTimer); flushTimer = null; }
     if (!queue.length) return;
+    // 撤回同意 / 重置后不再发送任何遗留事件
+    if (!allowed()) { clearQueue(); return; }
     var batch = queue.splice(0, MAX_BATCH);
-    if (!send(batch, 0)) { queue = batch.concat(queue); }
+    var myEpoch = epoch;
+    if (!send(batch, 0) && myEpoch === epoch) { queue = batch.concat(queue); }
   }
 
   function baseEvent(name, type, metadata) {
@@ -246,11 +292,21 @@
   function consent(state) {
     if (state !== "granted" && state !== "denied") return false;
     setStored(CONSENT_KEY, state);
-    if (state === "granted") pageView();
+    if (state === "denied") {
+      // 撤回同意：立即丢弃所有尚未发送的事件并中止未完成的请求，
+      // 不为了清理队列发起任何新的网络请求；服务端已接收的数据不在此承诺撤回。
+      clearQueue();
+      return true;
+    }
+    // 重新授权：不恢复撤回前的队列，只从当前页面开始产生新事件
+    lastPath = "";
+    if (config.autoPageView) pageView();
     return true;
   }
 
   function reset() {
+    // 先清空队列，避免旧 visitor/session 的待发送事件在 reset 后继续上报
+    clearQueue();
     var s = storage();
     if (s) {
       try {
@@ -337,6 +393,8 @@
     consent: consent,
     reset: reset,
     flush: flush,
+    // 诊断用：当前尚未发送的事件数量（不包含已发出的请求）
+    pendingCount: function () { return queue.length; },
     consentState: consentState,
     visitorId: visitorId,
     sessionId: sessionId
