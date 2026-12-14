@@ -186,3 +186,83 @@
 4. 大数据量（百万级事件）下的归因与聚合查询性能，当前仅验证 120 条量级的分页与查询。
 5. 第一方转化数据与 GA4 / Search Console 的真实业务口径对照。
 6. 生产部署与线上数据库迁移执行。
+
+---
+
+## 八、P4-M14-R1 修复记录（撤回同意后的队列清理与隐私行为）
+
+### 1. 缺陷原因
+
+`backend/app/tracking/tracker.js` 的 `consent(state)` 只写入 `granted/denied` 状态，没有处理内存中已经排队的待发送事件：
+
+1. 用户尚未撤回同意时，SDK 已把若干事件放进 `queue`；
+2. 这些事件可能还没发送，或请求仍在进行中；
+3. 用户调用 `BageTracker.consent("denied")`；
+4. 后续定时 flush、`pagehide`、`visibilitychange` 触发 flush 时，`queue` 里撤回前的事件仍会被发送。
+
+这与"撤回同意后不再采集"的隐私承诺不一致。
+
+### 2. 修改文件
+
+- `backend/app/tracking/tracker.js`（唯一功能文件修改，未改数据库结构、未改归因模型、未动 M07-M13）
+- `frontend/src/app/tracking/__tests__/tracker.sdk.test.ts`（新增，真实执行 SDK 源码的行为测试）
+
+### 3. 撤回同意时的实际队列行为
+
+新增统一清理函数 `clearQueue()`（`consent` 与 `reset` 共用，避免两处逻辑漂移），`consent("denied")` 现在会：
+
+- 立即写入 `denied` 状态；
+- 清空全部**尚未发送**的内存队列（`queue` 置空，`pendingCount()` 立即为 0）；
+- 取消尚未触发的 flush 定时器；
+- 通过 `AbortController` 中止**已发出但未完成**的请求，并让其不会重试（队列世代 `epoch` 自增，旧世代请求的 then/catch 不再触发重试或回填队列）；
+- 清理过程本身不发任何网络请求；
+- 之后 `track()` / `conversion()` / `pageView()` 仍返回调用成功，但不会进入可发送队列（`enqueue` 的 `allowed()` 门控 + `flush()` 的二次门控）；
+- `pagehide` / `visibilitychange` / 定时 flush 均走同一个 `flush()`，空队列或未授权时直接返回，不会重新发送被清除的事件。
+
+边界如实说明：该机制只能丢弃**尚未发送**的事件与中止**尚未完成**的请求，无法撤回服务端已经接收并落库的数据；报告与测试都不做该承诺。
+
+### 4. 重新授权行为
+
+`consent("granted")` 只写入状态并重置 `lastPath`，从当前页面重新产生一个新的 `page_view`；不恢复、不重发撤回前被清理的事件，也不会把旧事件归入新授权周期。
+
+### 5. reset 行为
+
+`reset()` 现在先执行与 `consent("denied")` 相同的 `clearQueue()`，再清除 `visitor_id` / `session_id` / 会话时间戳 / UTM 缓存：
+
+- 旧身份下尚未发送的事件不会在 reset 后继续上报；
+- reset 后新访客正常产生事件，`visitor_id` 与旧身份不同，不会把旧事件错归到新访客；
+- `require_consent` 属性级配置与 `data-require-consent` 机制保持不变，默认采集策略未改动。
+
+### 6. 新增测试及结果
+
+新增 SDK 行为测试 `frontend/src/app/tracking/__tests__/tracker.sdk.test.ts`：**12 passed**。
+
+测试直接 `readFileSync` 读取 `backend/app/tracking/tracker.js` 原文并在 DOM 环境执行（`new Function(source)()`），通过替换 `window.fetch` 与 `window.setTimeout/clearTimeout` 观察真实队列与请求行为，不是源码字符串匹配，也不是只 mock `consent` 函数：
+
+| # | 场景 |
+| --- | --- |
+| 1 | 已有事件入队后撤回同意 → `pendingCount()` 立即为 0，定时器触发后无任何请求 |
+| 2 | 撤回同意后手动 `flush()` → 不发旧事件 |
+| 3 | 撤回同意后 `pagehide` → 不发旧事件 |
+| 4 | 撤回同意后 `visibilitychange`（hidden）→ 不发旧事件 |
+| 5 | 撤回同意后 `track()` → 不进队列、不发请求 |
+| 6 | 撤回同意后 `conversion()` → 不进队列、不发请求 |
+| 7 | 再次 `granted` 后从当前页面产生新的 `page_view`，且 `consent=granted` |
+| 8 | 再次 `granted` 后不恢复撤回前的旧队列 |
+| 9 | `reset()` 后旧 visitor 的待发送事件不再发送 |
+| 10 | `reset()` 后新访客正常产生事件，且 `visitor_id` 与旧身份不同 |
+| 11 | 已发出的请求：撤回同意后 `signal.aborted=true`，不产生新请求、不重试（明确区分已发送与待发送） |
+| 12 | `requireConsent=true` 时未授权不发任何事件，授权后仅从当前页面开始采集 |
+
+### 7. 全量回归结果
+
+- 后端全量 `pytest`：**797 passed, 3 skipped**（与 M14 收尾一致，无回归）。
+- 前端全量 Vitest：**19 个测试文件 / 439 tests passed**（M14 收尾 427 + 12）。
+- `tsc --noEmit`：通过；`next build`：通过（`/tracking` 7.23 kB 不变）。
+- Alembic：单 head `0020`；临时库实测 `upgrade head → current=0020 → downgrade base → upgrade head → current=0020`（本阶段未改迁移）。
+- 未修改 M07-M13 已关闭模块，未修改归因模型与数据库结构。
+
+### 8. 本轮 CI
+
+- R1 功能提交：`b986a204a4ce8c2b4da30c3564c78427d3b9c143`
+- CI Run ID：`49304583266`，三个 Job 全部 success（Database Migrations 1m7s / Backend Tests 4m54s / Frontend Checks 1m24s，Vitest 真实执行并包含上述 12 条 SDK 行为测试）。
