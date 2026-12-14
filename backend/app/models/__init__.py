@@ -74,6 +74,12 @@ from app.models.growth_performance import (
     GrowthDecision,
     GrowthDecisionHistory,
 )
+from app.models.growth_execution import (
+    GrowthExecutionPlan,
+    GrowthExecutionPlanHistory,
+    GrowthExecutionTask,
+    GrowthExecutionTaskHistory,
+)
 from app.models.seo_optimization import SEOOptimizationTask, SEOOptimizationTaskHistory
 from app.models.tracking import (
     ConversionAttribution,
@@ -119,6 +125,9 @@ __all__ = [
     # P4-M15 增长表现分析与资源投入决策
     "CampaignSpend", "CampaignSpendHistory",
     "GrowthDecision", "GrowthDecisionHistory",
+    # P4-M16 增长执行编排与任务闭环
+    "GrowthExecutionPlan", "GrowthExecutionPlanHistory",
+    "GrowthExecutionTask", "GrowthExecutionTaskHistory",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",

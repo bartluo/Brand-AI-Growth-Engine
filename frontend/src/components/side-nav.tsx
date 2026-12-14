@@ -24,6 +24,7 @@ const ALL_NAV = [
   { href: "/seo-optimization", label: "内容优化" },
   { href: "/tracking", label: "追踪归因" },
   { href: "/growth-performance", label: "增长表现" },
+  { href: "/growth-execution", label: "增长执行" },
   { href: "/publishing", label: "内容发布" },
   { href: "/authority", label: "权威信源" },
   { href: "/competitors", label: "竞品情报" },
