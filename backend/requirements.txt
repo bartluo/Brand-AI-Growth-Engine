@@ -19,5 +19,6 @@ beautifulsoup4==4.15.0
 PyJWT==2.15.1
 passlib==1.9.5
 bcrypt==5.0.0
+cryptography==46.0.3
 playwright==1.60.0
 pytest==8.3.3

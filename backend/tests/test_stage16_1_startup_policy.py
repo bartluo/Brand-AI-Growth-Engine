@@ -32,7 +32,7 @@ def _reset_env(monkeypatch):
     # P4-M07-WP1：站点应用密码加密密钥必须独立且非默认值；生产禁止发布到内网
     monkeypatch.setattr(
         settings, "publishing_credential_encryption_key",
-        "test-prod-publishing-key-0123456789abcdef",
+        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
     )
     monkeypatch.setattr(settings, "publishing_allow_private", False)
     yield

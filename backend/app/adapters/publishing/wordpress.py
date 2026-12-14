@@ -11,7 +11,6 @@
 """
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import logging
 import re
@@ -23,6 +22,8 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 import httpx
+import httpcore
+from httpcore._backends.auto import AutoBackend
 
 from app.core.config import settings
 
@@ -122,7 +123,7 @@ class SiteGuard:
     """SSRF 防护：协议、主机名、DNS 解析结果与重定向目标统一校验。"""
 
     def __init__(self, *, allow_private: bool | None = None) -> None:
-        self.allow_private = (
+        self.allow_private = not settings.is_production and (
             settings.publishing_allow_private if allow_private is None else allow_private
         )
 
@@ -195,6 +196,53 @@ class SiteGuard:
             raise WordPressError(PublishErrorCode.SSRF_BLOCKED, f"禁止访问非公网地址: {host}")
 
 
+class _GuardedNetworkBackend(httpcore.AsyncNetworkBackend):
+    """只向已校验的字面 IP 建立连接，保留 httpcore 中原始域名的 Host/SNI。"""
+
+    def __init__(self, guard: SiteGuard, allowed_host: str) -> None:
+        self._guard = guard
+        self._allowed_host = allowed_host
+        self._backend = AutoBackend()
+
+    async def connect_tcp(self, host: str, port: int, timeout: float | None = None,
+                          local_address: str | None = None, socket_options: Any = None) -> Any:
+        if host.lower().rstrip(".") != self._allowed_host:
+            raise WordPressError(PublishErrorCode.SSRF_BLOCKED, "连接目标主机不匹配")
+        try:
+            addresses = {info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+        except socket.gaierror as exc:
+            raise WordPressError(PublishErrorCode.NETWORK_ERROR, "站点域名解析失败") from exc
+        if not addresses:
+            raise WordPressError(PublishErrorCode.NETWORK_ERROR, "站点域名无解析结果")
+        for address in addresses:
+            self._guard.assert_ip_safe(address, host)
+        # 确定性选择一个已校验地址；不再让底层库对域名二次解析。
+        address = sorted(addresses)[0]
+        stream = await self._backend.connect_tcp(
+            address, port, timeout=timeout, local_address=local_address,
+            socket_options=socket_options,
+        )
+        try:
+            peer = stream.get_extra_info("server_addr")
+            if not peer or not isinstance(peer, (tuple, list)):
+                raise WordPressError(PublishErrorCode.SSRF_BLOCKED, "无法验证连接对端")
+            actual = ipaddress.ip_address(str(peer[0]).split("%", 1)[0])
+            expected = ipaddress.ip_address(address.split("%", 1)[0])
+            if actual != expected:
+                raise WordPressError(PublishErrorCode.SSRF_BLOCKED, "连接对端与校验地址不符")
+            self._guard.assert_ip_safe(str(actual), host)
+        except BaseException:
+            await stream.aclose()
+            raise
+        return stream
+
+    async def connect_unix_socket(self, *args: Any, **kwargs: Any) -> Any:
+        raise WordPressError(PublishErrorCode.SSRF_BLOCKED, "禁止 Unix socket 连接")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._backend.sleep(seconds)
+
+
 class WordPressClient:
     """最小可用的 WordPress REST API 客户端（文章创建/查询/连接测试）。"""
 
@@ -213,6 +261,12 @@ class WordPressClient:
             raise WordPressError(PublishErrorCode.CONFIG, "缺少 WordPress 用户名或应用密码")
         self._guard = SiteGuard(allow_private=allow_private)
         self.site_url = self._guard.assert_safe(site_url)
+        parsed_site = urlparse(self.site_url)
+        self._origin = (
+            parsed_site.scheme,
+            (parsed_site.hostname or "").lower().rstrip("."),
+            parsed_site.port or (443 if parsed_site.scheme == "https" else 80),
+        )
         self._username = username
         self._password = application_password
         self._connect_timeout = (
@@ -222,30 +276,34 @@ class WordPressClient:
             settings.publishing_read_timeout_seconds if read_timeout is None else read_timeout
         )
         self._transport = transport
-        self._client: httpx.AsyncClient | None = None
 
     # ---------- 生命周期 ----------
-    def _http(self) -> httpx.AsyncClient:
-        if self._client is None:
-            timeout = httpx.Timeout(
-                connect=self._connect_timeout,
-                read=self._read_timeout,
-                write=self._read_timeout,
-                pool=self._connect_timeout,
+    def _http(self, url: str) -> httpx.AsyncClient:
+        timeout = httpx.Timeout(
+            connect=self._connect_timeout,
+            read=self._read_timeout,
+            write=self._read_timeout,
+            pool=self._connect_timeout,
+        )
+        transport = self._transport
+        if transport is None:
+            host = (urlparse(url).hostname or "").lower().rstrip(".")
+            transport = httpx.AsyncHTTPTransport(
+                trust_env=False, limits=httpx.Limits(max_keepalive_connections=0),
             )
-            self._client = httpx.AsyncClient(
-                auth=(self._username, self._password),
-                timeout=timeout,
-                follow_redirects=False,
-                transport=self._transport,
-                headers={"Accept": "application/json"},
+            transport._pool = httpcore.AsyncConnectionPool(
+                ssl_context=transport._pool._ssl_context,
+                max_keepalive_connections=0,
+                network_backend=_GuardedNetworkBackend(self._guard, host),
             )
-        return self._client
+        return httpx.AsyncClient(
+            auth=(self._username, self._password), timeout=timeout,
+            follow_redirects=False, transport=transport, trust_env=False,
+            headers={"Accept": "application/json"},
+        )
 
     async def aclose(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        return None
 
     async def __aenter__(self) -> "WordPressClient":
         return self
@@ -269,9 +327,16 @@ class WordPressClient:
                         PublishErrorCode.INVALID_RESPONSE, "站点返回重定向但缺少 Location",
                         status_code=response.status_code,
                     )
-                current = self._guard.assert_safe(
-                    httpx.URL(current).join(location).__str__()
+                target = str(httpx.URL(current).join(location))
+                current = self._guard.assert_safe(target)
+                target_url = urlparse(current)
+                target_origin = (
+                    target_url.scheme,
+                    (target_url.hostname or "").lower().rstrip("."),
+                    target_url.port or (443 if target_url.scheme == "https" else 80),
                 )
+                if target_origin != self._origin:
+                    raise WordPressError(PublishErrorCode.SSRF_BLOCKED, "禁止跨源重定向")
                 if attempt == _MAX_REDIRECTS:
                     raise WordPressError(
                         PublishErrorCode.SSRF_BLOCKED, "站点重定向次数过多",
@@ -296,7 +361,7 @@ class WordPressClient:
         raise WordPressError(PublishErrorCode.UNKNOWN, "无法完成 WordPress 请求")
 
     async def _send(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
-        client = self._http()
+        client = self._http(url)
         try:
             return await client.request(method, url, **kwargs)
         except httpx.TimeoutException as exc:
@@ -313,6 +378,8 @@ class WordPressClient:
         except httpx.HTTPError as exc:
             logger.warning("WordPress 请求异常: %s %s", method, urlparse(url).path)
             raise WordPressError(PublishErrorCode.NETWORK_ERROR, "WordPress 请求失败") from exc
+        finally:
+            await client.aclose()
 
     def _classify_status(self, response: httpx.Response) -> None:
         code = response.status_code
@@ -339,7 +406,7 @@ class WordPressClient:
                              status_code=code)
 
     def _assert_peer_safe(self, response: httpx.Response) -> None:
-        """连接建立后复核对端 IP，降低 DNS 重绑定风险（mock 传输无该信息）。"""
+        """响应层附加校验；真实出站的连接前固定与 peer 校验由 _GuardedNetworkBackend 执行。"""
         stream = response.extensions.get("network_stream")
         if stream is None:
             return

@@ -1,6 +1,8 @@
 """应用配置：全部来自环境变量，代码中不允许出现任何真实密钥。"""
 from __future__ import annotations
 
+import base64
+import binascii
 from functools import lru_cache
 from pathlib import Path
 
@@ -97,7 +99,7 @@ class Settings(BaseSettings):
     # 发布站点凭证（Application Password）的服务端加密密钥；
     # 生产必须显式注入独立随机值，默认值仅用于本地开发。
     publishing_credential_encryption_key: str = Field(
-        default="dev-insecure-publishing-credential-key-change-me"
+        default="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
     )
     # 仅本地验收允许连接 127.0.0.1 测试站点；生产必须保持 false（SSRF 防护）
     publishing_allow_private: bool = Field(default=False)
@@ -156,13 +158,15 @@ class Settings(BaseSettings):
             errors.append("生产环境必须 RBAC_STRICT=true（缺失或 false 均拒绝启动）")
         if self.env_api_key_full_access:
             errors.append("生产环境禁止 ENV_API_KEY_FULL_ACCESS=true（静态 Key 不得跨品牌全量放行）")
-        # 必须：发布凭证加密密钥不能使用默认值
-        if (not self.publishing_credential_encryption_key
-                or self.publishing_credential_encryption_key
-                == "dev-insecure-publishing-credential-key-change-me"):
-            errors.append(
-                "生产环境必须设置 PUBLISHING_CREDENTIAL_ENCRYPTION_KEY（不能为空或默认值）"
-            )
+        # 必须：发布凭证密钥为非默认、有效的 32 字节 base64url
+        key = self.publishing_credential_encryption_key
+        try:
+            decoded = base64.b64decode(key.translate(str.maketrans('-_', '+/')), validate=True)
+            valid_key = len(decoded) == 32 and base64.urlsafe_b64encode(decoded).decode() == key
+        except (ValueError, binascii.Error):
+            valid_key = False
+        if not valid_key or key == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=":
+            errors.append("生产环境必须设置有效的 32 字节 base64url PUBLISHING_CREDENTIAL_ENCRYPTION_KEY（禁止默认值）")
         if self.publishing_allow_private:
             errors.append("生产环境禁止 PUBLISHING_ALLOW_PRIVATE=true（SSRF 防护必须开启）")
         if "*" in self.cors_origins:
