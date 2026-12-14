@@ -68,6 +68,7 @@ from app.models.rbac import (
     UserBrandPermission,
 )
 from app.models.api_key import ApiKey
+from app.models.seo_optimization import SEOOptimizationTask, SEOOptimizationTaskHistory
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -96,6 +97,8 @@ __all__ = [
     # P4-M12 SEO/GEO 数据分析
     "AnalyticsConnection", "SearchPerformanceDaily", "WebAnalyticsDaily",
     "AnalyticsSyncJob", "AnalyticsPageMapping",
+    # P4-M13 SEO/GEO 内容优化闭环
+    "SEOOptimizationTask", "SEOOptimizationTaskHistory",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",

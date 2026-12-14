@@ -37,6 +37,7 @@ from app.routers import (
     publishing,
     questions,
     rbac,
+    seo_optimization,
     website_audits,
 )
 
@@ -107,6 +108,7 @@ def create_app() -> FastAPI:
     app.include_router(brands.router)
     app.include_router(campaigns.router)      # P4-M11 增长活动工作台
     app.include_router(analytics.router)      # P4-M12 SEO/GEO 数据分析
+    app.include_router(seo_optimization.router)  # P4-M13 SEO/GEO 内容优化闭环
     app.include_router(products.router)
     app.include_router(facts.router)
     app.include_router(knowledge.router)

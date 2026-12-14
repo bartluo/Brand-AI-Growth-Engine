@@ -1181,6 +1181,46 @@ async def sync_due_analytics_connections(ctx: dict) -> dict:
     return {"created": len(created), "dispatched": dispatched}
 
 
+async def scan_seo_opportunities(ctx: dict) -> dict:
+    """周期扫描各品牌的真实搜索数据，生成/推进 SEO 优化任务。
+
+    只读取 M12 已持久化的数据；没有已连接数据源的品牌会被跳过（不生成虚构机会）。
+    任务插入受"同内容+同类型未完成任务"部分唯一索引保护，重复扫描不会产生重复待办。
+    """
+    from app.models import Brand
+    from app.seo_optimization import service as seo_service
+
+    scanned = 0
+    created = 0
+    skipped = 0
+    failures = 0
+    db = SessionLocal()
+    try:
+        brands = db.execute(select(Brand).limit(100)).scalars().all()
+    finally:
+        db.close()
+
+    for brand in brands:
+        with SessionLocal() as brand_db:
+            system_ctx = AuthContext(
+                auth_type="system",
+                brand_ids={brand.id},
+                permission_codes={"content.view", "content.edit"},
+                is_super_admin=False,
+            )
+            try:
+                result = seo_service.scan_opportunities(brand_db, system_ctx, brand_id=brand.id)
+                brand_db.commit()
+                scanned += 1
+                created += int(result.get("created") or 0)
+                skipped += int(result.get("skipped_duplicate") or 0)
+            except Exception as exc:  # 单品牌失败不影响其它品牌
+                brand_db.rollback()
+                failures += 1
+                logger.warning("seo opportunity scan failed for brand %s: %s", brand.id, exc)
+    return {"scanned": scanned, "created": created, "skipped": skipped, "failed": failures}
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
     functions = [
@@ -1192,6 +1232,7 @@ class WorkerSettings:
         publish_content_to_wordpress,
         execute_content_schedule,
         sync_analytics_connection,
+        scan_seo_opportunities,
     ]
     # P4-M10：数据库是排期事实来源，Worker 重启后仍可由周期扫描恢复。
     # P4-M12：数据源同步同样以数据库任务记录为准，按到期时间增量补采。
@@ -1199,6 +1240,7 @@ class WorkerSettings:
         cron(dispatch_due_content_schedules, second={0, 30}),
         cron(recover_stale_content_schedules, second=0),
         cron(sync_due_analytics_connections, hour={3}, minute={20}),
+        cron(scan_seo_opportunities, hour={4}, minute={10}),
     ]
     max_tries = 3
     job_timeout = 600

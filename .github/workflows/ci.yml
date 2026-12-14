@@ -157,8 +157,21 @@ jobs:
         working-directory: backend
         run: alembic upgrade head
 
+      # P4-M13 起纳入降价验证：全新库必须可 downgrade 到 base 并再次 upgrade head。
+      - name: Downgrade to base (reversibility)
+        working-directory: backend
+        run: alembic downgrade base
+
+      - name: Upgrade head again (after downgrade)
+        working-directory: backend
+        run: alembic upgrade head
+
+      - name: Show final revision
+        working-directory: backend
+        run: alembic current
+
   frontend-checks:
-    name: Frontend Checks (tsc + Next build)
+    name: Frontend Checks (tsc + Vitest + Next build)
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -184,6 +197,11 @@ jobs:
       - name: TypeScript type check
         working-directory: frontend
         run: npx tsc --noEmit
+
+      # P4-M13 起 Vitest 纳入 CI：前端单测必须真实执行并回报结果，不接受仅本地通过。
+      - name: Run Vitest unit tests
+        working-directory: frontend
+        run: npm run test:unit -- --reporter=basic
 
       - name: Next.js production build
         working-directory: frontend

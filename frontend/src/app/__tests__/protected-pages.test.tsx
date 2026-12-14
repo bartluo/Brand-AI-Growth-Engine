@@ -136,6 +136,7 @@ const PAGE_CASES: PageCase[] = [
   { name: "content", path: "/content", loader: () => import("@/app/content/page"), allowedRole: "content_editor", deniedRole: "viewer", firstApi: "/api/v1/brands", intervalOnMount: true },
   { name: "campaigns", path: "campaigns", loader: () => import("@/app/campaigns/page"), allowedRole: "content_editor", deniedRole: "viewer", firstApi: "/api/v1/brands", intervalOnMount: false },
   { name: "analytics", path: "/analytics", loader: () => import("@/app/analytics/page"), allowedRole: "analyst", deniedRole: "viewer", firstApi: "/api/v1/brands", intervalOnMount: false },
+  { name: "seo-optimization", path: "/seo-optimization", loader: () => import("@/app/seo-optimization/page"), allowedRole: "brand_manager", deniedRole: "analyst", firstApi: "/api/v1/brands", intervalOnMount: false },
   { name: "ai-tests", path: "/ai-tests", loader: () => import("@/app/ai-tests/page"), allowedRole: "super_admin", deniedRole: "org_admin", firstApi: "/api/v1/brands", intervalOnMount: false },
   { name: "growth", path: "/growth", loader: () => import("@/app/growth/page"), allowedRole: "super_admin", deniedRole: "org_admin", firstApi: "/api/v1/brands", intervalOnMount: false },
   { name: "search", path: "/search", loader: () => import("@/app/search/page"), allowedRole: "content_editor", deniedRole: "viewer", firstApi: "/api/v1/brands", intervalOnMount: false },
@@ -197,7 +198,7 @@ afterEach(() => {
   document.cookie = "bage_access=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT";
 });
 
-describe("RISK-FE-1 页面级访问守卫接入（17 页）", () => {
+describe("RISK-FE-1 页面级访问守卫接入（18 页）", () => {
   // 前置：确认用例元数据中的角色假设与真实 canAccess 一致（防止测试自身角色写错导致假绿）。
   it("P0：用例角色假设与真实 canAccess 白名单一致", () => {
     for (const c of PAGE_CASES) {
