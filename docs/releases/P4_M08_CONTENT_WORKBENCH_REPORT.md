@@ -97,7 +97,8 @@
   - `Backend Tests (pytest)`：**success**
   - `Database Migrations (Alembic + pgvector)`：**success**
   - `Frontend Checks (tsc + Next build)`：**success**
-- 本报告的 CI 回填作为独立 docs-only 提交，最终 HEAD 以该提交为准。
+- 报告提交 `e6065c02902dc8a23fa3ba5f8b721d7f85cb2e6a`（docs-only），对应 CI Run ID `49228952609`，结论 **success**，三个 Job（Backend Tests / Database Migrations / Frontend Checks）均为 success。
+- 最终 HEAD：`e6065c02902dc8a23fa3ba5f8b721d7f85cb2e6a`。
 
 ## 8. NOT_VERIFIED
 
