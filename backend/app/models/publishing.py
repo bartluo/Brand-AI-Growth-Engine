@@ -82,6 +82,12 @@ class PublishingRecord(Base):
     content_version_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("content_versions.id", ondelete="SET NULL")
     )
+    # P4-M10：平台版本定时发布溯源（为空表示原有 ContentAsset 发布流程）
+    platform_variant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("content_platform_variants.id", ondelete="SET NULL"),
+        index=True,
+    )
+    platform_variant_version: Mapped[int | None] = mapped_column(Integer)
     # 站点删除后保留历史记录（凭证与站点信息一并清空，但记录不丢）
     publishing_connection_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("publishing_connections.id", ondelete="SET NULL"), index=True

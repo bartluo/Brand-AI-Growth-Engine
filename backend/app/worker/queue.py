@@ -24,7 +24,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from arq import create_pool
+from arq import cron, create_pool
 from arq.connections import RedisSettings
 from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
@@ -59,7 +59,7 @@ _JOB_SIGNING_SECRET = settings.queue_job_signing_secret
 def _job_canonical(params: dict) -> str:
     return json.dumps(
         {key: params.get(key) for key in _JOB_SIGNED_FIELDS},
-        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str,
     )
 
 
@@ -898,6 +898,129 @@ async def publish_content_to_wordpress(ctx: dict, job_params: dict | str) -> dic
         return {"status": "failed", "reason": "worker_error"}
 
 
+async def enqueue_content_schedule(schedule_id: uuid.UUID, brand_id: uuid.UUID, params: dict) -> str | None:
+    """经现有签名/有效期信任链投递内容排期执行任务。"""
+    redis = await create_pool(get_redis_settings())
+    try:
+        job = await redis.enqueue_job("execute_content_schedule", params)
+    finally:
+        await redis.aclose()
+    return job.job_id if job else None
+
+
+async def dispatch_due_content_schedules(ctx: dict) -> dict:
+    """周期扫描到期排期：数据库行锁原子领取，避免多 Worker 重复分发。"""
+    from app.models import ContentSchedule
+
+    current = datetime.now(timezone.utc)
+    claims: list[tuple[uuid.UUID, dict]] = []
+    db = SessionLocal()
+    try:
+        rows = db.execute(
+            select(ContentSchedule)
+            .where(
+                ContentSchedule.schedule_status == "scheduled",
+                ContentSchedule.scheduled_at <= current,
+            )
+            .order_by(ContentSchedule.scheduled_at)
+            .limit(50)
+            .with_for_update(skip_locked=True)
+        ).scalars().all()
+        for row in rows:
+            params = _build_job_params(
+                row.id, row.brand_id, None, "system", "dispatch_content_schedule"
+            )
+            row.schedule_status = "dispatching"
+            row.dispatched_at = current
+            row.claim_token = params["job_id"]
+            row.updated_by = "system"
+            row.last_error_code = None
+            row.last_error_message = None
+            claims.append((row.id, params))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+    dispatched = 0
+    for schedule_id, params in claims:
+        try:
+            arq_job_id = await enqueue_content_schedule(schedule_id, params["brand_id"], params)
+        except Exception as exc:
+            logger.warning("内容排期 %s 入队失败: %s", schedule_id, exc)
+            with SessionLocal() as fail_db:
+                row = fail_db.get(ContentSchedule, schedule_id)
+                if (row is not None and row.schedule_status == "dispatching"
+                        and row.claim_token == params["job_id"]):
+                    row.schedule_status = "scheduled"
+                    row.claim_token = None
+                    row.worker_job_id = None
+                    row.dispatched_at = None
+                    row.last_error_code = "enqueue_failed"
+                    row.last_error_message = str(exc)[:500]
+                    fail_db.commit()
+            continue
+        with SessionLocal() as update_db:
+            row = update_db.get(ContentSchedule, schedule_id)
+            if row is not None and row.claim_token == params["job_id"]:
+                row.worker_job_id = arq_job_id
+                update_db.commit()
+        dispatched += 1
+    return {"claimed": len(claims), "dispatched": dispatched}
+
+
+async def execute_content_schedule(ctx: dict, job_params: dict | str) -> dict:
+    """执行定时排期：复用 Worker 签名/品牌校验，并由 DB claim token 做 fencing。"""
+    from app.content_factory import content_calendar_service as calendar_service
+    from app.models import ContentSchedule
+
+    try:
+        parsed = _validate_job_params(job_params, "execute_content_schedule")
+    except PermissionError:
+        logger.warning("execute_content_schedule 授权校验失败，跳过")
+        return {"status": "rejected", "reason": "auth_validation_failed"}
+
+    entity_id = parsed["entity_id"]
+    expected_brand_id = parsed["brand_id"]
+    claim_token = parsed["fencing_token"]
+    db = SessionLocal()
+    try:
+        schedule = db.get(ContentSchedule, entity_id)
+        if schedule is None:
+            return {"status": "skipped", "reason": "entity_not_found"}
+        try:
+            _verify_entity_and_authorize(
+                schedule.brand_id, expected_brand_id, parsed["source"],
+                parsed["user_id"], "execute_content_schedule", parsed["api_key_id"],
+            )
+        except PermissionError as exc:
+            logger.warning("execute_content_schedule 品牌校验失败: %s", exc)
+            return {"status": "rejected", "reason": str(exc)}
+        schedule_id = schedule.id
+    finally:
+        db.close()
+
+    try:
+        return await calendar_service.run_due_schedule(
+            schedule_id, expected_brand_id=expected_brand_id, claim_token=claim_token
+        )
+    except Exception as exc:
+        logger.exception("内容排期 %s 执行异常", schedule_id)
+        return {"status": "failed", "reason": f"worker_error:{type(exc).__name__}"}
+
+
+async def recover_stale_content_schedules(ctx: dict) -> dict:
+    """Worker 重启/超时恢复，只重置未确认任务，不触发新的外部发布。"""
+    from app.content_factory import content_calendar_service as calendar_service
+    try:
+        return calendar_service.recover_stale_schedules()
+    except Exception as exc:
+        logger.exception("内容排期恢复扫描失败")
+        return {"status": "failed", "reason": str(exc)}
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
     functions = [
@@ -907,6 +1030,12 @@ class WorkerSettings:
         generate_content_asset,
         run_growth_agent,
         publish_content_to_wordpress,
+        execute_content_schedule,
+    ]
+    # P4-M10：数据库是排期事实来源，Worker 重启后仍可由周期扫描恢复。
+    cron_jobs = [
+        cron(dispatch_due_content_schedules, second={0, 30}),
+        cron(recover_stale_content_schedules, second=0),
     ]
     max_tries = 3
     job_timeout = 600

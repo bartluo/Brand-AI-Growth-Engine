@@ -22,6 +22,7 @@ from app.routers import (
     commercial,
     competitors,
     content,
+    content_calendar,
     content_strategy,
     dashboard,
     facts,
@@ -110,6 +111,7 @@ def create_app() -> FastAPI:
     app.include_router(ai_tests.router)
     app.include_router(content.router)
     app.include_router(content_strategy.router)
+    app.include_router(content_calendar.router)
     app.include_router(platform_adaptation.router)
     app.include_router(authority.router)
     app.include_router(competitors.router)

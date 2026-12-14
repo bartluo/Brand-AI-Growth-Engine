@@ -9,6 +9,7 @@ from app.models.ai_test import (
 from app.models.audit import WebsiteAudit, WebsitePage
 from app.models.brand import Brand
 from app.models.content import ContentAsset, ContentTopic, ContentVersion
+from app.models.content_schedule import ContentSchedule
 from app.models.content_strategy import (
     ContentCluster,
     ContentGap,
@@ -62,6 +63,7 @@ __all__ = [
     "AIPlatform", "QueryQuestion",
     "AITestRun", "AITestResult", "Citation",
     "ContentTopic", "ContentAsset", "ContentVersion",
+    "ContentSchedule",
     "ContentStrategy", "ContentCluster", "ContentGap",
     "ContentPlatformVersion", "ContentPerformance",
     # P4-M09 多平台适配

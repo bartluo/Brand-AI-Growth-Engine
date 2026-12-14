@@ -25,7 +25,14 @@ from app.adapters.publishing.wordpress import (
     to_html,
 )
 from app.db.session import SessionLocal
-from app.models import ContentAsset, ContentVersion, PublishingConnection, PublishingRecord
+from app.models import (
+    ContentAsset,
+    ContentPlatformVariant,
+    ContentPlatformVariantVersion,
+    ContentVersion,
+    PublishingConnection,
+    PublishingRecord,
+)
 from app.security.credential_crypto import CredentialCryptoError, decrypt_secret
 
 logger = logging.getLogger("publishing.service")
@@ -73,22 +80,26 @@ def _now() -> datetime:
 
 
 # ---------- 审批闸门 ----------
-def publish_blockers(db, asset: ContentAsset) -> list[str]:
-    """返回阻止发布的原因列表；空列表表示通过审批闸门。"""
+def publish_blockers(db, asset: ContentAsset, *, version_number: int | None = None) -> list[str]:
+    """返回阻止发布的原因列表；空列表表示通过审批闸门。
+
+    version_number 显式指定时校验该版本，而不是资产当前版本（P4-M10 排期绑定固定版本）。
+    """
     blockers: list[str] = []
     if asset.status != "approved":
         blockers.append(f"内容状态为 {asset.status}，未通过审批")
+    target_version = asset.current_version if version_number is None else version_number
     version = db.execute(
         select(ContentVersion)
         .where(ContentVersion.asset_id == asset.id,
-               ContentVersion.version == asset.current_version)
+               ContentVersion.version == target_version)
         .order_by(ContentVersion.created_at.desc())
         .limit(1)
     ).scalars().first()
     if version is None:
-        blockers.append("缺少当前版本快照")
+        blockers.append(f"缺少版本 {target_version} 快照")
     elif version.status != "approved":
-        blockers.append(f"当前版本 {version.version} 状态为 {version.status}，未通过审批")
+        blockers.append(f"版本 {target_version} 状态为 {version.status}，未通过审批")
     report = asset.fact_check_report or {}
     unverifiable = report.get("unverifiable_items") or []
     if unverifiable and not (asset.reviewer_note or "").strip():
@@ -96,17 +107,19 @@ def publish_blockers(db, asset: ContentAsset) -> list[str]:
     return blockers
 
 
-def assert_publishable(db, asset: ContentAsset, *, expected_brand_id: uuid.UUID) -> ContentVersion:
+def assert_publishable(db, asset: ContentAsset, *, expected_brand_id: uuid.UUID,
+                       version_number: int | None = None) -> ContentVersion:
     """审批闸门：任何一项不满足都拒绝发布（fail-closed）。"""
     if asset.brand_id != expected_brand_id:
         raise PublishDenied(ERR_CROSS_BRAND, "内容资产不属于目标品牌")
-    blockers = publish_blockers(db, asset)
+    blockers = publish_blockers(db, asset, version_number=version_number)
     if blockers:
         raise PublishDenied(ERR_CONTENT_NOT_APPROVED, "；".join(blockers))
+    target_version = asset.current_version if version_number is None else version_number
     version = db.execute(
         select(ContentVersion)
         .where(ContentVersion.asset_id == asset.id,
-               ContentVersion.version == asset.current_version)
+               ContentVersion.version == target_version)
         .order_by(ContentVersion.created_at.desc())
         .limit(1)
     ).scalars().first()
@@ -117,9 +130,14 @@ def assert_publishable(db, asset: ContentAsset, *, expected_brand_id: uuid.UUID)
 
 # ---------- 幂等 ----------
 def build_idempotency_key(connection_id: uuid.UUID, asset_id: uuid.UUID,
-                          version_number: int, publish_mode: str) -> str:
-    """确定性幂等键：同一内容版本 + 站点 + 模式唯一。"""
-    return f"wp:{connection_id}:{asset_id}:{version_number}:{publish_mode}"
+                          version_number: int, publish_mode: str,
+                          suffix: str | None = None) -> str:
+    """确定性幂等键：同一内容版本 + 站点 + 模式唯一。
+
+    suffix 用于定时排期的重试尝试，保证每次授权重试是独立记录，仍不会重复建文。
+    """
+    key = f"wp:{connection_id}:{asset_id}:{version_number}:{publish_mode}"
+    return f"{key}:{suffix}" if suffix else key
 
 
 def _content_fingerprint(asset_id: uuid.UUID, version_number: int) -> str:
@@ -141,12 +159,32 @@ def create_or_get_record(
     publish_mode: str,
     request_id: str | None,
     actor: str | None,
+    version_number: int | None = None,
+    variant: ContentPlatformVariant | None = None,
+    variant_version: ContentPlatformVariantVersion | None = None,
+    idempotency_suffix: str | None = None,
 ) -> tuple[PublishingRecord, bool]:
-    """创建（或复用）发布记录；返回 (记录, 是否新建)。"""
+    """创建（或复用）发布记录；返回 (记录, 是否新建)。
+
+    P4-M10 允许显式绑定已批准的平台版本快照；为空时保持原有 ContentAsset 发布流程。
+    """
     if connection.status != "active":
         raise PublishDenied(ERR_CONNECTION_DISABLED, "发布站点已禁用")
-    version = assert_publishable(db, asset, expected_brand_id=connection.brand_id)
-    key = build_idempotency_key(connection.id, asset.id, version.version, publish_mode)
+    version = assert_publishable(
+        db, asset, expected_brand_id=connection.brand_id, version_number=version_number
+    )
+    if variant is not None:
+        if variant_version is None:
+            raise PublishDenied(ERR_CONTENT_NOT_APPROVED, "平台版本未指定")
+        if (variant.brand_id != connection.brand_id or variant.asset_id != asset.id
+                or variant_version.variant_id != variant.id
+                or variant_version.brand_id != connection.brand_id
+                or variant_version.review_status != "approved"
+                or variant_version.source_version != version.version):
+            raise PublishDenied(ERR_CONTENT_NOT_APPROVED, "平台版本未批准或与原内容版本不一致")
+    key = build_idempotency_key(
+        connection.id, asset.id, version.version, publish_mode, suffix=idempotency_suffix
+    )
     existing = db.execute(
         select(PublishingRecord).where(PublishingRecord.idempotency_key == key)
     ).scalars().first()
@@ -156,6 +194,8 @@ def create_or_get_record(
         brand_id=connection.brand_id,
         content_asset_id=asset.id,
         content_version_id=version.id,
+        platform_variant_id=variant.id if variant else None,
+        platform_variant_version=variant_version.version if variant_version else None,
         publishing_connection_id=connection.id,
         platform=connection.platform,
         publish_mode=publish_mode,
@@ -281,6 +321,8 @@ def _prepare(record_id: uuid.UUID) -> dict:
             if record.publishing_connection_id else None
         asset = db.get(ContentAsset, record.content_asset_id) \
             if record.content_asset_id else None
+        version = db.get(ContentVersion, record.content_version_id) \
+            if record.content_version_id else None
         if connection is None:
             _set_failure(record, ERR_CONNECTION_MISSING, "发布站点已删除", status=STATUS_FAILED)
             db.commit()
@@ -297,12 +339,40 @@ def _prepare(record_id: uuid.UUID) -> dict:
             _set_failure(record, ERR_CONTENT_MISSING, "内容资产已删除", status=STATUS_FAILED)
             db.commit()
             return {"status": "skipped", "reason": ERR_CONTENT_MISSING}
+        if version is None or version.asset_id != asset.id:
+            _set_failure(record, ERR_CONTENT_NOT_APPROVED, "绑定的内容版本不存在", status=STATUS_FAILED)
+            db.commit()
+            return {"status": "skipped", "reason": ERR_CONTENT_NOT_APPROVED}
         try:
-            version = assert_publishable(db, asset, expected_brand_id=record.brand_id)
+            approved_version = assert_publishable(
+                db, asset, expected_brand_id=record.brand_id, version_number=version.version
+            )
         except PublishDenied as exc:
             _set_failure(record, exc.code, exc.message, status=STATUS_FAILED)
             db.commit()
             return {"status": "skipped", "reason": exc.code}
+
+        variant_snapshot = None
+        if record.platform_variant_id is not None:
+            variant = db.get(ContentPlatformVariant, record.platform_variant_id)
+            variant_snapshot = db.execute(
+                select(ContentPlatformVariantVersion).where(
+                    ContentPlatformVariantVersion.variant_id == record.platform_variant_id,
+                    ContentPlatformVariantVersion.version == record.platform_variant_version,
+                )
+            ).scalars().first()
+            if (variant is None or variant_snapshot is None
+                    or variant.asset_id != asset.id or variant.brand_id != record.brand_id
+                    or variant_snapshot.brand_id != record.brand_id
+                    or variant_snapshot.source_version != approved_version.version
+                    or variant_snapshot.review_status != "approved"
+                    or variant_snapshot.platform != variant.platform):
+                _set_failure(
+                    record, ERR_CONTENT_NOT_APPROVED,
+                    "平台版本未批准、已变更或与原内容版本不一致", status=STATUS_FAILED,
+                )
+                db.commit()
+                return {"status": "skipped", "reason": ERR_CONTENT_NOT_APPROVED}
 
         record.publish_status = STATUS_PUBLISHING
         record.attempts = (record.attempts or 0) + 1
@@ -311,17 +381,26 @@ def _prepare(record_id: uuid.UUID) -> dict:
         record.last_error_message = None
         db.commit()
 
-        title = asset.title
+        if variant_snapshot is not None:
+            title = variant_snapshot.adapted_title
+            body = variant_snapshot.adapted_body
+            excerpt = variant_snapshot.adapted_summary or plain_text(body, 200)
+            suffix = f"{_content_fingerprint(asset.id, approved_version.version)}-v{variant_snapshot.version}"
+        else:
+            title = asset.title
+            body = asset.body
+            excerpt = plain_text(body, 200)
+            suffix = _content_fingerprint(asset.id, approved_version.version)
         return {
             "status": "ready",
             "asset_id": asset.id,
             "connection_id": connection.id,
             "mode": record.publish_mode,
             "title": title,
-            "content_html": to_html(asset.body),
-            "excerpt": plain_text(asset.body, 200),
-            "slug": build_slug(title, suffix=_content_fingerprint(asset.id, version.version)),
-            "content_version_id": version.id,
+            "content_html": to_html(body),
+            "excerpt": excerpt,
+            "slug": build_slug(title, suffix=suffix),
+            "content_version_id": approved_version.id,
         }
 
 
@@ -341,7 +420,8 @@ def _succeed(record_id: uuid.UUID, asset_id: uuid.UUID | None, mode: str,
         record.last_error_code = None
         record.last_error_message = None
         asset = db.get(ContentAsset, asset_id) if asset_id else None
-        if asset is not None and mode == "publish":
+        # 平台版本发布只产生外部文章，不改写原始 ContentAsset 的状态/主平台/规范链接
+        if (asset is not None and mode == "publish" and record.platform_variant_id is None):
             asset.canonical_url = post.link
             asset.published_at = record.published_at
             asset.status = "published"
