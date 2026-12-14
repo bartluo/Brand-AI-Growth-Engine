@@ -112,7 +112,8 @@ async def generate_asset_for_topic(asset_id: str) -> dict:
 
 
 def transition_asset(asset_id: uuid.UUID, action: str, note: str | None = None,
-                     created_by: str = "manual") -> ContentAsset:
+                     created_by: str = "manual",
+                     change_note: str | None = None) -> ContentAsset:
     with SessionLocal() as db:
         asset = db.get(ContentAsset, asset_id)
         if asset is None:
@@ -128,9 +129,9 @@ def transition_asset(asset_id: uuid.UUID, action: str, note: str | None = None,
             asset.reviewer_note = note
         if action == "publish":
             asset.published_at = datetime.now(timezone.utc)
-        # 审核动作产生新版本，保留审核轨迹
+        # 审核动作产生新版本，保留审核轨迹（change_note 为稳定动作标签，note 为审核说明）
         asset.current_version += 1
-        _snapshot(db, asset, note or action, created_by=created_by)
+        _snapshot(db, asset, change_note or note or action, created_by=created_by)
         db.commit()
         db.refresh(asset)
         return asset
