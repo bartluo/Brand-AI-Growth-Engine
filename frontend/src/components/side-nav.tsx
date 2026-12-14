@@ -19,6 +19,7 @@ const ALL_NAV = [
   { href: "/ai-metrics", label: "可见性指标" },
   { href: "/content", label: "GEO 内容" },
   { href: "/calendar", label: "内容日历" },
+  { href: "/campaigns", label: "增长活动" },
   { href: "/publishing", label: "内容发布" },
   { href: "/authority", label: "权威信源" },
   { href: "/competitors", label: "竞品情报" },

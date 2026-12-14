@@ -19,6 +19,7 @@ from app.routers import (
     auth,
     authority,
     brands,
+    campaigns,
     commercial,
     competitors,
     content,
@@ -103,6 +104,7 @@ def create_app() -> FastAPI:
     app.include_router(api_keys.router)      # 阶段 16.1：API Key 管理
     app.include_router(health.router)
     app.include_router(brands.router)
+    app.include_router(campaigns.router)      # P4-M11 增长活动工作台
     app.include_router(products.router)
     app.include_router(facts.router)
     app.include_router(knowledge.router)
