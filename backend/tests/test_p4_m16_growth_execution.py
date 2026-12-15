@@ -979,3 +979,225 @@ def test_m07_m15_regression(client: TestClient, env, admin):
         client.get("/api/v1/content/calendar", params={"brand_id": str(brand)}, headers=auth), 200
     )
     assert_status(client.get("/api/v1/publishing/records", params={"brand_id": str(brand)}, headers=auth), 200)
+
+
+# ============================================================
+# P4-M16-R1. 任务分派状态历史完整性
+# ============================================================
+
+def _r1_task(client: TestClient, env, admin, name: str):
+    auth, user_id = admin
+    brand = create_brand(env, auth, name)
+    decision = approved_decision(client, auth, brand, "investigate_data")
+    plan = create_plan(
+        client, auth, brand, decision["id"], name=f"{name}计划", apply_template=False
+    )["plan"]
+    task = create_task(client, auth, brand, plan["id"], title=f"{name}任务")
+    return auth, user_id, brand, task
+
+
+def _task_history_items(client: TestClient, auth: dict, task_id: str) -> list[dict]:
+    resp = client.get(f"{API}/tasks/{task_id}/history", headers=auth)
+    assert_status(resp, 200)
+    return resp.json()["items"]
+
+
+def test_r1_patch_assign_owner_records_pending_to_assigned(client: TestClient, env, admin):
+    auth, user_id, _, task = _r1_task(client, env, admin, "R1分派历史品牌")
+    assert task["status"] == "pending"
+    assert task["unassigned"] is True
+
+    resp = client.patch(
+        f"{API}/tasks/{task['id']}",
+        json={"owner_user_id": user_id, "note": "PATCH 分派负责人"},
+        headers=auth,
+    )
+    assert_status(resp, 200)
+    assert resp.json()["status"] == "assigned"
+    assert resp.json()["owner_user_id"] == user_id
+
+    latest = _task_history_items(client, auth, task["id"])[-1]
+    assert latest["action"] == "assign"
+    assert latest["from_status"] == "pending"
+    assert latest["to_status"] == "assigned"
+    assert latest["actor"].startswith("user:")
+    assert latest["note"] == "PATCH 分派负责人"
+    assert latest["created_at"]
+    assert latest["payload"]["owner_before"] is None
+    assert latest["payload"]["owner_after"] == user_id
+    assert latest["payload"]["before"]["status"] == "pending"
+    assert latest["payload"]["after"]["status"] == "assigned"
+
+
+def test_r1_patch_clear_owner_records_assigned_to_pending(client: TestClient, env, admin):
+    auth, user_id, brand, base_task = _r1_task(client, env, admin, "R1撤销分派品牌")
+    task = create_task(
+        client,
+        auth,
+        brand,
+        base_task["execution_plan_id"],
+        title="R1撤销分派任务",
+        owner_user_id=user_id,
+    )
+    assert task["status"] == "assigned"
+
+    resp = client.patch(
+        f"{API}/tasks/{task['id']}",
+        json={"owner_user_id": None, "note": "PATCH 清空负责人"},
+        headers=auth,
+    )
+    assert_status(resp, 200)
+    assert resp.json()["status"] == "pending"
+    assert resp.json()["unassigned"] is True
+
+    latest = _task_history_items(client, auth, task["id"])[-1]
+    assert latest["action"] == "unassign"
+    assert latest["from_status"] == "assigned"
+    assert latest["to_status"] == "pending"
+    assert latest["note"] == "PATCH 清空负责人"
+    assert latest["payload"]["owner_before"] == user_id
+    assert latest["payload"]["owner_after"] is None
+    assert latest["payload"]["before"]["status"] == "assigned"
+    assert latest["payload"]["after"]["status"] == "pending"
+
+
+def test_r1_patch_normal_fields_do_not_create_fake_transition(client: TestClient, env, admin):
+    auth, _, _, task = _r1_task(client, env, admin, "R1普通字段品牌")
+
+    resp = client.patch(
+        f"{API}/tasks/{task['id']}",
+        json={"title": "更新后的标题", "description": "更新后的描述", "priority": "low", "note": "仅改字段"},
+        headers=auth,
+    )
+    assert_status(resp, 200)
+    assert resp.json()["status"] == "pending"
+    assert resp.json()["title"] == "更新后的标题"
+
+    items = _task_history_items(client, auth, task["id"])
+    assert len(items) == 2
+    latest = items[-1]
+    assert latest["action"] == "updated"
+    assert latest["from_status"] == "pending"
+    assert latest["to_status"] == "pending"
+    assert latest["note"] == "仅改字段"
+    assert latest["payload"]["owner_before"] is None
+    assert latest["payload"]["owner_after"] is None
+    assert latest["payload"]["before"]["status"] == "pending"
+    assert latest["payload"]["after"]["status"] == "pending"
+
+
+def test_r1_patch_owner_change_without_status_change_keeps_owner_snapshot(
+    client: TestClient, env, admin
+):
+    auth, user_id, brand, base_task = _r1_task(client, env, admin, "R1换负责人品牌")
+    _, other_user_id = register(client, env, "R1备用负责人")
+    task = create_task(
+        client,
+        auth,
+        brand,
+        base_task["execution_plan_id"],
+        title="R1换负责人任务",
+        owner_user_id=user_id,
+    )
+    assert task["status"] == "assigned"
+
+    resp = client.patch(
+        f"{API}/tasks/{task['id']}",
+        json={"owner_user_id": other_user_id, "note": "换负责人但不改状态"},
+        headers=auth,
+    )
+    assert_status(resp, 200)
+    assert resp.json()["status"] == "assigned"
+    assert resp.json()["owner_user_id"] == other_user_id
+
+    latest = _task_history_items(client, auth, task["id"])[-1]
+    assert latest["action"] == "owner_updated"
+    assert latest["from_status"] == "assigned"
+    assert latest["to_status"] == "assigned"
+    assert latest["note"] == "换负责人但不改状态"
+    assert latest["payload"]["owner_before"] == user_id
+    assert latest["payload"]["owner_after"] == other_user_id
+    assert latest["payload"]["before"]["owner_user_id"] == user_id
+    assert latest["payload"]["after"]["owner_user_id"] == other_user_id
+
+
+def test_r1_assign_endpoint_still_records_owner_and_status(client: TestClient, env, admin):
+    auth, user_id, _, task = _r1_task(client, env, admin, "R1专用分派品牌")
+
+    resp = client.post(
+        f"{API}/tasks/{task['id']}/assign",
+        json={"owner_user_id": user_id, "note": "专用接口分派"},
+        headers=auth,
+    )
+    assert_status(resp, 200)
+    assert resp.json()["status"] == "assigned"
+
+    latest = _task_history_items(client, auth, task["id"])[-1]
+    assert latest["action"] == "assign"
+    assert latest["from_status"] == "pending"
+    assert latest["to_status"] == "assigned"
+    assert latest["note"] == "专用接口分派"
+    assert latest["payload"]["owner_before"] is None
+    assert latest["payload"]["owner_after"] == user_id
+
+
+def test_r1_claim_endpoint_still_records_owner_and_status(client: TestClient, env, admin):
+    auth, user_id, _, task = _r1_task(client, env, admin, "R1领取品牌")
+
+    resp = client.post(
+        f"{API}/tasks/{task['id']}/claim", json={"note": "专用接口领取"}, headers=auth
+    )
+    assert_status(resp, 200)
+    assert resp.json()["status"] == "assigned"
+    assert resp.json()["owner_user_id"] == user_id
+
+    latest = _task_history_items(client, auth, task["id"])[-1]
+    assert latest["action"] == "claim"
+    assert latest["from_status"] == "pending"
+    assert latest["to_status"] == "assigned"
+    assert latest["note"] == "专用接口领取"
+    assert latest["payload"]["owner_before"] is None
+    assert latest["payload"]["owner_after"] == user_id
+
+
+def test_r1_failed_patch_does_not_persist_partial_history(client: TestClient, env, admin):
+    auth, user_id, _, task = _r1_task(client, env, admin, "R1回滚品牌")
+    other_brand = create_brand(env, auth, "R1回滚外部品牌")
+    asset, _ = make_asset(other_brand, "R1外部内容")
+    foreign_variant = make_variant(other_brand, asset, "wechat")
+    history_before = _task_history_items(client, auth, task["id"])
+
+    resp = client.patch(
+        f"{API}/tasks/{task['id']}",
+        json={
+            "owner_user_id": user_id,
+            "platform_variant_id": str(foreign_variant),
+            "note": "失败的分派修改",
+        },
+        headers=auth,
+    )
+    assert_status(resp, 409)
+    assert resp.json()["code"] == "CROSS_BRAND_PLATFORM_VARIANT"
+
+    detail = client.get(f"{API}/tasks/{task['id']}", headers=auth)
+    assert_status(detail, 200)
+    assert detail.json()["status"] == "pending"
+    assert detail.json()["unassigned"] is True
+    assert _task_history_items(client, auth, task["id"]) == history_before
+
+
+def test_r1_completed_task_still_locked_from_patch(client: TestClient, env, admin):
+    auth, user_id, _, task = _r1_task(client, env, admin, "R1锁定品牌")
+    assert_status(client.post(f"{API}/tasks/{task['id']}/claim", headers=auth), 200)
+    assert_status(client.post(f"{API}/tasks/{task['id']}/start", headers=auth), 200)
+    assert_status(client.post(f"{API}/tasks/{task['id']}/complete", headers=auth), 200)
+    history_before = _task_history_items(client, auth, task["id"])
+
+    resp = client.patch(
+        f"{API}/tasks/{task['id']}",
+        json={"owner_user_id": user_id, "title": "完成后修改", "note": "尝试重开"},
+        headers=auth,
+    )
+    assert_status(resp, 409)
+    assert resp.json()["code"] == "TASK_LOCKED"
+    assert _task_history_items(client, auth, task["id"]) == history_before

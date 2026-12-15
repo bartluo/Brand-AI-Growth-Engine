@@ -53,6 +53,7 @@ CLOSED_TASK_STATUSES = ("completed", "cancelled")
 TASK_TRANSITIONS: dict[str, tuple[tuple[str, ...], str]] = {
     "claim": (("pending",), "assigned"),
     "assign": (("pending", "assigned", "in_progress", "blocked", "review_required"), "assigned"),
+    "unassign": (("assigned",), "pending"),
     "start": (("pending", "assigned"), "in_progress"),
     "block": (("pending", "assigned", "in_progress"), "blocked"),
     "resume": (("blocked", "review_required"), "in_progress"),

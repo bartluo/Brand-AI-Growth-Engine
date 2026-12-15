@@ -100,6 +100,7 @@ class TaskUpdate(BaseModel):
     platform_variant_id: uuid.UUID | None = None
     platform: str | None = Field(default=None, max_length=40)
     external_reference: str | None = Field(default=None, max_length=300)
+    note: str | None = Field(default=None, max_length=2000)
 
 
 class TaskAssign(BaseModel):

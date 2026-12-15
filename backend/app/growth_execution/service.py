@@ -1209,6 +1209,28 @@ def create_task(db: Session, auth: AuthContext, payload: dict[str, Any]) -> dict
     return _task_rows_payload(db, auth, [row])[0]
 
 
+def _assignment_edit_transition(
+    current_status: str, owner_before: uuid.UUID | None, owner_after: uuid.UUID | None
+) -> tuple[str, str]:
+    """负责人编辑只派生 pending <-> assigned 两种显式状态流转。"""
+    if owner_before == owner_after:
+        return current_status, "updated"
+    if owner_after is not None and current_status == "pending":
+        action = "assign"
+    elif owner_after is None and current_status == "assigned":
+        action = "unassign"
+    else:
+        return current_status, "owner_updated"
+    allowed_from, target = rules.TASK_TRANSITIONS[action]
+    if current_status not in allowed_from:
+        raise ApiException(
+            409,
+            "INVALID_TASK_TRANSITION",
+            f"任务当前状态 {current_status} 不能因负责人编辑转为 {target}",
+        )
+    return target, action
+
+
 def update_task(
     db: Session, auth: AuthContext, task_id: uuid.UUID, payload: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1221,20 +1243,32 @@ def update_task(
             "STATUS_REQUIRES_ACTION",
             "任务状态只能通过分派/领取/开始/阻塞/恢复/完成/取消接口变更",
         )
-    before = {
-        "title": row.title,
-        "description": row.description,
-        "priority": row.priority,
-        "owner_user_id": str(row.owner_user_id) if row.owner_user_id else None,
-        "due_at": row.due_at.isoformat() if row.due_at else None,
-        "content_asset_id": str(row.content_asset_id) if row.content_asset_id else None,
-        "content_version_id": str(row.content_version_id) if row.content_version_id else None,
-        "seo_optimization_task_id": (
-            str(row.seo_optimization_task_id) if row.seo_optimization_task_id else None
-        ),
-        "campaign_id": str(row.campaign_id) if row.campaign_id else None,
-        "platform": row.platform,
-    }
+
+    def snapshot() -> dict[str, Any]:
+        return {
+            "status": row.status,
+            "title": row.title,
+            "description": row.description,
+            "priority": row.priority,
+            "owner_user_id": str(row.owner_user_id) if row.owner_user_id else None,
+            "due_at": row.due_at.isoformat() if row.due_at else None,
+            "content_asset_id": str(row.content_asset_id) if row.content_asset_id else None,
+            "content_version_id": str(row.content_version_id) if row.content_version_id else None,
+            "seo_optimization_task_id": (
+                str(row.seo_optimization_task_id) if row.seo_optimization_task_id else None
+            ),
+            "campaign_id": str(row.campaign_id) if row.campaign_id else None,
+            "platform_variant_id": str(row.platform_variant_id) if row.platform_variant_id else None,
+            "platform": row.platform,
+            "external_reference": row.external_reference,
+        }
+
+    before = snapshot()
+    before_status = row.status
+    before_owner = row.owner_user_id
+    before_owner_value = str(before_owner) if before_owner else None
+    history_action = "updated"
+
     if payload.get("title") is not None:
         title = str(payload["title"]).strip()
         if not title:
@@ -1246,11 +1280,12 @@ def update_task(
         row.priority = payload["priority"]
     if "owner_user_id" in payload:
         owner_user_id = _owner_or_422(db, payload["owner_user_id"])
+        if owner_user_id != before_owner:
+            target_status, history_action = _assignment_edit_transition(
+                row.status, before_owner, owner_user_id
+            )
+            row.status = target_status
         row.owner_user_id = owner_user_id
-        if owner_user_id and row.status == "pending":
-            row.status = "assigned"
-        elif owner_user_id is None and row.status == "assigned":
-            row.status = "pending"
     if payload.get("due_at") is not None:
         row.due_at = payload["due_at"]
     if payload.get("external_reference") is not None:
@@ -1273,34 +1308,25 @@ def update_task(
         for key, value in refs.items():
             setattr(row, key, value)
 
+    after = snapshot()
+    after_owner_value = str(row.owner_user_id) if row.owner_user_id else None
+    note = (payload.get("note") or "编辑任务").strip() or "编辑任务"
     db.add(
         GrowthExecutionTaskHistory(
             task_id=row.id,
             brand_id=row.brand_id,
             plan_id=row.execution_plan_id,
-            action="updated",
-            from_status=row.status,
+            action=history_action,
+            from_status=before_status,
             to_status=row.status,
             actor=_actor(auth),
-            note="编辑任务",
+            note=note,
             payload={
                 "before": before,
-                "after": {
-                    "title": row.title,
-                    "description": row.description,
-                    "priority": row.priority,
-                    "owner_user_id": str(row.owner_user_id) if row.owner_user_id else None,
-                    "due_at": row.due_at.isoformat() if row.due_at else None,
-                    "content_asset_id": str(row.content_asset_id) if row.content_asset_id else None,
-                    "content_version_id": (
-                        str(row.content_version_id) if row.content_version_id else None
-                    ),
-                    "seo_optimization_task_id": (
-                        str(row.seo_optimization_task_id) if row.seo_optimization_task_id else None
-                    ),
-                    "campaign_id": str(row.campaign_id) if row.campaign_id else None,
-                    "platform": row.platform,
-                },
+                "after": after,
+                "owner_before": before_owner_value,
+                "owner_after": after_owner_value,
+                "owner_changed": before_owner != row.owner_user_id,
             },
         )
     )
@@ -1344,6 +1370,7 @@ def _task_transition(
     note: str = "",
     target_status: str | None = None,
     payload: dict[str, Any] | None = None,
+    owner_before: uuid.UUID | None = None,
 ) -> None:
     allowed_from, default_target = rules.TASK_TRANSITIONS[action]
     if task.status not in allowed_from:
@@ -1361,6 +1388,9 @@ def _task_transition(
     else:
         target = default_target
     task.status = target
+    history_payload = dict(payload or {})
+    history_payload.setdefault("owner_before", str(owner_before) if owner_before else None)
+    history_payload.setdefault("owner_after", str(task.owner_user_id) if task.owner_user_id else None)
     db.add(
         GrowthExecutionTaskHistory(
             task_id=task.id,
@@ -1371,7 +1401,7 @@ def _task_transition(
             to_status=target,
             actor=_actor(auth),
             note=note.strip(),
-            payload=payload or {},
+            payload=history_payload,
         )
     )
 
@@ -1391,37 +1421,46 @@ def task_action(
 ) -> dict[str, Any]:
     payload = payload or {}
     row = _task_or_404(db, auth, task_id)
+    owner_before = row.owner_user_id
     note = (payload.get("note") or "").strip()
 
     if action == "claim":
         if row.owner_user_id is not None:
             raise ApiException(409, "TASK_ALREADY_CLAIMED", "任务已被分派或领取，不能重复领取")
         row.owner_user_id = _actor_user_id(auth)
-        _task_transition(db, auth, row, "claim", note=note or "领取任务")
+        _task_transition(db, auth, row, "claim", note=note or "领取任务", owner_before=owner_before)
     elif action == "assign":
         owner_user_id = payload.get("owner_user_id")
         if owner_user_id is None:
             raise ApiException(422, "OWNER_REQUIRED", "分派任务必须指定负责人")
         row.owner_user_id = _owner_or_422(db, owner_user_id)
         _task_transition(
-            db, auth, row, "assign", note=note or "分派任务", payload={"owner_user_id": str(row.owner_user_id)}
+            db,
+            auth,
+            row,
+            "assign",
+            note=note or "分派任务",
+            payload={"owner_user_id": str(row.owner_user_id)},
+            owner_before=owner_before,
         )
     elif action == "start":
         if row.owner_user_id is None:
             row.owner_user_id = _actor_user_id(auth)
         row.started_at = _now()
-        _task_transition(db, auth, row, "start", note=note or "开始执行")
+        _task_transition(db, auth, row, "start", note=note or "开始执行", owner_before=owner_before)
     elif action == "block":
         if not note:
             raise ApiException(422, "BLOCK_REASON_REQUIRED", "标记阻塞必须填写原因")
         target = payload.get("hold_status") or "blocked"
         row.blocked_reason = note
-        _task_transition(db, auth, row, "block", note=note, target_status=target)
+        _task_transition(
+            db, auth, row, "block", note=note, target_status=target, owner_before=owner_before
+        )
     elif action == "resume":
         if row.owner_user_id is None:
             row.owner_user_id = _actor_user_id(auth)
         row.blocked_reason = ""
-        _task_transition(db, auth, row, "resume", note=note or "恢复执行")
+        _task_transition(db, auth, row, "resume", note=note or "恢复执行", owner_before=owner_before)
     elif action == "complete":
         row.completion_note = (payload.get("completion_note") or note or "").strip()
         row.result_summary = (payload.get("result_summary") or "").strip()
@@ -1434,13 +1473,14 @@ def task_action(
             "complete",
             note=row.completion_note or "完成任务",
             payload={"result_summary": row.result_summary},
+            owner_before=owner_before,
         )
     elif action == "cancel":
         if not note:
             raise ApiException(422, "CANCEL_REASON_REQUIRED", "取消任务必须填写原因")
         row.cancel_reason = note
         row.cancelled_at = _now()
-        _task_transition(db, auth, row, "cancel", note=note)
+        _task_transition(db, auth, row, "cancel", note=note, owner_before=owner_before)
     else:  # pragma: no cover - 路由层已限定动作
         raise ApiException(422, "INVALID_TASK_ACTION", f"未知任务动作：{action}")
 
