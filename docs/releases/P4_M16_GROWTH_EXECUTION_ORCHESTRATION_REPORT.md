@@ -5,6 +5,9 @@
 - 授权基线：`2548d9e9f97da8e288714ecfeee48d42cebd4f5b`
 - 功能提交：`0f4f7cdef2564037095900494282a1bc7563bef1`
 - CI Run：`49322324692`（对应功能提交 `0f4f7cd`，Database Migrations / Backend Tests / Frontend Checks 三个 Job 全部 success）
+- R1 修复基线：`1d664c81740148eb212961b5dc05d66d1c305518`
+- R1 修复提交：`310d645a31a391278d814cc49f970d5accb2bc96`
+- R1 CI Run：`49564912032`（Database Migrations / Backend Tests / Frontend Checks 三个 Job 全部 success）
 
 ---
 
@@ -144,3 +147,69 @@
 3. 未做大规模数据量下的性能压测；新增查询均带 `brand_id` 与状态/时间索引。
 4. 平台适配任务只读取现有平台版本与发布记录；未验证 WordPress 之外平台的真实发布能力（遵循现有能力边界）。
 5. 报告提交后由文档变更触发的 CI 未写入本报告；最终 HEAD 的 CI 状态以 GitHub Actions 对应提交运行为准。
+
+---
+
+## 十、P4-M16-R1 修复记录
+
+本轮为 P4-M16 正式交付后的定向缺陷修复，基线为 `1d664c81740148eb212961b5dc05d66d1c305518`。未重新实施 P4-M16，未开展全仓库审计，未改前端业务代码。
+
+### 修复前问题
+
+`backend/app/growth_execution/service.py` 的 `update_task()` 在编辑负责人时隐式改变任务状态：`pending + 分派负责人 → assigned`、`assigned + 清空负责人 → pending`。但历史记录读取的是字段变更后的 `row.status`，导致：
+
+1. 状态已真实变化，历史却显示 `from_status == to_status`，形成“无状态流转”的假记录；
+2. `action` 固定为 `updated`，无法区分分派、取消分派与普通字段编辑；
+3. `payload` 未保存负责人前后值与变更前的 `status`，追加式历史不足以还原操作；
+4. 普通 PATCH 未对负责人派生出的状态变化走状态机校验，存在绕过风险；
+5. `note` 固定为“编辑任务”，无法记录真实操作说明。
+
+### 修复方案
+
+1. 在任何字段变更前保存完整 `before` 快照，包含 `status` 与全部可编辑任务字段；同时记录变更前状态与负责人。
+2. 新增 `_assignment_edit_transition()`，仅在负责人发生真实变化时派生允许的状态流转：
+   - `pending → assigned`，`action = assign`；
+   - `assigned → pending`，`action = unassign`；
+   - 其他状态或负责人未变时保持 `updated` / `owner_updated`，不生成假状态流转。
+3. 派生流转统一通过 `rules.TASK_TRANSITIONS` 校验；在 `rules.py` 中补充 `unassign: assigned → pending`，避免普通 PATCH 绕过状态机。
+4. 普通 PATCH 中直接传 `status` 仍返回 `409 STATUS_REQUIRES_ACTION`；`completed` / `cancelled` 任务仍返回 `409 TASK_LOCKED`。
+5. 历史行在字段校验与 ORM 变更后、同一事务内写入并一次提交。历史记录包含 `action`、`from_status`、`to_status`、`actor`、操作说明与操作时间；`payload` 包含 `before` / `after` 快照、`owner_before`、`owner_after`、`owner_changed`。
+6. `TaskUpdate` 增加可选 `note`（最大 2000 字符），旧客户端无需改动；`assign` / `claim` / `start` / `block` / `resume` / `complete` / `cancel` 专用动作通过 `_task_transition()` 统一补写负责人前后值，行为保持不变。
+7. 未修改前端代码，未调整 API 路径与既有请求契约。
+
+### 新增测试
+
+`backend/tests/test_p4_m16_growth_execution.py` 新增 8 项 R1 回归测试：
+
+| 测试 | 覆盖点 |
+| --- | --- |
+| `test_r1_patch_assign_owner_records_pending_to_assigned` | PATCH 分派负责人记录 `pending → assigned` |
+| `test_r1_patch_clear_owner_records_assigned_to_pending` | PATCH 清空负责人记录 `assigned → pending` |
+| `test_r1_patch_normal_fields_do_not_create_fake_transition` | 普通字段编辑不产生假状态流转 |
+| `test_r1_patch_owner_change_without_status_change_keeps_owner_snapshot` | 状态不变的负责人变更仍记录前后负责人 |
+| `test_r1_assign_endpoint_still_records_owner_and_status` | 专用 `assign` 动作保持状态与负责人历史完整 |
+| `test_r1_claim_endpoint_still_records_owner_and_status` | 专用 `claim` 动作保持状态与负责人历史完整 |
+| `test_r1_failed_patch_does_not_persist_partial_history` | 数据变更失败时不产生部分历史提交 |
+| `test_r1_completed_task_still_locked_from_patch` | 已完成任务仍禁止普通编辑 |
+
+### 全量验证结果
+
+| 验证项 | 结果 |
+| --- | --- |
+| P4-M16 后端专项 | `21 passed, 2 warnings in 16.03s`（原 13 项 + R1 新增 8 项） |
+| 后端全量 pytest | `839 passed, 3 skipped, 61 warnings in 381.87s (0:06:21)` |
+| Alembic 单 head | `0022 (head)` |
+| 前端 TypeScript | `tsc --noEmit` exit code `0` |
+| 前端 Vitest | `21 files / 470 tests passed` |
+| Next.js 生产构建 | `Compiled successfully`，`31/31` 静态页生成，`/growth-execution` 路由存在 |
+| `git diff --check` | 仅 LF→CRLF 提示，无空白错误 |
+
+### CI
+
+- R1 修复提交 CI Run ID：`49564912032`
+- 修复提交：`310d645a31a391278d814cc49f970d5accb2bc96`
+- 运行结论：`completed / success`
+- Job：
+  - `Backend Tests (pytest)`：success
+  - `Database Migrations (Alembic + pgvector)`：success
+  - `Frontend Checks (tsc + Vitest + Next build)`：success
