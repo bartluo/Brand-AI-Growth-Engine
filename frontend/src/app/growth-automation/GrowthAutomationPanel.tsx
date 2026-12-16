@@ -2125,7 +2125,7 @@ export default function GrowthAutomationPanel() {
                     actionBusy ||
                     !releaseForm.rule_id ||
                     releaseForm.authorization_note.trim().length < 2 ||
-                    (releaseEval && !releaseEval.can_release)
+                    (releaseEval !== null && !releaseEval.can_release)
                   }
                 >
                   人工授权发布
