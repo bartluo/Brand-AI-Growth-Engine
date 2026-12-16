@@ -263,6 +263,247 @@ type ReleaseRow = {
 
 type ListPayload<T> = { items: T[]; total?: number; page?: number; page_size?: number };
 
+// ---- P4-M19 自动化运营分析（只读统计，字段严格对齐后端 analytics 响应）----
+
+type AnalyticsWindow = { from: string | null; to: string | null; timezone_offset_minutes: number };
+
+type AnalyticsOverview = {
+  brand_id: string;
+  generated_at: string;
+  window: AnalyticsWindow;
+  rules: { rule_count: number; status_counts: Record<string, number> };
+  events: {
+    event_total: number;
+    status_counts: Record<string, number>;
+    processed: number;
+    skipped: number;
+    failed: number;
+    expired: number;
+    pending: number;
+  };
+  rule_matches: { match_total: number; definition: string };
+  runs: {
+    run_total: number;
+    status_counts: Record<string, number>;
+    succeeded: number;
+    failed: number;
+    manual_review: number;
+    cancelled: number;
+    completed: number;
+    success_rate: number | null;
+    failure_rate: number | null;
+    in_flight: number;
+  };
+  retries: { retry_total: number; retried_runs: number; avg_retry_per_run: number | null };
+  manual_review: { manual_review_runs: number; manual_review_events: number; manual_review_total: number };
+  receipts: { receipt_total: number; success: number; failed: number };
+  tasks: {
+    task_total: number;
+    status_counts: Record<string, number>;
+    pending: number;
+    in_progress: number;
+    open: number;
+    completed: number;
+    cancelled: number;
+    completion_rate: number | null;
+    unattributed: number;
+  };
+  pauses: Record<string, number>;
+  unavailable_reasons: Array<{ metric: string; reason: string }>;
+  notes: string[];
+};
+
+type AnalyticsRuleRow = {
+  rule_id: string;
+  rule_name: string;
+  current_version: number;
+  status: string;
+  trigger_event_type: string;
+  action_type: string;
+  event_count: number;
+  match_count: number;
+  match_rate: number | null;
+  run_total: number;
+  succeeded: number;
+  failed: number;
+  manual_review: number;
+  cancelled: number;
+  completed_runs: number;
+  success_rate: number | null;
+  failure_rate: number | null;
+  retried_runs: number;
+  retry_total: number;
+  task_total: number;
+  task_completed: number;
+  task_completion_rate: number | null;
+  last_run_at: string | null;
+};
+
+type AnalyticsRulePayload = {
+  items: AnalyticsRuleRow[];
+  total: number;
+  page: number;
+  page_size: number;
+  window: AnalyticsWindow;
+  definitions: Record<string, string>;
+};
+
+type FailureRow = {
+  failure_code: string;
+  failure_class: string | null;
+  failure_kind: string;
+  reason: string;
+  rule_count: number | null;
+  run_count: number;
+  event_count?: number;
+  retry_total: number;
+  manual_review_count: number;
+  manual_review: boolean;
+  last_occurred_at: string | null;
+};
+
+type FailurePayload = {
+  items: FailureRow[];
+  failure_kind_counts: Record<string, number>;
+  failure_kind_labels: Record<string, string>;
+  window: AnalyticsWindow;
+  filters: { rule_ids: string[]; failure_kind: string | null };
+  notes: string[];
+};
+
+type TaskConversionItem = {
+  task_id: string;
+  task_title: string;
+  task_type: string;
+  task_status: string;
+  task_status_label: string;
+  owner_user_id: string | null;
+  plan_id: string | null;
+  run_id: string;
+  external_reference: string | null;
+  attribution: string;
+  created_at: string | null;
+  completed_at: string | null;
+  duration_seconds: number | null;
+};
+
+type TaskConversionPayload = {
+  summary: {
+    run_total: number;
+    runs_with_plan: number;
+    runs_with_task: number;
+    task_total: number;
+    status_counts: Record<string, number>;
+    status_labels: Record<string, string>;
+    pending: number;
+    in_progress: number;
+    blocked: number;
+    review_required: number;
+    open: number;
+    completed: number;
+    cancelled: number;
+    completion_rate: number | null;
+    avg_duration_seconds: number | null;
+    duration_sample_size: number;
+  };
+  items: TaskConversionItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  unattributed: {
+    task_count: number;
+    items: Array<{ external_reference: string | null; task_count: number }>;
+    note: string;
+  };
+  window: AnalyticsWindow;
+  notes: string[];
+};
+
+type TrendBucket = {
+  bucket: string;
+  label: string;
+  event_total: number;
+  event_processed: number;
+  event_skipped: number;
+  run_total: number;
+  run_succeeded: number;
+  run_failed: number;
+  run_cancelled: number;
+  run_manual_review: number;
+  completed_runs: number;
+  success_rate: number | null;
+  failure_rate: number | null;
+  retry_total: number;
+  task_total: number;
+  task_completed: number;
+  task_completion_rate: number | null;
+  anomaly_count: number;
+  has_data: boolean;
+};
+
+type TrendPayload = {
+  granularity: string;
+  buckets: TrendBucket[];
+  bucket_count: number;
+  empty_bucket_count: number;
+  totals: {
+    event_total: number;
+    run_total: number;
+    run_succeeded: number;
+    run_failed: number;
+    run_manual_review: number;
+    retry_total: number;
+    task_total: number;
+    task_completed: number;
+    success_rate: number | null;
+    failure_rate: number | null;
+    task_completion_rate: number | null;
+    anomaly_count: number;
+  };
+  window: AnalyticsWindow;
+  notes: string[];
+};
+
+type AnomalyFinding = {
+  anomaly_type: string;
+  label: string;
+  basis: string;
+  data: Record<string, unknown>;
+  threshold: Record<string, unknown>;
+  suggestion: string;
+};
+
+type AnomalyRow = {
+  rule_id: string;
+  rule_name: string;
+  current_version: number;
+  status: string;
+  trigger_event_type: string;
+  run_total: number;
+  succeeded: number;
+  failed: number;
+  manual_review: number;
+  retry_total: number;
+  task_total: number;
+  success_rate: number | null;
+  failure_rate: number | null;
+  last_run_at: string | null;
+  last_success_at: string | null;
+  anomalies: AnomalyFinding[];
+  anomaly_count: number;
+};
+
+type AnomalyPayload = {
+  items: AnomalyRow[];
+  total: number;
+  type_counts: Record<string, number>;
+  thresholds: Record<string, number>;
+  anomaly_types: Record<string, { label: string; suggestion: string }>;
+  window: AnalyticsWindow;
+  baseline_window: { from: string | null; to: string | null };
+  notes: string[];
+};
+
 type TabKey =
   | "overview"
   | "rules"
@@ -273,6 +514,7 @@ type TabKey =
   | "simulation"
   | "risk"
   | "release"
+  | "analytics"
   | "security";
 
 const TABS: Array<{ key: TabKey; label: string }> = [
@@ -285,8 +527,39 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "simulation", label: "规则仿真" },
   { key: "risk", label: "风险检查" },
   { key: "release", label: "安全发布与历史" },
+  { key: "analytics", label: "运营分析" },
   { key: "security", label: "安全控制" },
 ];
+
+const TREND_GRANULARITIES = [
+  { key: "day", label: "按日" },
+  { key: "week", label: "按周" },
+  { key: "month", label: "按月" },
+];
+
+const FAILURE_KIND_FILTERS = [
+  { key: "", label: "全部失败类型" },
+  { key: "business_mismatch", label: "业务条件不匹配" },
+  { key: "precondition_unsatisfied", label: "前置条件不满足" },
+  { key: "action_failed", label: "动作执行失败" },
+  { key: "worker_error", label: "Worker 执行异常" },
+  { key: "retry_exhausted", label: "重试耗尽" },
+  { key: "manual_review", label: "人工接管" },
+  { key: "other", label: "其他可识别异常" },
+];
+
+// 分母为零时后端返回 null：显示「不可计算」，绝不显示 0%
+function rateText(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return "不可计算";
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+function durationText(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined) return "—";
+  if (seconds < 60) return `${seconds.toFixed(1)} 秒`;
+  if (seconds < 3600) return `${(seconds / 60).toFixed(1)} 分钟`;
+  return `${(seconds / 3600).toFixed(1)} 小时`;
+}
 
 const SIMULATION_STATUSES = ["running", "completed", "failed"];
 
@@ -517,6 +790,24 @@ export default function GrowthAutomationPanel() {
   const [releaseForm, setReleaseForm] = useState({ rule_id: "", simulation_id: "", authorization_note: "" });
   const [simStatusFilter, setSimStatusFilter] = useState("");
 
+  // ---- P4-M19 运营分析：时间范围 / 规则 / 失败类型 / 粒度筛选 ----
+  const [analyticsFrom, setAnalyticsFrom] = useState("");
+  const [analyticsTo, setAnalyticsTo] = useState("");
+  const [analyticsRuleId, setAnalyticsRuleId] = useState("");
+  const [analyticsFailureKind, setAnalyticsFailureKind] = useState("");
+  const [analyticsGranularity, setAnalyticsGranularity] = useState("day");
+  const [analytics, setAnalytics] = useState<{
+    overview: AnalyticsOverview | null;
+    rules: AnalyticsRulePayload | null;
+    failures: FailurePayload | null;
+    conversion: TaskConversionPayload | null;
+    trends: TrendPayload | null;
+    anomalies: AnomalyPayload | null;
+  }>({ overview: null, rules: null, failures: null, conversion: null, trends: null, anomalies: null });
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState("");
+  const [analyticsForbidden, setAnalyticsForbidden] = useState(false);
+
   const resetFeedback = useCallback(() => {
     setMessage("");
     setError("");
@@ -618,6 +909,57 @@ export default function GrowthAutomationPanel() {
   useEffect(() => {
     void runLoaders();
   }, [runLoaders]);
+
+  // ---- P4-M19 运营分析数据加载（全部来自真实统计接口，不含任何 mock 数据）----
+  const analyticsQuery = useCallback(
+    (extra: Record<string, string> = {}) => {
+      const query = new URLSearchParams({ brand_id: brandId, timezone_offset_minutes: "480" });
+      if (analyticsFrom) query.set("date_from", new Date(analyticsFrom).toISOString());
+      if (analyticsTo) query.set("date_to", new Date(analyticsTo).toISOString());
+      if (analyticsRuleId) query.set("rule_ids", analyticsRuleId);
+      Object.entries(extra).forEach(([key, value]) => {
+        if (value) query.set(key, value);
+      });
+      return query.toString();
+    },
+    [brandId, analyticsFrom, analyticsTo, analyticsRuleId],
+  );
+
+  const loadAnalytics = useCallback(async () => {
+    if (!brandId) return;
+    setAnalyticsLoading(true);
+    setAnalyticsError("");
+    setAnalyticsForbidden(false);
+    try {
+      const [ov, rl, fa, cv, tr, an] = await Promise.all([
+        apiFetch<AnalyticsOverview>(`/api/v1/growth-automation/analytics/overview?${analyticsQuery()}`),
+        apiFetch<AnalyticsRulePayload>(
+          `/api/v1/growth-automation/analytics/rules?${analyticsQuery({ page: "1", page_size: "50" })}`,
+        ),
+        apiFetch<FailurePayload>(
+          `/api/v1/growth-automation/analytics/failures?${analyticsQuery({ failure_kind: analyticsFailureKind })}`,
+        ),
+        apiFetch<TaskConversionPayload>(
+          `/api/v1/growth-automation/analytics/task-conversion?${analyticsQuery({ page: "1", page_size: "50" })}`,
+        ),
+        apiFetch<TrendPayload>(
+          `/api/v1/growth-automation/analytics/trends?${analyticsQuery({ granularity: analyticsGranularity })}`,
+        ),
+        apiFetch<AnomalyPayload>(`/api/v1/growth-automation/analytics/anomalies?${analyticsQuery()}`),
+      ]);
+      setAnalytics({ overview: ov, rules: rl, failures: fa, conversion: cv, trends: tr, anomalies: an });
+    } catch (err) {
+      if (isForbidden(err)) setAnalyticsForbidden(true);
+      else setAnalyticsError(errorMessage(err));
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  }, [brandId, analyticsQuery, analyticsFailureKind, analyticsGranularity]);
+
+  useEffect(() => {
+    if (tab !== "analytics") return;
+    void loadAnalytics();
+  }, [tab, loadAnalytics]);
 
   useEffect(() => {
     if (tab !== "failures") return;
@@ -2226,6 +2568,461 @@ export default function GrowthAutomationPanel() {
               </tbody>
             </table>
           </div>
+        </section>
+      )}
+
+      {/* 12. 运营分析（P4-M19：只读统计，真实接口数据） */}
+      {!loading && tab === "analytics" && (
+        <section className="space-y-3">
+          <div className="card space-y-2">
+            <h2 className="text-sm font-semibold">运营分析筛选</h2>
+            <p className="text-[11px] text-slate-400">
+              统计范围与规则筛选同时作用于运行总览、规则效果、失败分析、任务转化、趋势与异常规则；数据全部来自真实统计接口。
+            </p>
+            <div className="grid gap-2 md:grid-cols-4">
+              <label className="text-xs text-slate-500">
+                开始时间
+                <input
+                  type="date"
+                  className="input mt-1"
+                  aria-label="分析开始时间"
+                  value={analyticsFrom}
+                  onChange={(event) => setAnalyticsFrom(event.target.value)}
+                />
+              </label>
+              <label className="text-xs text-slate-500">
+                结束时间
+                <input
+                  type="date"
+                  className="input mt-1"
+                  aria-label="分析结束时间"
+                  value={analyticsTo}
+                  onChange={(event) => setAnalyticsTo(event.target.value)}
+                />
+              </label>
+              <label className="text-xs text-slate-500">
+                规则
+                <select
+                  className="input mt-1"
+                  aria-label="分析规则筛选"
+                  value={analyticsRuleId}
+                  onChange={(event) => setAnalyticsRuleId(event.target.value)}
+                >
+                  <option value="">全部规则</option>
+                  {rules.map((rule) => (
+                    <option key={rule.id} value={rule.id}>
+                      {rule.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="text-xs text-slate-500">
+                失败类型
+                <select
+                  className="input mt-1"
+                  aria-label="失败类型筛选"
+                  value={analyticsFailureKind}
+                  onChange={(event) => setAnalyticsFailureKind(event.target.value)}
+                >
+                  {FAILURE_KIND_FILTERS.map((item) => (
+                    <option key={item.key || "all"} value={item.key}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button className="btn" onClick={() => void loadAnalytics()} disabled={analyticsLoading}>
+                {analyticsLoading ? "统计中…" : "应用筛选"}
+              </button>
+              <button
+                className="btn-ghost"
+                onClick={() => {
+                  setAnalyticsFrom("");
+                  setAnalyticsTo("");
+                  setAnalyticsRuleId("");
+                  setAnalyticsFailureKind("");
+                }}
+              >
+                重置
+              </button>
+            </div>
+          </div>
+
+          {analyticsForbidden && (
+            <ErrorState message="无权限查看自动化运营分析（需要 content.view 权限）" />
+          )}
+          {!analyticsForbidden && analyticsError && (
+            <ErrorState message={analyticsError} onRetry={() => void loadAnalytics()} />
+          )}
+          {!analyticsForbidden && !analyticsError && analyticsLoading && (
+            <LoadingState label="运营统计计算中…" />
+          )}
+
+          {!analyticsForbidden && !analyticsError && !analyticsLoading && analytics.overview && (
+            <>
+              {/* M19-01 运行总览 */}
+              <div className="card">
+                <h2 className="text-sm font-semibold">1. 运行总览（五类业务实体独立统计）</h2>
+                <div className="mt-2 grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-5">
+                  {[
+                    { label: "触发事件总数", value: analytics.overview.events.event_total, hint: "事件实体" },
+                    { label: "规则匹配次数", value: analytics.overview.rule_matches.match_total, hint: "命中规则（每条规则一个运行实例）" },
+                    { label: "运行实例总数", value: analytics.overview.runs.run_total, hint: "运行实体" },
+                    { label: "动作回执总数", value: analytics.overview.receipts.receipt_total, hint: "回执实体" },
+                    { label: "创建执行任务数", value: analytics.overview.tasks.task_total, hint: "任务实体（可归因）" },
+                  ].map((item) => (
+                    <div key={item.label} className="rounded-lg border border-slate-200 p-2">
+                      <div className="text-xs text-slate-500">{item.label}</div>
+                      <div className="text-2xl font-bold">{item.value}</div>
+                      <div className="text-[10px] text-slate-400">{item.hint}</div>
+                    </div>
+                  ))}
+                </div>
+                <div className="mt-3 grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-6">
+                  {[
+                    { label: "成功运行", value: analytics.overview.runs.succeeded },
+                    { label: "失败运行", value: analytics.overview.runs.failed },
+                    { label: "人工接管运行", value: analytics.overview.runs.manual_review },
+                    { label: "已取消运行", value: analytics.overview.runs.cancelled },
+                    { label: "重试次数", value: analytics.overview.retries.retry_total },
+                    { label: "重试过的运行", value: analytics.overview.retries.retried_runs },
+                    { label: "人工接管次数", value: analytics.overview.manual_review.manual_review_total },
+                    { label: "事件未命中规则", value: analytics.overview.events.skipped },
+                    { label: "任务已完成", value: analytics.overview.tasks.completed },
+                    { label: "任务未归因", value: analytics.overview.tasks.unattributed },
+                    { label: "运行成功率", value: rateText(analytics.overview.runs.success_rate) },
+                    { label: "任务完成率", value: rateText(analytics.overview.tasks.completion_rate) },
+                  ].map((item) => (
+                    <div key={item.label} className="rounded-lg border border-slate-100 p-2">
+                      <div className="text-[11px] text-slate-500">{item.label}</div>
+                      <div className="text-lg font-semibold">{item.value}</div>
+                    </div>
+                  ))}
+                </div>
+                <p className="mt-2 text-[11px] text-slate-400">
+                  统计区间：{formatDate(analytics.overview.window.from)} ~ {formatDate(analytics.overview.window.to)}
+                  ；成功率分母为已完成运行实例（成功+失败+取消），分母为零显示「不可计算」。
+                </p>
+                {analytics.overview.unavailable_reasons.length > 0 && (
+                  <ul className="mt-2 list-disc pl-5 text-[11px] text-amber-600">
+                    {analytics.overview.unavailable_reasons.map((item) => (
+                      <li key={item.metric}>暂不可用：{item.reason}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {/* M19-02 规则效果 */}
+              <div className="card">
+                <h2 className="text-sm font-semibold">2. 规则效果分析</h2>
+                <table className="mt-2 w-full text-xs">
+                  <thead>
+                    <tr className="text-left text-slate-500">
+                      <th className="py-1">规则</th>
+                      <th>当前版本</th>
+                      <th>生命周期状态</th>
+                      <th>触发事件</th>
+                      <th>匹配</th>
+                      <th>匹配率</th>
+                      <th>运行</th>
+                      <th>成功</th>
+                      <th>失败</th>
+                      <th>人工接管</th>
+                      <th>成功率</th>
+                      <th>任务/完成</th>
+                      <th>最近运行</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(analytics.rules?.items ?? []).map((row) => (
+                      <tr key={row.rule_id} className="border-t border-slate-100">
+                        <td className="py-1">
+                          <button
+                            className="text-brand underline"
+                            onClick={() => void openRuleDetail(row.rule_id)}
+                            title="进入规则详情"
+                          >
+                            {row.rule_name}
+                          </button>
+                        </td>
+                        <td>v{row.current_version}</td>
+                        <td>{labels.rule_status[row.status] ?? row.status}</td>
+                        <td>{row.event_count}</td>
+                        <td>{row.match_count}</td>
+                        <td>{rateText(row.match_rate)}</td>
+                        <td>{row.run_total}</td>
+                        <td>{row.succeeded}</td>
+                        <td>{row.failed}</td>
+                        <td>{row.manual_review}</td>
+                        <td>{rateText(row.success_rate)}</td>
+                        <td>
+                          {row.task_total}/{row.task_completed}
+                        </td>
+                        <td>{formatDate(row.last_run_at)}</td>
+                      </tr>
+                    ))}
+                    {(analytics.rules?.items ?? []).length === 0 && (
+                      <tr>
+                        <td colSpan={13} className="py-2 text-slate-400">
+                          统计区间内暂无规则运行数据
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+                <p className="mt-2 text-[11px] text-slate-400">
+                  匹配率 = 匹配事件数 / 已评估事件数；成功率 = 成功运行 / 已完成运行；规则状态取数据库当前状态。
+                </p>
+              </div>
+
+              {/* M19-03 失败分析 */}
+              <div className="card">
+                <h2 className="text-sm font-semibold">3. 失败原因分析</h2>
+                <div className="mt-2 flex flex-wrap gap-2 text-[11px] text-slate-600">
+                  {Object.entries(analytics.failures?.failure_kind_counts ?? {}).map(([kind, count]) => (
+                    <span key={kind} className="rounded bg-slate-100 px-2 py-0.5">
+                      {analytics.failures?.failure_kind_labels[kind] ?? kind}：{count}
+                    </span>
+                  ))}
+                </div>
+                <table className="mt-2 w-full text-xs">
+                  <thead>
+                    <tr className="text-left text-slate-500">
+                      <th className="py-1">失败原因代码</th>
+                      <th>失败类型</th>
+                      <th>说明</th>
+                      <th>涉及规则</th>
+                      <th>运行实例</th>
+                      <th>事件</th>
+                      <th>重试</th>
+                      <th>人工接管</th>
+                      <th>最近发生</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(analytics.failures?.items ?? []).map((row) => (
+                      <tr key={row.failure_code} className="border-t border-slate-100">
+                        <td className="py-1 font-mono text-[11px]">{row.failure_code}</td>
+                        <td>{analytics.failures?.failure_kind_labels[row.failure_kind] ?? row.failure_kind}</td>
+                        <td className="text-slate-500">{row.reason}</td>
+                        <td>{row.rule_count ?? "不归属规则"}</td>
+                        <td>{row.run_count}</td>
+                        <td>{row.event_count ?? "—"}</td>
+                        <td>{row.retry_total}</td>
+                        <td>{row.manual_review ? `是（${row.manual_review_count}）` : "否"}</td>
+                        <td>{formatDate(row.last_occurred_at)}</td>
+                      </tr>
+                    ))}
+                    {(analytics.failures?.items ?? []).length === 0 && (
+                      <tr>
+                        <td colSpan={9} className="py-2 text-slate-400">
+                          当前筛选条件下没有可识别的失败记录
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* M19-04 任务转化 */}
+              <div className="card">
+                <h2 className="text-sm font-semibold">4. 自动化任务转化</h2>
+                <div className="mt-2 grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-6">
+                  {[
+                    { label: "运行实例", value: analytics.conversion?.summary.run_total ?? 0 },
+                    { label: "生成执行计划", value: analytics.conversion?.summary.runs_with_plan ?? 0 },
+                    { label: "生成执行任务", value: analytics.conversion?.summary.runs_with_task ?? 0 },
+                    { label: "任务总数", value: analytics.conversion?.summary.task_total ?? 0 },
+                    { label: "待处理", value: analytics.conversion?.summary.pending ?? 0 },
+                    { label: "执行中", value: analytics.conversion?.summary.in_progress ?? 0 },
+                    { label: "阻塞", value: analytics.conversion?.summary.blocked ?? 0 },
+                    { label: "待审核", value: analytics.conversion?.summary.review_required ?? 0 },
+                    { label: "已完成", value: analytics.conversion?.summary.completed ?? 0 },
+                    { label: "已取消", value: analytics.conversion?.summary.cancelled ?? 0 },
+                    { label: "任务完成率", value: rateText(analytics.conversion?.summary.completion_rate) },
+                    { label: "平均耗时", value: durationText(analytics.conversion?.summary.avg_duration_seconds) },
+                  ].map((item) => (
+                    <div key={item.label} className="rounded-lg border border-slate-100 p-2">
+                      <div className="text-[11px] text-slate-500">{item.label}</div>
+                      <div className="text-lg font-semibold">{item.value}</div>
+                    </div>
+                  ))}
+                </div>
+                <table className="mt-3 w-full text-xs">
+                  <thead>
+                    <tr className="text-left text-slate-500">
+                      <th className="py-1">任务</th>
+                      <th>状态</th>
+                      <th>负责人</th>
+                      <th>关联运行实例</th>
+                      <th>创建时间</th>
+                      <th>完成时间</th>
+                      <th>耗时</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(analytics.conversion?.items ?? []).map((row) => (
+                      <tr key={row.task_id} className="border-t border-slate-100">
+                        <td className="py-1">{row.task_title}</td>
+                        <td>{row.task_status_label}</td>
+                        <td className="font-mono text-[10px]">{row.owner_user_id ?? "未指派"}</td>
+                        <td>
+                          <button
+                            className="text-brand underline"
+                            onClick={() => void openRunDetail(row.run_id)}
+                            title="查看运行实例"
+                          >
+                            {row.run_id.slice(0, 8)}…
+                          </button>
+                        </td>
+                        <td>{formatDate(row.created_at)}</td>
+                        <td>{formatDate(row.completed_at)}</td>
+                        <td>{durationText(row.duration_seconds)}</td>
+                      </tr>
+                    ))}
+                    {(analytics.conversion?.items ?? []).length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="py-2 text-slate-400">
+                          统计区间内没有可归因的自动化任务
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+                {(analytics.conversion?.unattributed.task_count ?? 0) > 0 && (
+                  <p className="mt-2 text-[11px] text-amber-600">
+                    无法归因任务 {analytics.conversion?.unattributed.task_count} 个：
+                    {analytics.conversion?.unattributed.note}（不计入自动化任务统计）
+                  </p>
+                )}
+              </div>
+
+              {/* M19-05 趋势分析 */}
+              <div className="card">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold">5. 趋势分析</h2>
+                  <div className="flex gap-1">
+                    {TREND_GRANULARITIES.map((item) => (
+                      <button
+                        key={item.key}
+                        onClick={() => setAnalyticsGranularity(item.key)}
+                        className={`rounded px-2 py-1 text-xs border ${
+                          analyticsGranularity === item.key
+                            ? "bg-brand text-white border-brand"
+                            : "bg-white text-slate-600 border-slate-300"
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <table className="mt-2 w-full text-xs">
+                  <thead>
+                    <tr className="text-left text-slate-500">
+                      <th className="py-1">区间</th>
+                      <th>触发事件</th>
+                      <th>运行实例</th>
+                      <th>成功</th>
+                      <th>失败</th>
+                      <th>人工接管</th>
+                      <th>成功率</th>
+                      <th>失败率</th>
+                      <th>任务</th>
+                      <th>任务完成率</th>
+                      <th>异常数</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(analytics.trends?.buckets ?? []).map((row) => (
+                      <tr
+                        key={row.bucket}
+                        className={`border-t border-slate-100 ${row.has_data ? "" : "text-slate-300"}`}
+                      >
+                        <td className="py-1">{row.label}</td>
+                        <td>{row.event_total}</td>
+                        <td>{row.run_total}</td>
+                        <td>{row.run_succeeded}</td>
+                        <td>{row.run_failed}</td>
+                        <td>{row.run_manual_review}</td>
+                        <td>{row.has_data ? rateText(row.success_rate) : "无数据"}</td>
+                        <td>{row.has_data ? rateText(row.failure_rate) : "无数据"}</td>
+                        <td>{row.task_total}</td>
+                        <td>{row.has_data ? rateText(row.task_completion_rate) : "无数据"}</td>
+                        <td>{row.anomaly_count}</td>
+                      </tr>
+                    ))}
+                    {(analytics.trends?.buckets ?? []).length === 0 && (
+                      <tr>
+                        <td colSpan={11} className="py-2 text-slate-400">
+                          统计区间内没有趋势数据
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+                <p className="mt-2 text-[11px] text-slate-400">
+                  共 {analytics.trends?.bucket_count ?? 0} 个区间，其中 {analytics.trends?.empty_bucket_count ?? 0}{" "}
+                  个区间无数据；空区间显示为「无数据」，不解释为成功。
+                </p>
+              </div>
+
+              {/* M19-06 异常规则 */}
+              <div className="card">
+                <h2 className="text-sm font-semibold">6. 异常规则识别（只读，不自动暂停或修改规则）</h2>
+                <div className="mt-2 flex flex-wrap gap-2 text-[11px] text-slate-600">
+                  {Object.entries(analytics.anomalies?.thresholds ?? {}).map(([key, value]) => (
+                    <span key={key} className="rounded bg-slate-100 px-2 py-0.5">
+                      {key}：{value}
+                    </span>
+                  ))}
+                </div>
+                {(analytics.anomalies?.items ?? []).length === 0 ? (
+                  <p className="mt-2 text-xs text-slate-400">当前统计范围内未识别到异常规则</p>
+                ) : (
+                  <div className="mt-2 space-y-2">
+                    {(analytics.anomalies?.items ?? []).map((row) => (
+                      <div key={row.rule_id} className="rounded-lg border border-amber-200 bg-amber-50/40 p-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <button
+                            className="font-semibold text-brand underline"
+                            onClick={() => void openRuleDetail(row.rule_id)}
+                          >
+                            {row.rule_name}
+                          </button>
+                          <span className="text-slate-500">v{row.current_version}</span>
+                          <span className="text-slate-500">{labels.rule_status[row.status] ?? row.status}</span>
+                          <span className="text-slate-500">
+                            运行 {row.run_total} / 失败 {row.failed} / 人工接管 {row.manual_review} / 任务 {row.task_total}
+                          </span>
+                          <span className="text-slate-500">成功率 {rateText(row.success_rate)}</span>
+                          <span className="text-slate-500">最近成功 {formatDate(row.last_success_at)}</span>
+                        </div>
+                        <ul className="mt-1 space-y-1">
+                          {row.anomalies.map((finding) => (
+                            <li key={finding.anomaly_type} className="text-[11px] text-slate-600">
+                              <span className="font-semibold text-amber-700">{finding.label}</span>
+                              ：依据 {finding.basis}；实际数据 {JSON.stringify(finding.data)}；阈值{" "}
+                              {JSON.stringify(finding.threshold)}；建议 {finding.suggestion}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <p className="mt-2 text-[11px] text-slate-400">
+                  异常识别只生成分析结果与建议，不修改规则状态、不自动暂停、不自动重试。
+                </p>
+              </div>
+            </>
+          )}
+
+          {!analyticsForbidden && !analyticsError && !analyticsLoading && !analytics.overview && (
+            <EmptyState label="暂无运营分析数据" hint="选择时间范围后点击「应用筛选」加载真实统计" />
+          )}
         </section>
       )}
 

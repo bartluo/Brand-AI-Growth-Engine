@@ -18,6 +18,7 @@ from app.auth.dependencies import get_auth_context, require_permission
 from app.db.session import get_db
 from app.growth_automation import (
     actions,
+    analytics,
     matching,
     outbox,
     release,
@@ -628,3 +629,108 @@ def overview(
             "全局暂停开启后所有品牌的所有规则停止触发。",
         ],
     }
+
+
+# ============================================================
+# P4-M19 自动化运行观测与运营分析（只读统计）
+# ============================================================
+
+@router.get("/analytics/overview", dependencies=VIEW)
+def analytics_overview(
+    brand_id: uuid.UUID = Query(...),
+    date_from: datetime | None = Query(None, description="统计起始时间（ISO8601，含）"),
+    date_to: datetime | None = Query(None, description="统计结束时间（ISO8601，不含）"),
+    timezone_offset_minutes: int = Query(480, description="业务时区相对 UTC 的偏移（分钟）"),
+    rule_ids: str | None = Query(None, description="逗号分隔的规则 ID 过滤"),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    return analytics.overview(
+        db, auth, brand_id, date_from, date_to, timezone_offset_minutes, rule_ids
+    )
+
+
+@router.get("/analytics/rules", dependencies=VIEW)
+def analytics_rules(
+    brand_id: uuid.UUID = Query(...),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    timezone_offset_minutes: int = Query(480),
+    rule_ids: str | None = Query(None),
+    status: str | None = Query(None, description="按规则当前生命周期状态过滤"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    return analytics.rule_effect(
+        db, auth, brand_id, date_from, date_to, timezone_offset_minutes,
+        rule_ids, status, page, page_size,
+    )
+
+
+@router.get("/analytics/failures", dependencies=VIEW)
+def analytics_failures(
+    brand_id: uuid.UUID = Query(...),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    timezone_offset_minutes: int = Query(480),
+    rule_ids: str | None = Query(None),
+    failure_kind: str | None = Query(None, description="失败类型过滤"),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    return analytics.failures(
+        db, auth, brand_id, date_from, date_to, timezone_offset_minutes,
+        rule_ids, failure_kind,
+    )
+
+
+@router.get("/analytics/task-conversion", dependencies=VIEW)
+def analytics_task_conversion(
+    brand_id: uuid.UUID = Query(...),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    timezone_offset_minutes: int = Query(480),
+    rule_ids: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    return analytics.task_conversion(
+        db, auth, brand_id, date_from, date_to, timezone_offset_minutes,
+        rule_ids, page, page_size,
+    )
+
+
+@router.get("/analytics/trends", dependencies=VIEW)
+def analytics_trends(
+    brand_id: uuid.UUID = Query(...),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    timezone_offset_minutes: int = Query(480),
+    granularity: str = Query("day", description="day / week / month"),
+    rule_ids: str | None = Query(None),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    return analytics.trends(
+        db, auth, brand_id, date_from, date_to, timezone_offset_minutes,
+        granularity, rule_ids,
+    )
+
+
+@router.get("/analytics/anomalies", dependencies=VIEW)
+def analytics_anomalies(
+    brand_id: uuid.UUID = Query(...),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    timezone_offset_minutes: int = Query(480),
+    rule_ids: str | None = Query(None),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    return analytics.anomalies(
+        db, auth, brand_id, date_from, date_to, timezone_offset_minutes, rule_ids
+    )

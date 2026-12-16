@@ -12,6 +12,8 @@ const state = vi.hoisted(() => ({
   calls: [] as Array<{ url: string; method: string; body?: unknown }>,
   forbidden: false,
   failOverview: false,
+  failAnalytics: false,
+  forbidAnalytics: false,
   brands: [{ id: "brand-1", name: "测试品牌" }],
   simulations: null as Array<Record<string, unknown>> | null,
 }));
@@ -42,6 +44,24 @@ vi.mock("@/lib/api", () => ({
     }
     if (/\/api\/v1\/growth-automation\/rules\/rule-1\/release-history/.test(url)) {
       return { items: [releaseRow()], total: 1 };
+    }
+    if (/\/api\/v1\/growth-automation\/analytics\//.test(url)) {
+      if (state.failAnalytics) throw new Error("500: 统计服务异常");
+      if (state.forbidAnalytics) throw new Error("403: 无权访问该品牌");
+      if (/\/analytics\/overview/.test(url)) return analyticsOverviewPayload();
+      if (/\/analytics\/rules/.test(url)) return analyticsRulesPayload();
+      if (/\/analytics\/failures/.test(url)) {
+        if (url.includes("failure_kind=action_failed")) {
+          return analyticsFailuresPayload({ items: [] });
+        }
+        return analyticsFailuresPayload();
+      }
+      if (/\/analytics\/task-conversion/.test(url)) return analyticsConversionPayload();
+      if (/\/analytics\/trends/.test(url)) {
+        const granularity = /granularity=month/.test(url) ? "month" : /granularity=week/.test(url) ? "week" : "day";
+        return analyticsTrendsPayload(granularity);
+      }
+      if (/\/analytics\/anomalies/.test(url)) return analyticsAnomaliesPayload();
     }
     if (url.includes("/api/v1/growth-automation/rules")) {
       if (method === "POST") return { ...ruleRow(), current_version: 1 };
@@ -381,6 +401,324 @@ function releaseRow() {
     pause_snapshot: { global: false, brand: false, rule: false, reason: "" },
     released_by: "user:ops",
     created_at: "2026-12-16T01:05:00+00:00",
+  };
+}
+
+// ---- P4-M19 运营分析桩数据（字段与后端 analytics 响应严格一致）----
+const ANALYTICS_WINDOW = {
+  from: "2026-11-16T16:00:00+00:00",
+  to: "2026-12-16T16:00:00+00:00",
+  timezone_offset_minutes: 480,
+};
+
+function analyticsOverviewPayload() {
+  return {
+    brand_id: "brand-1",
+    generated_at: "2026-12-16T02:00:00+00:00",
+    window: ANALYTICS_WINDOW,
+    rules: { rule_count: 2, status_counts: { active: 1, paused: 1 } },
+    events: {
+      event_total: 9,
+      status_counts: { processed: 6, skipped: 2, failed: 1 },
+      processed: 6,
+      skipped: 2,
+      failed: 1,
+      expired: 0,
+      pending: 0,
+    },
+    rule_matches: { match_total: 7, definition: "命中规则的运行实例数（每条规则一个实例）" },
+    runs: {
+      run_total: 7,
+      status_counts: { succeeded: 4, failed: 2, manual_review: 1 },
+      succeeded: 4,
+      failed: 2,
+      manual_review: 1,
+      cancelled: 0,
+      completed: 6,
+      success_rate: 4 / 6,
+      failure_rate: 2 / 6,
+      in_flight: 0,
+    },
+    retries: { retry_total: 3, retried_runs: 2, avg_retry_per_run: 3 / 7 },
+    manual_review: { manual_review_runs: 1, manual_review_events: 1, manual_review_total: 1 },
+    receipts: { receipt_total: 5, success: 4, failed: 1 },
+    tasks: {
+      task_total: 4,
+      status_counts: { pending: 1, in_progress: 1, completed: 2 },
+      pending: 1,
+      in_progress: 1,
+      open: 2,
+      completed: 2,
+      cancelled: 0,
+      completion_rate: 1,
+      unattributed: 1,
+    },
+    pauses: { global: 0, brand: 0, rule: 1 },
+    unavailable_reasons: [{ metric: "events.by_rule", reason: "事件不归属规则，无法按规则拆分" }],
+    notes: ["统计为只读查询，不修改任何运行记录"],
+  };
+}
+
+function analyticsRulesPayload() {
+  return {
+    items: [
+      {
+        rule_id: "rule-1",
+        rule_name: "决策通过→创建任务",
+        current_version: 2,
+        status: "active",
+        trigger_event_type: "decision.approved",
+        action_type: "create_task",
+        event_count: 6,
+        match_count: 5,
+        match_rate: 5 / 6,
+        run_total: 5,
+        succeeded: 3,
+        failed: 2,
+        manual_review: 1,
+        cancelled: 0,
+        completed_runs: 5,
+        success_rate: 3 / 5,
+        failure_rate: 2 / 5,
+        retried_runs: 1,
+        retry_total: 2,
+        task_total: 3,
+        task_completed: 2,
+        task_completion_rate: 2 / 3,
+        last_run_at: "2026-12-15T03:00:00+00:00",
+      },
+      {
+        rule_id: "rule-2",
+        rule_name: "从未触发的规则",
+        current_version: 1,
+        status: "paused",
+        trigger_event_type: "content.published",
+        action_type: "send_notification",
+        event_count: 0,
+        match_count: 0,
+        match_rate: null,
+        run_total: 0,
+        succeeded: 0,
+        failed: 0,
+        manual_review: 0,
+        cancelled: 0,
+        completed_runs: 0,
+        success_rate: null,
+        failure_rate: null,
+        retried_runs: 0,
+        retry_total: 0,
+        task_total: 0,
+        task_completed: 0,
+        task_completion_rate: null,
+        last_run_at: null,
+      },
+    ],
+    total: 2,
+    page: 1,
+    page_size: 50,
+    window: ANALYTICS_WINDOW,
+    definitions: { match_rate: "匹配次数 / 有效规则评估次数" },
+  };
+}
+
+function analyticsFailuresPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    items: [
+      {
+        failure_code: "ACTION:create_task",
+        failure_class: "business",
+        failure_kind: "action_failed",
+        reason: "动作执行被业务规则拒绝",
+        rule_count: 1,
+        run_count: 2,
+        retry_total: 2,
+        manual_review_count: 1,
+        manual_review: true,
+        last_occurred_at: "2026-12-15T03:00:00+00:00",
+      },
+      {
+        failure_code: "EVENT_SKIPPED",
+        failure_class: null,
+        failure_kind: "business_mismatch",
+        reason: "事件未命中任何规则",
+        rule_count: null,
+        run_count: 0,
+        event_count: 2,
+        retry_total: 0,
+        manual_review_count: 0,
+        manual_review: false,
+        last_occurred_at: "2026-12-14T03:00:00+00:00",
+      },
+    ],
+    failure_kind_counts: { action_failed: 2, business_mismatch: 2 },
+    failure_kind_labels: {
+      action_failed: "动作执行失败",
+      business_mismatch: "业务条件不匹配",
+    },
+    window: ANALYTICS_WINDOW,
+    filters: { rule_ids: [], failure_kind: null },
+    notes: [],
+    ...overrides,
+  };
+}
+
+function analyticsConversionPayload() {
+  return {
+    summary: {
+      run_total: 5,
+      runs_with_plan: 3,
+      runs_with_task: 3,
+      task_total: 3,
+      status_counts: { pending: 1, completed: 2 },
+      status_labels: { pending: "待处理", completed: "已完成" },
+      pending: 1,
+      in_progress: 0,
+      blocked: 0,
+      review_required: 0,
+      open: 1,
+      completed: 2,
+      cancelled: 0,
+      completion_rate: 1,
+      avg_duration_seconds: 1800,
+      duration_sample_size: 2,
+    },
+    items: [
+      {
+        task_id: "task-1",
+        task_title: "自动化：发布内容",
+        task_type: "content_publish",
+        task_status: "completed",
+        task_status_label: "已完成",
+        owner_user_id: "user-9",
+        plan_id: "plan-1",
+        run_id: "run-1",
+        external_reference: "auto:run-1:task",
+        attribution: "external_reference",
+        created_at: "2026-12-15T01:00:00+00:00",
+        completed_at: "2026-12-15T02:00:00+00:00",
+        duration_seconds: 3600,
+      },
+    ],
+    total: 1,
+    page: 1,
+    page_size: 50,
+    unattributed: {
+      task_count: 1,
+      items: [{ external_reference: "legacy:manual-import", task_count: 1 }],
+      note: "外部引用不是 auto:<run_id> 格式，无法可靠归因",
+    },
+    window: ANALYTICS_WINDOW,
+    notes: [],
+  };
+}
+
+function analyticsTrendsPayload(granularity: string) {
+  return {
+    granularity,
+    buckets: [
+      {
+        bucket: "2026-12-14",
+        label: "2026-12-14",
+        event_total: 3,
+        event_processed: 2,
+        event_skipped: 1,
+        run_total: 2,
+        run_succeeded: 1,
+        run_failed: 1,
+        run_cancelled: 0,
+        run_manual_review: 0,
+        completed_runs: 2,
+        success_rate: 0.5,
+        failure_rate: 0.5,
+        retry_total: 1,
+        task_total: 1,
+        task_completed: 0,
+        task_completion_rate: null,
+        anomaly_count: 1,
+        has_data: true,
+      },
+      {
+        bucket: "2026-12-15",
+        label: "2026-12-15",
+        event_total: 0,
+        event_processed: 0,
+        event_skipped: 0,
+        run_total: 0,
+        run_succeeded: 0,
+        run_failed: 0,
+        run_cancelled: 0,
+        run_manual_review: 0,
+        completed_runs: 0,
+        success_rate: null,
+        failure_rate: null,
+        retry_total: 0,
+        task_total: 0,
+        task_completed: 0,
+        task_completion_rate: null,
+        anomaly_count: 0,
+        has_data: false,
+      },
+    ],
+    bucket_count: 2,
+    empty_bucket_count: 1,
+    totals: {
+      event_total: 3,
+      run_total: 2,
+      run_succeeded: 1,
+      run_failed: 1,
+      run_manual_review: 0,
+      retry_total: 1,
+      task_total: 1,
+      task_completed: 0,
+      success_rate: 0.5,
+      failure_rate: 0.5,
+      task_completion_rate: null,
+      anomaly_count: 1,
+    },
+    window: ANALYTICS_WINDOW,
+    notes: [],
+  };
+}
+
+function analyticsAnomaliesPayload() {
+  return {
+    items: [
+      {
+        rule_id: "rule-1",
+        rule_name: "决策通过→创建任务",
+        current_version: 2,
+        status: "active",
+        trigger_event_type: "decision.approved",
+        run_total: 5,
+        succeeded: 3,
+        failed: 2,
+        manual_review: 1,
+        retry_total: 2,
+        task_total: 3,
+        success_rate: 0.6,
+        failure_rate: 0.4,
+        last_run_at: "2026-12-15T03:00:00+00:00",
+        last_success_at: "2026-12-12T03:00:00+00:00",
+        anomalies: [
+          {
+            anomaly_type: "FAILURE_RATE_SPIKE",
+            label: "近期失败率明显升高",
+            basis: "近 14 天失败率与基准期失败率比较",
+            data: { failure_rate_recent: 0.4, failure_rate_baseline: 0.1 },
+            threshold: { failure_rate_recent: 0.3, failure_rate_uplift: 0.2 },
+            suggestion: "复核规则条件与动作参数，先在仿真中验证。",
+          },
+        ],
+        anomaly_count: 1,
+      },
+    ],
+    total: 1,
+    type_counts: { FAILURE_RATE_SPIKE: 1 },
+    thresholds: { window_days: 14, min_runs: 5, failure_rate_recent: 0.3 },
+    anomaly_types: { FAILURE_RATE_SPIKE: { label: "近期失败率明显升高", suggestion: "复核规则条件" } },
+    window: ANALYTICS_WINDOW,
+    baseline_window: { from: "2026-11-02T16:00:00+00:00", to: "2026-11-16T16:00:00+00:00" },
+    notes: [],
   };
 }
 
@@ -751,5 +1089,158 @@ describe("P4-M17 增长执行自动化工作台", () => {
       expect(screen.getByText("无权限访问增长执行自动化（需要 content.view 权限）")).toBeTruthy(),
     );
     expect(screen.queryByText("规则仿真")).toBeNull();
+  });
+});
+
+describe("P4-M19 自动化运营分析工作台", () => {
+  it("运行总览使用真实统计接口，五类业务实体分开展示", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+
+    await waitFor(() => expect(screen.getByText("1. 运行总览（五类业务实体独立统计）")).toBeTruthy());
+    expect(urlCalls("/api/v1/growth-automation/analytics/overview?brand_id=brand-1").length).toBe(1);
+    expect(screen.getByText("触发事件总数")).toBeTruthy();
+    expect(screen.getByText("规则匹配次数")).toBeTruthy();
+    expect(screen.getByText("动作回执总数")).toBeTruthy();
+    expect(screen.getByText("创建执行任务数")).toBeTruthy();
+    // 分母为零时不得显示 0%
+    expect(screen.queryByText("0.0%")).toBeNull();
+  });
+
+  it("规则效果展示匹配率/成功率，零分母显示不可计算", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+
+    await waitFor(() => expect(screen.getByText("2. 规则效果分析")).toBeTruthy());
+    expect(screen.getByText("决策通过→创建任务")).toBeTruthy();
+    expect(screen.getByText("从未触发的规则")).toBeTruthy();
+    expect(screen.getAllByText("不可计算").length).toBeGreaterThanOrEqual(3);
+    expect(screen.getByText(/匹配率 = 匹配事件数 \/ 已评估事件数/)).toBeTruthy();
+  });
+
+  it("失败分析展示失败原因聚合，并支持失败类型筛选", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+
+    await waitFor(() => expect(screen.getByText("3. 失败原因分析")).toBeTruthy());
+    expect(screen.getByText("ACTION:create_task")).toBeTruthy();
+    expect(screen.getByText("EVENT_SKIPPED")).toBeTruthy();
+    expect(screen.getByText(/是（1）/)).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("失败类型筛选"), { target: { value: "action_failed" } });
+    fireEvent.click(screen.getByText("应用筛选"));
+    await waitFor(() =>
+      expect(
+        urlCalls("/api/v1/growth-automation/analytics/failures?brand_id=brand-1").some((url) =>
+          url.includes("failure_kind=action_failed"),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(screen.getByText("当前筛选条件下没有可识别的失败记录")).toBeTruthy());
+  });
+
+  it("任务转化展示完成率与无法归因任务", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+
+    await waitFor(() => expect(screen.getByText("4. 自动化任务转化")).toBeTruthy());
+    expect(screen.getByText("生成执行计划")).toBeTruthy();
+    expect(screen.getByText("任务完成率")).toBeTruthy();
+    expect(screen.getByText("自动化：发布内容")).toBeTruthy();
+    expect(screen.getByText(/无法归因任务 1 个/)).toBeTruthy();
+  });
+
+  it("趋势分析按日/周/月切换，空数据区间显示无数据", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+
+    await waitFor(() => expect(screen.getByText("5. 趋势分析")).toBeTruthy());
+    expect(screen.getByText(/个区间无数据/)).toBeTruthy();
+    expect(screen.getAllByText("无数据").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByText("按月"));
+    await waitFor(() =>
+      expect(
+        urlCalls("/api/v1/growth-automation/analytics/trends?brand_id=brand-1").some((url) =>
+          url.includes("granularity=month"),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("异常规则展示异常类型、依据、阈值与建议", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+
+    await waitFor(() => expect(screen.getByText("6. 异常规则识别（只读，不自动暂停或修改规则）")).toBeTruthy());
+    expect(screen.getByText("近期失败率明显升高")).toBeTruthy();
+    expect(screen.getByText(/依据 近 14 天失败率与基准期失败率比较/)).toBeTruthy();
+    expect(screen.getByText(/建议 复核规则条件与动作参数/)).toBeTruthy();
+    expect(screen.getByText(/异常识别只生成分析结果与建议，不修改规则状态/)).toBeTruthy();
+  });
+
+  it("时间范围与规则筛选提交到真实统计接口", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+    await waitFor(() => expect(screen.getByText("1. 运行总览（五类业务实体独立统计）")).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText("分析开始时间"), { target: { value: "2026-12-01" } });
+    fireEvent.change(screen.getByLabelText("分析结束时间"), { target: { value: "2026-12-15" } });
+    fireEvent.change(screen.getByLabelText("分析规则筛选"), { target: { value: "rule-1" } });
+    fireEvent.click(screen.getByText("应用筛选"));
+
+    await waitFor(() =>
+      expect(
+        urlCalls("/api/v1/growth-automation/analytics/overview?brand_id=brand-1").some(
+          (url) => url.includes("date_from=") && url.includes("date_to=") && url.includes("rule_ids=rule-1"),
+        ),
+      ).toBe(true),
+    );
+  });
+
+  it("点击规则可进入既有规则详情", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+    await waitFor(() => expect(screen.getByText("2. 规则效果分析")).toBeTruthy());
+
+    fireEvent.click(screen.getByText("决策通过→创建任务"));
+    await waitFor(() =>
+      expect(state.calls.some((call) => call.url === "/api/v1/growth-automation/rules/rule-1")).toBe(true),
+    );
+  });
+
+  it("统计接口异常时展示真实错误信息并可重试", async () => {
+    state.failAnalytics = true;
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+
+    await waitFor(() => expect(screen.getByText(/500: 统计服务异常/)).toBeTruthy());
+    expect(screen.queryByText("1. 运行总览（五类业务实体独立统计）")).toBeNull();
+
+    state.failAnalytics = false;
+    const errorCard = screen.getByText(/500: 统计服务异常/).closest("div") as HTMLElement;
+    fireEvent.click(within(errorCard).getByText("重试"));
+    await waitFor(() => expect(screen.getByText("1. 运行总览（五类业务实体独立统计）")).toBeTruthy());
+  });
+
+  it("统计接口无权限时展示无权限状态且不展示统计数据", async () => {
+    state.forbidAnalytics = true;
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+
+    await waitFor(() =>
+      expect(screen.getByText("无权限查看自动化运营分析（需要 content.view 权限）")).toBeTruthy(),
+    );
+    expect(screen.queryByText("1. 运行总览（五类业务实体独立统计）")).toBeNull();
+  });
+
+  it("只读角色可查看运营分析但看不到任何写操作入口", async () => {
+    loginAs("analyst");
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+
+    await waitFor(() => expect(screen.getByText("6. 异常规则识别（只读，不自动暂停或修改规则）")).toBeTruthy());
+    expect(screen.queryByText("开启暂停")).toBeNull();
+    expect(screen.queryByText("人工重执行")).toBeNull();
   });
 });
