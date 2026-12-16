@@ -56,7 +56,7 @@ from app.models import (
     UserBrandPermission,
     UserOrgMember,
 )
-from app.models.growth_execution import GrowthExecutionPlan
+from app.models.growth_execution import GrowthExecutionPlan, GrowthExecutionTask
 
 NOW = datetime.now(timezone.utc)
 API = "/api/v1/growth-automation"
@@ -927,7 +927,9 @@ class TestPauseControl:
 
 class TestRecovery:
     def test_22_lease_expiration_recovery(self, client, env, admin):
-        """租约过期后可重新领取。"""
+        """租约过期后可重新领取（真实 claim_runs 回收，非手工改状态）。"""
+        from app.growth_automation import dispatcher
+
         brand_id = create_brand(env, admin[0], "租约品牌")
         with SessionLocal() as db:
             rule = create_rule(db, brand_id, name="租约规则")
@@ -936,41 +938,69 @@ class TestRecovery:
                 rule_version=1,
                 rule_snapshot={},
                 brand_id=brand_id,
-                status="running",
+                status="pending",
                 idempotent_key=f"lease:{uuid.uuid4()}",
-                lease_token="abc123",
-                lease_expires_at=NOW - timedelta(hours=1),  # 已过期
             )
             db.add(run)
             db.commit()
             db.refresh(run)
 
-            # 模拟过期租约被重新领取
-            assert run.lease_expires_at < NOW
-            # 新租约可被分配
-            run.lease_token = "new_token"
-            run.lease_expires_at = NOW + timedelta(hours=1)
-            run.status = "pending"
+        # 真实领取：获得租约
+        claimed = dispatcher.claim_runs(limit=200)
+        assert run.id in claimed, "实例应被领取"
+        with SessionLocal() as db:
+            r = db.get(GrowthAutomationRun, run.id)
+            assert r.lease_token is not None
+            assert r.lease_expires_at is not None
+            # 模拟 Worker 崩溃：仅推进时间使租约过期（状态保留为领取后现场）
+            r.lease_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
             db.commit()
 
-    def test_23_outbox_event_survives_business_rollback(self, client, env, admin):
-        """Outbox 事件不随业务事务失败而丢失（同事务保证）。"""
-        brand_id = create_brand(env, admin[0], "Outbox品牌")
+        # 真实回收：过期租约可被重新领取
+        recovered = dispatcher.claim_runs(limit=200)
+        assert run.id in recovered, "过期租约实例应被重新领取"
         with SessionLocal() as db:
-            event = GrowthAutomationEvent(
-                event_type="decision.approved",
-                brand_id=brand_id,
-                object_type="decision",
-                object_id=uuid.uuid4(),
+            r = db.get(GrowthAutomationRun, run.id)
+            assert r.lease_token is not None
+            assert r.lease_expires_at > datetime.now(timezone.utc)
+
+    def test_23_outbox_event_survives_business_rollback(self, client, env, admin):
+        """Outbox 事件与业务同事务：业务事务回滚时事件一并回滚，提交才落库。"""
+        from app.growth_automation.outbox import emit_business_event
+
+        brand_id = create_brand(env, admin[0], "Outbox品牌")
+        object_id = uuid.uuid4()
+        with SessionLocal() as db:
+            # 真实事件写入函数 + 回滚：事件不应残留
+            emit_business_event(
+                db, event_type="decision.approved", brand_id=brand_id,
+                object_type="decision", object_id=object_id,
+                dedup_key=f"outbox:rollback:{object_id}",
                 payload={"test": "outbox"},
-                status="pending",
             )
-            db.add(event)
+            db.flush()
+            assert self._event_exists(db, brand_id, object_id), "事件应已写入当前事务"
+            db.rollback()
+            assert not self._event_exists(db, brand_id, object_id), "回滚后事件不得残留"
+
+            # 真实事件写入函数 + 提交：事件落库
+            emit_business_event(
+                db, event_type="decision.approved", brand_id=brand_id,
+                object_type="decision", object_id=object_id,
+                dedup_key=f"outbox:commit:{object_id}",
+                payload={"test": "outbox"},
+            )
             db.commit()
-            db.refresh(event)
-            # 事件已持久化
-            assert event.status == "pending"
-            assert event.id is not None
+            assert self._event_exists(db, brand_id, object_id), "提交后事件应落库"
+
+    @staticmethod
+    def _event_exists(db: Session, brand_id: uuid.UUID, object_id: uuid.UUID) -> bool:
+        return db.scalar(
+            select(GrowthAutomationEvent).where(
+                GrowthAutomationEvent.brand_id == brand_id,
+                GrowthAutomationEvent.object_id == object_id,
+            )
+        ) is not None
 
 
 # ============================================================
@@ -1233,35 +1263,41 @@ class TestR1ExecutionLoop:
         assert run.id not in second, "同一实例不得被重复领取"
 
     def test_r1_08_lease_expiry_recovery(self, client, env, admin):
-        """租约过期后真实恢复：先领取制造 running 租约，再把租约置为过期，走真实回收。"""
+        """真实领取 → 执行中断（崩溃现场）→ 租约过期 → 真实回收恢复。
+
+        running + 租约过期是 Worker 崩溃后唯一真实存在的现场：运行实例已在
+        先前事务提交为 running 并持有租约，随后进程死亡、无人续约。
+        此处真实 `claim_runs` 回收该现场，验证 `lease_recovered` 历史与状态回收。
+        """
         from app.growth_automation import dispatcher
 
         brand_id = create_brand(env, admin[0], "R1租约品牌")
         with SessionLocal() as db:
             _, run = self.new_run(db, brand_id)
+
+        # 真实领取：获得租约（claim_runs 只领取 pending，不改状态）
         claimed = dispatcher.claim_runs(limit=200)
         assert run.id in claimed
 
+        # 崩溃现场：Worker 已把实例推进到 running 并持有租约后进程死亡。
+        # status=running 是崩溃遗留状态；仅推进租约时间模拟无人续约。
+        with SessionLocal() as db:
+            crashed = db.get(GrowthAutomationRun, run.id)
+            crashed.status = "running"
+            crashed.lease_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+            db.commit()
+
+        # 真实回收：running + 过期租约 → 重新领取 → 转 evaluating + 写恢复历史
+        recovered = dispatcher.claim_runs(limit=200)
+        assert run.id in recovered
         with SessionLocal() as db:
             r = db.get(GrowthAutomationRun, run.id)
-            transition = dispatcher.execute_run(db, run.id)
-            assert transition["result"] == "succeeded"
-            # 再制造一个真实租约过期的 running 实例（通过领取 + 状态回退模拟 Worker 崩溃现场）
-            _, stale = self.new_run(db, brand_id)
-        with SessionLocal() as db:
-            stale_run = db.get(GrowthAutomationRun, stale.id)
-            stale_run.status = "running"  # 模拟领取后进程崩溃留下的现场
-            stale_run.lease_token = "stale-token"
-            stale_run.lease_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
-            db.commit()
-        recovered = dispatcher.claim_runs(limit=200)
-        assert stale.id in recovered
-        with SessionLocal() as db:
-            r = db.get(GrowthAutomationRun, stale.id)
             assert r.status == "evaluating"
+            assert r.lease_token is not None
+            assert r.lease_expires_at > datetime.now(timezone.utc)
             actions = db.scalars(
                 select(GrowthAutomationRunHistory).where(
-                    GrowthAutomationRunHistory.run_id == stale.id,
+                    GrowthAutomationRunHistory.run_id == run.id,
                     GrowthAutomationRunHistory.action == "lease_recovered",
                 )
             ).all()
@@ -1360,8 +1396,16 @@ class TestR1ExecutionLoop:
             assert run.actual_action["reminded"] == "old"
 
     def test_r1_13_task_group_partial_recovery(self, client, env, admin):
-        """任务组部分失败后恢复：已创建任务不重复创建。"""
-        from app.growth_automation import actions, dispatcher
+        """任务组部分失败后恢复：已创建任务经故障注入不重复创建。
+
+        第一次执行注入故障（第 2 个模板创建抛错），任务组部分完成并失败；
+        第二次执行（故障解除）通过稳定 external_reference 找回已创建任务，
+        只补建缺失项，最终任务总数与全量模板数一致，无重复。
+        """
+        from unittest import mock
+
+        from app.growth_automation import dispatcher
+        from app.growth_execution import service as m16_service
         from app.models.growth_execution import GrowthExecutionTask
 
         brand_id = create_brand(env, admin[0], "R1任务组品牌")
@@ -1374,33 +1418,56 @@ class TestR1ExecutionLoop:
             _, run = self.new_run(
                 db, brand_id, action_type="create_task_group", action_params=params
             )
-            # 第一次真实执行：创建全部模板任务
-            assert dispatcher.execute_run(db, run.id)["result"] == "succeeded"
-            first_ids = set(
-                db.scalars(
-                    select(GrowthExecutionTask.id).where(
-                        GrowthExecutionTask.brand_id == brand_id
-                    )
-                ).all()
-            )
-            assert len(first_ids) >= 2
 
-            # 删除回执并把实例重新排队，模拟"业务已提交但回执丢失"
-            db.execute(
-                text("DELETE FROM growth_automation_action_receipts WHERE run_id = :rid"),
-                {"rid": run.id},
-            )
-            run.status = "pending"
-            db.commit()
-            assert dispatcher.execute_run(db, run.id)["result"] == "succeeded"
-            second_ids = set(
+            from app.growth_execution import rules as m16_rules
+            template_count = len(m16_rules.template_for("increase_investment"))
+            assert template_count >= 2
+
+            # 真实执行 + 故障注入：第 2 个模板创建抛错 → 任务组部分完成并失败
+            real_create = m16_service.create_task
+            calls = {"n": 0}
+
+            def flaky_create(db_arg, auth, payload):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("注入故障：第 2 个模板创建失败")
+                return real_create(db_arg, auth, payload)
+
+            with mock.patch.object(m16_service, "create_task", side_effect=flaky_create):
+                out = dispatcher.execute_run(db, run.id)
+            assert out["result"] == "retry", "注入故障应使任务组进入可重试排队"
+            db.refresh(run)
+            assert run.status == "pending", "可重试失败应回到 pending 排队"
+            partial_ids = set(
                 db.scalars(
                     select(GrowthExecutionTask.id).where(
                         GrowthExecutionTask.brand_id == brand_id
                     )
                 ).all()
             )
-            assert second_ids == first_ids, "任务组恢复不得重复创建任务"
+            assert 1 <= len(partial_ids) < template_count, "部分任务应已创建"
+
+            # 故障解除后重试：通过 stable external_reference 只补建缺失项
+            with mock.patch.object(m16_service, "create_task", side_effect=real_create):
+                out = dispatcher.execute_run(db, run.id)
+            assert out["result"] == "succeeded"
+            final_ids = set(
+                db.scalars(
+                    select(GrowthExecutionTask.id).where(
+                        GrowthExecutionTask.brand_id == brand_id
+                    )
+                ).all()
+            )
+            assert partial_ids.issubset(final_ids), "已创建任务不得重复创建"
+            assert len(final_ids) == template_count, "任务组应补齐全部模板任务"
+
+            # 验证每个任务均带专属 external_reference
+            refs = db.scalars(
+                select(GrowthExecutionTask.external_reference).where(
+                    GrowthExecutionTask.brand_id == brand_id
+                )
+            ).all()
+            assert all(ref and ref.startswith(f"auto:{run.id}:") for ref in refs)
 
     def test_r1_14_invalid_transition_rejected(self, client, env, admin):
         """非法状态转换必须被拒绝并保留错误信息。"""
@@ -1472,27 +1539,35 @@ class TestR1EventIntegration:
             )
 
     def test_r1e_02_business_rollback_rolls_back_event(self, client, env, admin):
-        """业务事务回滚时，同事务写入的事件一并回滚（原子性）。"""
-        from app.growth_automation.outbox import publish_event
+        """业务事务回滚时，同事务写入的事件一并回滚（真实事务原子性）。
+
+        通过真实 `emit_business_event`（业务服务实际使用的入口）写入后，
+        执行真实 `db.rollback()`，验证事件不残留；再提交则事件落库。
+        """
+        from app.growth_automation.outbox import emit_business_event
 
         brand_id = create_brand(env, admin[0], "事件-回滚品牌")
         object_id = uuid.uuid4()
         with SessionLocal() as db:
-            try:
-                with db.begin_nested():
-                    publish_event(
-                        db,
-                        event_type="plan.started",
-                        brand_id=brand_id,
-                        object_type="growth_execution_plan",
-                        object_id=object_id,
-                        dedup_key=f"r1e:rollback:{object_id}",
-                    )
-                    raise RuntimeError("模拟业务失败")
-            except RuntimeError:
-                pass
+            emit_business_event(
+                db, event_type="plan.started", brand_id=brand_id,
+                object_type="growth_execution_plan", object_id=object_id,
+                dedup_key=f"r1e:rollback:{object_id}",
+                payload={"plan_id": object_id},
+            )
+            db.flush()
+            assert len(self._events_for(db, brand_id, "plan.started")) == 1
+            db.rollback()
+            assert not self._events_for(db, brand_id, "plan.started"), "回滚后事件不得残留"
+
+            emit_business_event(
+                db, event_type="plan.started", brand_id=brand_id,
+                object_type="growth_execution_plan", object_id=object_id,
+                dedup_key=f"r1e:rollback:{object_id}",
+                payload={"plan_id": object_id},
+            )
             db.commit()
-            assert not self._events_for(db, brand_id, "plan.started")
+            assert len(self._events_for(db, brand_id, "plan.started")) == 1
 
     def test_r1e_03_duplicate_dedup_key_no_duplicate(self, client, env, admin):
         """相同 dedup_key 不产生重复事件（幂等去重）。"""
@@ -1627,3 +1702,231 @@ class TestR1EventIntegration:
         for module in modules:
             assert hasattr(module, "emit_business_event"), module.__name__
             assert "emit_business_event(" in inspect.getsource(module), module.__name__
+
+
+# ============================================================
+# R2 普通任务创建幂等恢复与真实故障测试
+# ============================================================
+
+class TestR2CreateTaskIdempotency:
+    """R2：create_task 稳定业务标识（external_reference）驱动的幂等恢复。
+
+    覆盖：
+     r2_01 任务写入专属 external_reference（auto:<run>:task）
+     r2_02 业务提交后回执丢失 → 稳定引用找回原任务（不新建、run→succeeded）
+     r2_03 既有同标题任务不被错误复用
+     r2_04 同 run 重试只恢复自己的任务
+     r2_05 两个不同 run 同标题任务互不干扰
+     r2_06 business_key 死代码已移除（不保留无恢复能力的伪幂等）
+    """
+
+    @staticmethod
+    def _auth():
+        class FakeAuth:
+            user_id = None
+            api_key_id = None
+            def can_access_brand(self, bid):
+                return True
+        return FakeAuth()
+
+    def _task_count(self, db: Session, brand_id: uuid.UUID) -> int:
+        return db.scalar(
+            select(func.count()).select_from(GrowthExecutionTask).where(
+                GrowthExecutionTask.brand_id == brand_id
+            )
+        )
+
+    def _find_by_ref(self, db: Session, brand_id: uuid.UUID, ref: str):
+        return db.scalar(
+            select(GrowthExecutionTask).where(
+                GrowthExecutionTask.brand_id == brand_id,
+                GrowthExecutionTask.external_reference == ref,
+            )
+        )
+
+    def test_r2_01_task_has_stable_external_reference(self, client, env, admin):
+        """create_task 动作写入专属 external_reference = auto:<run>:task。"""
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R2引用品牌")
+        with SessionLocal() as db:
+            plan = TestR1ExecutionLoop.new_plan(db, brand_id)
+            _, run = TestR1ExecutionLoop.new_run(
+                db, brand_id, action_type="create_task",
+                action_params={
+                    "execution_plan_id": str(plan.id),
+                    "task_type": "content_create",
+                    "title": "R2 引用任务",
+                },
+            )
+            assert dispatcher.execute_run(db, run.id)["result"] == "succeeded"
+            task = self._find_by_ref(db, brand_id, f"auto:{run.id}:task")
+            assert task is not None, "任务应带专属 external_reference"
+            assert task.external_reference == f"auto:{run.id}:task"
+            assert task.title == "R2 引用任务"
+
+    def test_r2_02_recovery_after_receipt_loss_keeps_same_task(self, client, env, admin):
+        """业务提交后回执丢失：稳定引用找回原任务，不新建，run→succeeded。
+
+        关键：验证数据库最终任务数量与任务 ID，而非仅检查返回值。
+        """
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R2回执丢失品牌")
+        with SessionLocal() as db:
+            plan = TestR1ExecutionLoop.new_plan(db, brand_id)
+            _, run = TestR1ExecutionLoop.new_run(
+                db, brand_id, action_type="create_task",
+                action_params={
+                    "execution_plan_id": str(plan.id),
+                    "task_type": "content_create",
+                    "title": "R2 回执丢失任务",
+                },
+            )
+            first = dispatcher.execute_run(db, run.id)
+            assert first["result"] == "succeeded"
+            db.refresh(run)
+            original_task_id = run.execution_task_id
+            assert original_task_id is not None
+            original = db.get(GrowthExecutionTask, original_task_id)
+            assert original.external_reference == f"auto:{run.id}:task"
+
+            # 模拟 Worker 在业务提交后、回执持久化前崩溃：
+            # 业务结果已提交（任务在库），但成功回执未写入。
+            db.execute(
+                text("DELETE FROM growth_automation_action_receipts WHERE run_id = :rid"),
+                {"rid": run.id},
+            )
+            db.commit()
+            count_before = self._task_count(db, brand_id)
+            assert count_before == 1
+
+            # 重新执行同一 run：必须通过 stable external_reference 找回原任务
+            run.status = "pending"
+            db.commit()
+            second = dispatcher.execute_run(db, run.id)
+            assert second["result"] == "succeeded"
+            db.refresh(run)
+
+            count_after = self._task_count(db, brand_id)
+            assert count_after == 1, "不得创建第二条任务"
+            assert run.execution_task_id == original_task_id, "必须记录原任务 ID"
+            recovered = db.get(GrowthExecutionTask, original_task_id)
+            assert recovered is not None
+            assert recovered.external_reference == f"auto:{run.id}:task"
+            # 成功回执必须重新记录
+            receipt = db.scalar(
+                select(GrowthAutomationActionReceipt).where(
+                    GrowthAutomationActionReceipt.run_id == run.id,
+                    GrowthAutomationActionReceipt.success == True,  # noqa: E712
+                )
+            )
+            assert receipt is not None, "成功回执必须持久化"
+
+    def test_r2_03_existing_same_title_not_reused(self, client, env, admin):
+        """计划中预先存在 system 创建的同标题任务，自动化 run 不得复用。"""
+        from app.growth_automation import dispatcher
+        from app.growth_execution import service as m16_service
+
+        brand_id = create_brand(env, admin[0], "R2同标题品牌")
+        with SessionLocal() as db:
+            plan = TestR1ExecutionLoop.new_plan(db, brand_id)
+            # 预先创建 system 来源的同标题任务
+            pre = m16_service.create_task(db, self._auth(), {
+                "brand_id": brand_id,
+                "execution_plan_id": str(plan.id),
+                "task_type": "content_create",
+                "title": "同标题冲突任务",
+            })
+            pre_id = str(pre["id"])
+
+            _, run = TestR1ExecutionLoop.new_run(
+                db, brand_id, action_type="create_task",
+                action_params={
+                    "execution_plan_id": str(plan.id),
+                    "task_type": "content_create",
+                    "title": "同标题冲突任务",
+                },
+            )
+            assert dispatcher.execute_run(db, run.id)["result"] == "succeeded"
+            db.refresh(run)
+
+            assert self._task_count(db, brand_id) == 2, "同标题必须创建各自任务"
+            assert str(run.execution_task_id) != pre_id, "不得错误复用既有同标题任务"
+            auto_task = db.get(GrowthExecutionTask, run.execution_task_id)
+            assert auto_task.external_reference == f"auto:{run.id}:task"
+            assert str(auto_task.id) != pre_id
+
+    def test_r2_04_same_run_retry_recovers_own(self, client, env, admin):
+        """同一 run 重试只能恢复自己的任务，不因标题相同误关联。"""
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R2重试品牌")
+        with SessionLocal() as db:
+            plan = TestR1ExecutionLoop.new_plan(db, brand_id)
+            _, run = TestR1ExecutionLoop.new_run(
+                db, brand_id, action_type="create_task",
+                action_params={
+                    "execution_plan_id": str(plan.id),
+                    "task_type": "content_create",
+                    "title": "R2 重试任务",
+                },
+            )
+            first = dispatcher.execute_run(db, run.id)
+            assert first["result"] == "succeeded"
+            db.refresh(run)
+            original_task_id = run.execution_task_id
+
+            # 回执丢失 + 重试
+            db.execute(
+                text("DELETE FROM growth_automation_action_receipts WHERE run_id = :rid"),
+                {"rid": run.id},
+            )
+            db.commit()
+            run.status = "pending"
+            db.commit()
+            assert dispatcher.execute_run(db, run.id)["result"] == "succeeded"
+            db.refresh(run)
+            assert run.execution_task_id == original_task_id
+            assert self._task_count(db, brand_id) == 1
+
+    def test_r2_05_two_runs_same_title_independent(self, client, env, admin):
+        """两个不同 run 创建同标题任务时互不干扰，各带专属引用。"""
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R2双run品牌")
+        with SessionLocal() as db:
+            plan = TestR1ExecutionLoop.new_plan(db, brand_id)
+            params = {
+                "execution_plan_id": str(plan.id),
+                "task_type": "content_create",
+                "title": "双 run 同标题",
+            }
+            _, run_a = TestR1ExecutionLoop.new_run(
+                db, brand_id, action_type="create_task", action_params=dict(params)
+            )
+            _, run_b = TestR1ExecutionLoop.new_run(
+                db, brand_id, action_type="create_task", action_params=dict(params)
+            )
+            assert dispatcher.execute_run(db, run_a.id)["result"] == "succeeded"
+            assert dispatcher.execute_run(db, run_b.id)["result"] == "succeeded"
+            db.refresh(run_a)
+            db.refresh(run_b)
+
+            assert run_a.execution_task_id != run_b.execution_task_id, "不同 run 必须创建各自任务"
+            assert self._task_count(db, brand_id) == 2
+            task_a = db.get(GrowthExecutionTask, run_a.execution_task_id)
+            task_b = db.get(GrowthExecutionTask, run_b.execution_task_id)
+            assert task_a.external_reference == f"auto:{run_a.id}:task"
+            assert task_b.external_reference == f"auto:{run_b.id}:task"
+            assert task_a.title == task_b.title == "双 run 同标题"
+
+    def test_r2_06_business_key_dead_code_removed(self, client, env, admin):
+        """business_key 伪幂等死代码已移除（不保留看似有幂等但无恢复能力的代码）。"""
+        import inspect
+        from app.growth_automation import actions
+
+        source = inspect.getsource(actions)
+        assert "def business_key" not in source
+        assert "def _recover_created_task" in source
+        assert "external_reference" in source

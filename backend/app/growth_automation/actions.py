@@ -75,21 +75,6 @@ def action_idempotent_key(run: GrowthAutomationRun, action_type: str) -> str:
     return f"{run.id}:{action_type}:{run.retry_count}"
 
 
-def business_key(run: GrowthAutomationRun, action_type: str, params: dict[str, Any]) -> str:
-    """业务恢复键：不随重试轮次变化，用于恢复“业务已提交但回执丢失”的结果。
-
-    - create_task：run + 计划 + 任务标题（同一规则同一标题视为同一业务意图）
-    - create_task_group：run + 计划 + 模板决策类型
-    - 其余动作：run + 动作类型
-    """
-    plan_id = params.get("execution_plan_id") or ""
-    if action_type == "create_task":
-        return f"{run.id}:create_task:{plan_id}:{params.get('title', '')}"
-    if action_type == "create_task_group":
-        return f"{run.id}:create_task_group:{plan_id}:{params.get('decision_type', '')}"
-    return f"{run.id}:{action_type}"
-
-
 # ============================================================
 # 动作执行入口
 # ============================================================
@@ -228,13 +213,17 @@ def action_create_task(
 
     params 必须包含：execution_plan_id, task_type, title
     可选：description, priority, owner_user_id, due_at
+
+    幂等恢复：任务写入稳定的 `external_reference = "auto:{run.id}:task"`，
+    重试时按该专属引用找回原任务，绝不按标题猜测，避免与同标题既有任务混淆。
     """
     from app.growth_execution import service as m16_service
 
     plan_id = uuid.UUID(str(params["execution_plan_id"]))
     title = str(params.get("title") or "自动化任务")
+    ref = _task_ref(run)
 
-    recovered = _recover_created_task(db, run, plan_id, title)
+    recovered = _recover_created_task(db, run, plan_id, ref)
     if recovered is not None:
         logger.info("动作恢复：复用已创建任务 run=%s task=%s", run.id, recovered)
         _link_run(db, run, plan_id, [recovered])
@@ -247,6 +236,7 @@ def action_create_task(
         "title": title,
         "description": params.get("description", ""),
         "priority": params.get("priority", "medium"),
+        "external_reference": ref,
     }
     if params.get("owner_user_id"):
         payload["owner_user_id"] = str(params["owner_user_id"])
@@ -347,25 +337,27 @@ def _existing_task_refs(
     return {row.external_reference: str(row.id) for row in rows if row.external_reference}
 
 
+def _task_ref(run: GrowthAutomationRun) -> str:
+    """普通 create_task 的稳定业务标识：按运行实例专属，不随重试轮次变化。"""
+    return f"auto:{run.id}:task"
+
+
 def _recover_created_task(
-    db: Session, run: GrowthAutomationRun, plan_id: uuid.UUID, title: str
+    db: Session, run: GrowthAutomationRun, plan_id: uuid.UUID, ref: str
 ) -> str | None:
-    """create_task 恢复：先看运行实例已关联任务，再按计划内同标题任务找回。"""
+    """create_task 恢复：仅按当前运行实例专属 external_reference 查找。
+
+    不允许按标题/创建人猜测，避免把既有同标题任务误判为本次自动化创建的任务。
+    """
     from app.models.growth_execution import GrowthExecutionTask
 
-    if run.execution_task_id is not None:
-        return str(run.execution_task_id)
-
-    row = db.scalars(
-        select(GrowthExecutionTask)
-        .where(
+    row = db.scalar(
+        select(GrowthExecutionTask).where(
             GrowthExecutionTask.brand_id == run.brand_id,
             GrowthExecutionTask.execution_plan_id == plan_id,
-            GrowthExecutionTask.title == title[:300],
-            GrowthExecutionTask.created_by == "system",
+            GrowthExecutionTask.external_reference == ref,
         )
-        .order_by(GrowthExecutionTask.created_at.desc())
-    ).first()
+    )
     return str(row.id) if row is not None else None
 
 
