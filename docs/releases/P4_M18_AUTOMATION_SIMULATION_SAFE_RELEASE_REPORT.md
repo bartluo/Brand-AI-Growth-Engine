@@ -2,10 +2,11 @@
 
 - 项目：Brand AI Growth Engine
 - 阶段：P4-M18 Automation Rule Simulation & Safe Release
-- 状态：**已完成并推送，等待负责人基于远程仓库实际提交与 CI 结果进行阶段关闭**
+- 状态：**R1 定点修复已完成并推送，等待负责人基于远程仓库实际提交与 CI 结果进行阶段关闭**
 - 授权基线 SHA：`60be0a903725a00700e65b608290ba07e1e3f43f`（P4-M17 最终报告提交，master HEAD）
 - 功能提交 SHA：`a7e9d012baba9ac884d4a7f31783fb9b79ec273e`（提交 A，见第 10 节）
 - 报告提交 SHA：`6e00b01887173da92fde15edbf6c8217cb536ee0`（提交 B，见第 10 节；其后仅有一次报告 SHA 回填提交，代码不变）
+- R1 修复提交 SHA：见第 10 节「P4-M18-R1」条目；R1 详细说明见第 6A 节
 
 ---
 
@@ -42,7 +43,7 @@ M18 在 M17 之上**新增**仿真、风险检查、安全发布三层能力，�
 `backend/app/growth_automation/simulation.py` 提供只读仿真服务：
 - 输入：`brand_id`、`rule_id`、`rule_version`、`window_start`、`window_end`、`samples`（事件样本数组）。
 - 仿真必须使用**指定版本的规则快照**（`load_version_snapshot` 读取 `growth_automation_rule_versions` 固化的 `snapshot`），仿真期间绝不回退读取当前规则。
-- 逐样本检查：事件类型 → 生效窗口 → 结构化 `trigger_conditions` → 规则启用状态 → 暂停（global / brand / rule）→ 动作白名单 → 动作参数 schema → 前置条件。
+- 逐样本检查：事件类型 → 生效窗口 → 结构化 `trigger_conditions` → 规则生命周期状态（取数据库当前 `rule.status`，见第 6A 节 R1 修复）→ 暂停（global / brand / rule）→ 动作白名单 → 动作参数 schema → 前置条件。
 - 产出：`matched` / `reason_code` / `reason` / `checks` / `planned_action` / `expected_task_count`，以及汇总 `matched_count` / `unmatched_count` / `expected_action_count` / `expected_task_count` / `risk_level` / `risk_reasons`。
 - 未匹配给出明确原因码（`EVENT_TYPE_MISMATCH`、`PAYLOAD_EQUALS_MISMATCH`、`PRECONDITION_NOT_SATISFIED`、`ACTION_PARAMS_INVALID` 等）。
 - 安全边界（模块级硬约束）：不创建 `GrowthExecutionTask`、不修改 `GrowthExecutionPlan`、不创建 `GrowthAutomationRun`、不写真实动作回执、不发外部消息、不发布内容、不改预算、不扣款、不投放广告；**不调用任何真实动作执行器**（不 import `actions.execute_action`）；仿真记录独立存储。
@@ -129,7 +130,64 @@ M18 在 M17 之上**新增**仿真、风险检查、安全发布三层能力，�
 - 旧版本仿真不能作为新版本发布凭据（`latest_valid_simulation` 只取当前版本且 completed）。
 - 全局 / 品牌暂停优先级最高，任何发布都无法解除。
 
-未破坏 M17 规则生命周期（状态机保持 `draft/active/paused/disabled`，无新增状态），旧数据完全兼容（0035 迁移只新增表，不改既有表）。
+未破坏 M17 规则生命周期（状态机保持 `draft/active/paused/disabled`，无新增状态），旧数据完全兼容（0025 迁移只新增表，不改既有表）。
+
+---
+
+## 6A. P4-M18-R1 规则仿真生命周期状态判断修复
+
+### 6A.1 问题
+
+`simulation.simulate_sample()` 曾使用 `active_status = str(snapshot.get("status") or rule_status or "")`，使**历史规则版本快照中的 `status`** 优先于数据库当前 `rule.status`。规则状态属于当前生命周期状态，不应由历史快照决定；同时原实现要求 `status == "active"` 才继续判定，导致 `draft` 规则无法完成「draft → 仿真 → 风险检查 → 人工发布」链路。
+
+### 6A.2 修复
+
+- **配置快照与生命周期状态分离**：`trigger_conditions`、`action_type`、`action_params`、`precondition`、生效窗口等配置继续取自指定版本固化快照；当前生命周期状态一律取数据库 `rule.status`，历史快照中的 `status` 仅作为历史记录随 `checks.rule_status.snapshot_status` 展示，不参与判定。未修改任何历史版本快照数据。
+- **新增 `_lifecycle_state()`**：`active` → `mode=active`（当前可执行）；`draft` → `mode=candidate`（候选仿真，条件满足但当前不可执行，发布后预计触发）；`paused` / `disabled` → `mode=blocked`（不显示为正常可执行）。
+- **draft 候选仿真语义**：使用指定版本配置评估事件条件、动作白名单、参数、前置条件与预计动作；样本判定为 `matched=false` + `reason_code=CANDIDATE_ONLY`，明确「条件匹配但当前不会执行」；`expected_task_count=0`、`projected_task_count` 给出发布后预计任务数；不创建运行实例、任务或回执。
+- **结果字段区分**：每条样本 `checks.rule_status` 含 `status`（当前状态）、`snapshot_status`（历史快照值）、`status_source="rule.status"`、`mode`、`executable_now`、`expected_after_publish`；仿真汇总新增 `lifecycle_mode` / `lifecycle_status` / `candidate_matched_count` / `projected_task_count` / `executable_now` / `candidate_only` / `lifecycle_note`。明确区分「条件是否匹配」「当前是否允许执行」「发布后是否预计触发」。
+- **M17 真实执行语义不变**：`matching.match_rules()` 仍以 SQL 过滤 `status == "active"`，`draft` 永不进入真实执行；未修改 `dispatcher.py`、事件匹配与动作执行安全边界；暂停优先级仍为 global > brand > rule。
+
+### 6A.3 迁移
+
+新增 `backend/alembic/versions/0026_growth_automation_simulation_lifecycle.py`（revision `0026`，down_revision `0025`），仅给 `growth_automation_simulations` 增加 `lifecycle_mode`、`lifecycle_status`、`candidate_matched_count`、`projected_task_count` 四列并按规则当前状态回填历史记录；`downgrade` 完整回滚。不改动 M17 任何既有表结构。
+
+### 6A.4 前端
+
+`GrowthAutomationPanel.tsx` 仿真列表新增「规则状态（候选）」「候选命中」列，仿真详情新增规则状态、当前可执行、候选命中、发布后预计任务、生命周期说明与候选仿真警示；仿真完成提示对候选模式给出「规则未发布，当前不会真实执行」说明；新增 `CANDIDATE_ONLY` 原因码中文标签。
+
+### 6A.5 R1 专项测试
+
+`backend/tests/test_p4_m18_automation_simulation.py::TestR1Lifecycle`，13 项，全部基于真实数据库读写：
+
+| 编号 | 用例 | 覆盖点 |
+| --- | --- | --- |
+| r1_01 | draft 候选仿真 | 候选模式、`CANDIDATE_ONLY`、候选命中与发布后预计任务 |
+| r1_02 | draft 不创建运行实例 | 真实 DB 计数前后一致（runs / receipts / events） |
+| r1_03 | draft 不创建执行任务 | 真实 DB 任务数与 `external_reference` 校验 |
+| r1_04 | draft 可通过发布前验证 | `evaluate_release.can_release=true` 并人工发布 draft→active |
+| r1_05 | 版本变化后旧仿真失效 | `SIMULATION_REQUIRED`、旧仿真发布被拒 |
+| r1_06 | active 仿真 | `mode=active`、当前可执行、预计任务 1 |
+| r1_07 | active→paused | 反映暂停、`RULE_NOT_ACTIVE` |
+| r1_08 | active→disabled | 反映禁用、`RULE_NOT_ACTIVE` |
+| r1_09 | 旧快照 status 不覆盖当前状态 | v1 快照 `status=active` 而规则已 paused，仿真仍判暂停 |
+| r1_10 | 全局暂停阻止执行 | 仿真 `GLOBALLY_PAUSED`，真实运行实例为 0 |
+| r1_11 | draft 不能触发真实执行 | `match_rules` 不含 draft 规则，运行实例为 0 |
+| r1_12 | draft + 规则暂停 | 暂停优先于候选仿真，`RULE_PAUSED` |
+| r1_13 | M17 真实执行仅取 active | draft 被排除、active 被命中 |
+
+前端新增 1 项 Vitest 用例（draft 候选仿真展示候选标记、候选命中、发布后预计任务与当前不可执行）。
+
+### 6A.6 R1 验证结果
+
+| 验证项 | 结果 |
+| --- | --- |
+| M18 专项（40 + 13） | 53 passed |
+| M17 回归 | 54 passed |
+| 后端全量 | 949 passed, 0 failed, 0 error, 3 skipped |
+| Alembic 单 head | `0026` 唯一 |
+| `downgrade 0025` → `upgrade head` 往返 | 成功 |
+| 前端 tsc / Vitest / next build | 本地未执行（无 Node.js），由 CI `Frontend Checks` 验证 |
 
 ---
 
@@ -197,8 +255,9 @@ M18 在 M17 之上**新增**仿真、风险检查、安全发布三层能力，�
 | 前端修复（C） | `64c32dfc7ec66620856ac0d1202688ed1f3edc03` `fix(P4-M18): resolve TS2322 boolean-null on release button disabled`：修复发布按钮 `disabled` 条件返回 `null` 的 TS2322 |
 | 前端修复（D） | `e049f5bf21ec3d2efee124612ba0bf2d663e2ae5` `fix(P4-M18): 修正前端 M18 测试 mock 路由顺序并对可选字段做空值保护`：修正测试 mock 中 `/rules` 通配分支抢先匹配 M18 子路由的问题；渲染区与列表赋值对可选字段做空数组兜底 |
 | 前端修复（E） | `a24fabdb9121ca89f16fda23b91429bf6b37da4a` `fix(P4-M18): 发布成功后静默重校验，避免覆盖发布成功提示`：发布成功后重校验改为静默模式，成功提示不再被清空 |
+| R1 修复（F） | `242f3c4c04d77553b47fcfb9328080f578d6ff42` `fix(P4-M18-R1): 规则生命周期状态改取当前 rule.status，draft 支持只读候选仿真`：分离配置快照与生命周期状态、draft 候选仿真语义、暂停/禁用准确反映、迁移 0026、13 项 R1 测试与 1 项前端用例 |
 
-最终 master HEAD：`a24fabdb9121ca89f16fda23b91429bf6b37da4a`（提交 E，代码最终状态，CI Run `49812748327` 全绿）。
+最终 master HEAD：`242f3c4c04d77553b47fcfb9328080f578d6ff42`（提交 F，R1 代码最终状态，CI Run `49820889262` 全绿）；其后仅有本报告的 R1 回填文档提交，代码与 `242f3c4` 一致。
 
 CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvector)`、`Frontend Checks (tsc + Vitest + Next build)`。
 
@@ -208,7 +267,7 @@ CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvec
 
 ### 后端 M18 专项（`backend/tests/test_p4_m18_automation_simulation.py`）
 
-40 项，全部基于真实数据库读写，不使用 Mock 代替业务成功判定：
+53 项（M18 原 40 项 + R1 生命周期 13 项），全部基于真实数据库读写，不使用 Mock 代替业务成功判定：
 
 - **仿真（sim_01–sim_11）**：正常匹配 / 不匹配 / 事件类型不匹配 / 结构化条件不匹配 / 前置条件不满足 / 版本快照一致性 / 规则更新后旧仿真不变 / 仿真失败记录 / 不创建真实任务 / 不创建运行实例 / 不产生真实动作回执（真实 DB 计数前后对比验证零副作用）。
 - **风险检查（risk_01–risk_10）**：非法动作类型 / 缺少必要参数 / 过宽匹配条件 / 高频触发 / 高风险与严重风险分级 / 暂停状态识别 / 近期失败识别。
@@ -255,6 +314,15 @@ CI 结果：Run `49812748327` 中 `Frontend Checks` 全绿，`growth-automation.
 - `frontend/src/app/growth-automation/GrowthAutomationPanel.tsx` — 仿真 / 风险 / 发布工作台
 - `frontend/src/app/growth-automation/__tests__/growth-automation.page.test.tsx` — M18 前端用例
 
+**P4-M18-R1 新增 / 修改**
+- 新增 `backend/alembic/versions/0026_growth_automation_simulation_lifecycle.py` — 迁移 0026（仿真生命周期四列 + 历史回填）
+- 修改 `backend/app/growth_automation/simulation.py` — 生命周期状态改取数据库当前 `rule.status`，新增 `_lifecycle_state()` 与 draft 候选仿真分支
+- 修改 `backend/app/growth_automation/rulespec.py` — 新增 `REASON_CANDIDATE_ONLY` 原因码与标签
+- 修改 `backend/app/models/growth_automation.py` — `GrowthAutomationSimulation` 新增 `lifecycle_mode` / `lifecycle_status` / `candidate_matched_count` / `projected_task_count`
+- 修改 `backend/tests/test_p4_m18_automation_simulation.py` — 新增 `TestR1Lifecycle` 13 项
+- 修改 `frontend/src/app/growth-automation/GrowthAutomationPanel.tsx` — 仿真列表与详情展示生命周期状态、候选命中、发布后预计任务
+- 修改 `frontend/src/app/growth-automation/__tests__/growth-automation.page.test.tsx` — 新增 draft 候选仿真用例
+
 ---
 
 ## 13. CI Run ID 与三个 Job 结果
@@ -267,6 +335,13 @@ CI 结果：Run `49812748327` 中 `Frontend Checks` 全绿，`growth-automation.
 - `Database Migrations (Alembic + pgvector)`：✅ success（单 head 断言、全新库 upgrade head、重复 upgrade 幂等、downgrade base、再 upgrade head、最终 revision 全部通过）
 - `Frontend Checks (tsc + Vitest + Next build)`：✅ success（TypeScript 类型检查、Vitest 490 项、Next.js 生产构建全部通过）
 
+### R1 修复的 CI 结果
+
+- CI Run ID：`49820889262`（对应 master HEAD `242f3c4c04d77553b47fcfb9328080f578d6ff42`，整体结论 `success`）
+- `Backend Tests (pytest)`：✅ success（全量 pytest + JUnit 报告上传）
+- `Database Migrations (Alembic + pgvector)`：✅ success（单 head 断言 `0026`、全新库 upgrade、重复 upgrade 幂等、downgrade base、再 upgrade、最终 revision 全部通过）
+- `Frontend Checks (tsc + Vitest + Next build)`：✅ success（tsc 通过、Vitest 含新增「draft 候选仿真」用例通过、Next.js 生产构建通过）
+
 ### CI 修复过程（如实记录，不隐藏失败）
 
 | Run ID | 提交 | 结果 | 失败原因与修复 |
@@ -275,6 +350,7 @@ CI 结果：Run `49812748327` 中 `Frontend Checks` 全绿，`growth-automation.
 | `49809008606` | `64c32df` | Frontend Checks 失败 | Vitest 4 项失败，`Cannot read properties of undefined (reading 'length')`。根因：测试 mock 中 `/rules` 通配分支排在 M18 子路由之前，`simulate`/`risk-check`/`validate-release`/`release-history` 被误匹配返回规则列表。修复 mock 路由顺序 + 渲染区可选字段空值兜底（提交 D） |
 | `49811523674` | `e049f5b` | Frontend Checks 失败（1 项） | 仅剩「人工授权发布」用例：发布成功后调用 `runReleaseValidation()` 触发 `resetFeedback()` 清空消息，覆盖「发布成功」提示。修复为重校验静默模式（提交 E） |
 | `49812748327` | `a24fabd` | **三 Job 全绿** | 最终通过 |
+| `49820889262` | `242f3c4` | **三 Job 全绿** | R1 修复通过（含迁移 0026 与候选仿真前端用例） |
 
 ---
 
