@@ -941,23 +941,25 @@ export default function GrowthAutomationPanel() {
     }
   }
 
-  async function runReleaseValidation() {
+  async function runReleaseValidation(silent = false) {
     if (!brandId || !releaseForm.rule_id) return;
-    resetFeedback();
-    setActionBusy(true);
+    if (!silent) resetFeedback();
+    if (!silent) setActionBusy(true);
     try {
       const result = await apiFetch<ReleaseEvaluation>(
         `/api/v1/growth-automation/rules/${releaseForm.rule_id}/validate-release`,
         { method: "POST" },
       );
       setReleaseEval(result);
-      setMessage(result.can_release ? "满足发布条件，可进行人工授权发布" : "当前不满足发布条件");
+      if (!silent) {
+        setMessage(result.can_release ? "满足发布条件，可进行人工授权发布" : "当前不满足发布条件");
+      }
       await loadReleases();
     } catch (err) {
       if (isForbidden(err)) setForbidden(true);
       else setError(errorMessage(err));
     } finally {
-      setActionBusy(false);
+      if (!silent) setActionBusy(false);
     }
   }
 
@@ -978,10 +980,11 @@ export default function GrowthAutomationPanel() {
           }),
         },
       );
-      setMessage(`发布成功：v${result.rule_version} ${result.from_status} → ${result.to_status}`);
+      const successMessage = `发布成功：v${result.rule_version} ${result.from_status} → ${result.to_status}`;
       setReleaseForm((prev) => ({ ...prev, authorization_note: "", simulation_id: "" }));
       await Promise.all([loadReleases(), loadRules(), loadOverview(), loadSimulations()]);
-      await runReleaseValidation();
+      await runReleaseValidation(true);
+      setMessage(successMessage);
     } catch (err) {
       if (isForbidden(err)) setForbidden(true);
       else setError(errorMessage(err));
