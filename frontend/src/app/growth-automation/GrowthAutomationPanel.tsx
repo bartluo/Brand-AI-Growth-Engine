@@ -434,8 +434,9 @@ export default function GrowthAutomationPanel() {
     }
   }
 
-  async function openRuleDetail(ruleId: string) {
-    resetFeedback();
+  // keepFeedback：更新后刷新详情时保留"新版本已生成"提示，避免覆盖成功反馈
+  async function openRuleDetail(ruleId: string, keepFeedback = false) {
+    if (!keepFeedback) resetFeedback();
     setLoading(true);
     try {
       const detail = await apiFetch<RuleRow>(`/api/v1/growth-automation/rules/${ruleId}`);
@@ -481,7 +482,7 @@ export default function GrowthAutomationPanel() {
         body: JSON.stringify(body),
       });
       setMessage(`规则已更新，新版本 v${updated.current_version}（历史版本保留）`);
-      await openRuleDetail(selectedRule.id);
+      await openRuleDetail(selectedRule.id, true);
       await loadRules();
     } catch (err) {
       setError(errorMessage(err));
@@ -501,7 +502,7 @@ export default function GrowthAutomationPanel() {
       });
       setMessage(`规则「${rule.name}」已切换为 ${labels.rule_status[nextStatus] ?? nextStatus}`);
       await Promise.all([loadRules(), loadOverview()]);
-      if (selectedRule && selectedRule.id === rule.id) await openRuleDetail(rule.id);
+      if (selectedRule && selectedRule.id === rule.id) await openRuleDetail(rule.id, true);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
