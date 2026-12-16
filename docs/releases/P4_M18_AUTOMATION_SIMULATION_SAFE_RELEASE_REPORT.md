@@ -5,7 +5,7 @@
 - 状态：**已完成并推送，等待负责人基于远程仓库实际提交与 CI 结果进行阶段关闭**
 - 授权基线 SHA：`60be0a903725a00700e65b608290ba07e1e3f43f`（P4-M17 最终报告提交，master HEAD）
 - 功能提交 SHA：`a7e9d012baba9ac884d4a7f31783fb9b79ec273e`（提交 A，见第 10 节）
-- 报告提交 SHA：`__REPORT_COMMIT__`（提交 B，见第 10 节）
+- 报告提交 SHA：`__REPORT_COMMIT__`（提交 B，见第 10 节；最终 master HEAD 见第 10 节）
 
 ---
 
@@ -194,6 +194,11 @@ M18 在 M17 之上**新增**仿真、风险检查、安全发布三层能力，�
 | 授权基线 | `60be0a903725a00700e65b608290ba07e1e3f43f`（P4-M17 最终报告提交，master HEAD） |
 | 功能提交（A） | `a7e9d012baba9ac884d4a7f31783fb9b79ec273e` `feat(P4-M18): automation rule simulation & safe release`：统一匹配口径 rulespec、只读仿真服务、仿真/结果/发布数据模型与迁移 0025、静态风险检查、人工授权安全发布流程、7 个 API 端点、前端仿真/风险/发布工作台、M18 专项测试 40 项 |
 | 报告提交（B） | `__REPORT_COMMIT__` 本交付报告 |
+| 前端修复（C） | `64c32dfc7ec66620856ac0d1202688ed1f3edc03` `fix(P4-M18): resolve TS2322 boolean-null on release button disabled`：修复发布按钮 `disabled` 条件返回 `null` 的 TS2322 |
+| 前端修复（D） | `e049f5bf21ec3d2efee124612ba0bf2d663e2ae5` `fix(P4-M18): 修正前端 M18 测试 mock 路由顺序并对可选字段做空值保护`：修正测试 mock 中 `/rules` 通配分支抢先匹配 M18 子路由的问题；渲染区与列表赋值对可选字段做空数组兜底 |
+| 前端修复（E） | `a24fabdb9121ca89f16fda23b91429bf6b37da4a` `fix(P4-M18): 发布成功后静默重校验，避免覆盖发布成功提示`：发布成功后重校验改为静默模式，成功提示不再被清空 |
+
+最终 master HEAD：`a24fabdb9121ca89f16fda23b91429bf6b37da4a`（提交 E，CI 全绿）。
 
 CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvector)`、`Frontend Checks (tsc + Vitest + Next build)`。
 
@@ -227,6 +232,8 @@ CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvec
 
 本机无 Node.js 运行环境，`tsc --noEmit`、Vitest、`next build` **未在本地执行**，由 CI 的 `Frontend Checks` Job 完成验证。前端 Vitest 已新增 M18 用例（仿真执行与结果、仿真详情、风险检查展示、发布前校验、人工授权发布、只读角色权限控制、API 403 与异常处理）。
 
+CI 结果：Run `49812748327` 中 `Frontend Checks` 全绿，`growth-automation.page.test.tsx` 18 项全部通过，前端 Vitest 全量 490 项通过，Next.js 生产构建通过。M18 新增 7 项用例：仿真执行与展示、仿真详情明细、风险检查展示、发布前校验、人工授权发布、只读角色无发布入口、仿真接口 403 提示。
+
 ---
 
 ## 12. 新增 / 修改文件
@@ -254,16 +261,25 @@ CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvec
 
 > 推送 master 后由 GitHub Actions 自动触发。最终结果以仓库 Actions 页面为准。
 
-- CI Run ID：`__CI_RUN_ID__`
-- `Backend Tests (pytest)`：`__CI_BACKEND__`
-- `Database Migrations (Alembic + pgvector)`：`__CI_MIGRATIONS__`
-- `Frontend Checks (tsc + Vitest + Next build)`：`__CI_FRONTEND__`
+- CI Run ID：`49812748327`（对应 master HEAD `a24fabdb9121ca89f16fda23b91429bf6b37da4a`，整体结论 `success`）
+- `Backend Tests (pytest)`：✅ success（Job ID `153469553273` 对应本 Run；pytest 全量 `933 passed, 3 skipped`）
+- `Database Migrations (Alembic + pgvector)`：✅ success（单 head 断言、全新库 upgrade head、重复 upgrade 幂等、downgrade base、再 upgrade head、最终 revision 全部通过）
+- `Frontend Checks (tsc + Vitest + Next build)`：✅ success（TypeScript 类型检查、Vitest 490 项、Next.js 生产构建全部通过）
+
+### CI 修复过程（如实记录，不隐藏失败）
+
+| Run ID | 提交 | 结果 | 失败原因与修复 |
+| --- | --- | --- | --- |
+| `49807431644` | `be9c7cd` | Frontend Checks 失败 | TS2322：发布按钮 `disabled` 表达式在 `releaseEval` 为 `null` 时返回 `null`。修复为 `releaseEval !== null && !releaseEval.can_release`（提交 C） |
+| `49809008606` | `64c32df` | Frontend Checks 失败 | Vitest 4 项失败，`Cannot read properties of undefined (reading 'length')`。根因：测试 mock 中 `/rules` 通配分支排在 M18 子路由之前，`simulate`/`risk-check`/`validate-release`/`release-history` 被误匹配返回规则列表。修复 mock 路由顺序 + 渲染区可选字段空值兜底（提交 D） |
+| `49811523674` | `e049f5b` | Frontend Checks 失败（1 项） | 仅剩「人工授权发布」用例：发布成功后调用 `runReleaseValidation()` 触发 `resetFeedback()` 清空消息，覆盖「发布成功」提示。修复为重校验静默模式（提交 E） |
+| `49812748327` | `a24fabd` | **三 Job 全绿** | 最终通过 |
 
 ---
 
 ## 14. 已知未验证事项
 
-1. **前端构建 / 测试**：本机无 Node.js，`tsc`、Vitest、`next build` 未本地执行，依赖 CI `Frontend Checks` Job 验证。这是 NOT_VERIFIED，不是 PASS。
+1. **前端本地验证**：本机无 Node.js，`tsc`、Vitest、`next build` 未在本地执行。CI `Frontend Checks` 已在 Run `49812748327` 全绿（tsc 通过、Vitest 490 项通过、Next.js 生产构建通过），但「本地未执行」这一事实仍属 NOT_VERIFIED，不得写成「本地 PASS」。
 2. **前端交互在真实浏览器端到端验证**：未做浏览器自动化验证，仅通过 Vitest 组件测试覆盖主要交互逻辑。
 3. **仿真时间范围采集真实事件**：仿真支持从事件 Outbox 按品牌 + 事件类型 + 时间窗采集真实样本（上限 100 条），在无历史事件的新品牌上会返回 0 样本，属正常行为。
 4. **发布后通知 / 审计日志外部渠道**：发布记录写入 `growth_automation_rule_releases` 表，未额外发送外部消息（符合安全边界，不自动发消息）。
