@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
   forbidden: false,
   failOverview: false,
   brands: [{ id: "brand-1", name: "测试品牌" }],
+  simulations: null as Array<Record<string, unknown>> | null,
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -73,9 +74,11 @@ vi.mock("@/lib/api", () => ({
       return { items: [pauseRow()], total: 1 };
     }
     if (/\/api\/v1\/growth-automation\/simulations\/sim-1$/.test(url)) {
+      if (state.simulations && state.simulations[0]) return state.simulations[0];
       return simulationRow({ simulation_status: "completed", matched_count: 1, results: [simulationResult()] });
     }
     if (url.includes("/api/v1/growth-automation/simulations")) {
+      if (state.simulations) return { items: state.simulations, total: state.simulations.length };
       return { items: [simulationRow({ simulation_status: "completed", matched_count: 1 })], total: 1 };
     }
     return {};
@@ -298,6 +301,13 @@ function simulationRow(overrides: Record<string, unknown> = {}) {
     unmatched_count: 0,
     expected_action_count: 1,
     expected_task_count: 1,
+    lifecycle_mode: "active",
+    lifecycle_status: "active",
+    candidate_matched_count: 0,
+    projected_task_count: 1,
+    executable_now: true,
+    candidate_only: false,
+    lifecycle_note: "规则处于启用状态，条件匹配即当前可执行。",
     risk_level: "low",
     risk_reasons: [],
     started_at: "2026-12-16T01:00:00+00:00",
@@ -387,6 +397,7 @@ beforeEach(() => {
   state.calls.length = 0;
   state.forbidden = false;
   state.failOverview = false;
+  state.simulations = null;
   vi.stubGlobal("fetch", vi.fn(async () => makeResponse(200, {})));
   loginAs("brand_manager");
 });
@@ -620,6 +631,46 @@ describe("P4-M17 增长执行自动化工作台", () => {
       expect(state.calls.some((call) => call.url === "/api/v1/growth-automation/simulations/sim-1")).toBe(true),
     );
     expect(await screen.findByText(/仿真详情（v1）/)).toBeTruthy();
+  });
+
+  it("draft 候选仿真展示候选标记、候选命中与发布后预计任务", async () => {
+    state.simulations = [
+      simulationRow({
+        matched_count: 0,
+        unmatched_count: 1,
+        expected_task_count: 0,
+        lifecycle_mode: "candidate",
+        lifecycle_status: "draft",
+        candidate_matched_count: 1,
+        projected_task_count: 1,
+        executable_now: false,
+        candidate_only: true,
+        lifecycle_note: "候选仿真：draft 规则尚未发布，条件匹配只代表发布后预计触发，当前不会真实执行。",
+        results: [
+          {
+            ...simulationResult(),
+            matched: false,
+            reason_code: "CANDIDATE_ONLY",
+            reason: "候选规则仿真：条件满足，但规则未启用，发布后才会真实执行",
+            expected_task_count: 0,
+          },
+        ],
+      }),
+    ];
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则仿真"));
+
+    await waitFor(() => expect(screen.getByText("查看详情")).toBeTruthy());
+    expect(screen.getByText("draft（候选）")).toBeTruthy();
+
+    fireEvent.click(screen.getByText("查看详情"));
+    await waitFor(() =>
+      expect(state.calls.some((call) => call.url === "/api/v1/growth-automation/simulations/sim-1")).toBe(true),
+    );
+    expect(await screen.findByText("候选命中：1")).toBeTruthy();
+    expect(screen.getByText("发布后预计任务：1")).toBeTruthy();
+    expect(screen.getByText("当前可执行：否")).toBeTruthy();
+    expect(screen.getByText(/候选仿真：规则尚未发布/)).toBeTruthy();
   });
 
   it("风险检查页展示风险等级、原因与修复建议", async () => {

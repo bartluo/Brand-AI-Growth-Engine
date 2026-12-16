@@ -152,6 +152,36 @@ def _dependency_ids_from_sample(sample: rulespec.EventSample) -> list[uuid.UUID]
 # 单条样本推演
 # ============================================================
 
+def _lifecycle_state(current_status: str) -> dict[str, Any]:
+    """把当前规则状态映射为仿真语义。
+
+    - active：按正常执行条件仿真，当前即可执行；
+    - draft：待发布候选规则，允许只读候选仿真，但当前不可执行，
+      发布后才会真实触发（candidate_only=True）；
+    - paused / disabled：规则未启用，不得显示为正常可执行。
+    """
+    if current_status == "active":
+        return {
+            "mode": "active",
+            "candidate_only": False,
+            "executable_now": True,
+            "expected_after_publish": True,
+        }
+    if current_status == "draft":
+        return {
+            "mode": "candidate",
+            "candidate_only": True,
+            "executable_now": False,
+            "expected_after_publish": True,
+        }
+    return {
+        "mode": "blocked",
+        "candidate_only": False,
+        "executable_now": False,
+        "expected_after_publish": current_status != "disabled",
+    }
+
+
 def simulate_sample(
     db: Session,
     snapshot: dict[str, Any],
@@ -204,16 +234,28 @@ def simulate_sample(
     if not condition_outcome.matched:
         return _result(sample, checks, condition_outcome)
 
-    # 4. 规则启用状态与暂停状态（优先级：global > brand > rule）
-    active_status = str(snapshot.get("status") or rule_status or "")
+    # 4. 规则当前生命周期状态与暂停状态（优先级：global > brand > rule）
+    # 状态属于当前生命周期，必须取数据库最新 rule.status；
+    # 历史版本快照中的 status 是固化时的历史值，绝不参与判定。
+    current_status = str(rule_status or "")
+    lifecycle = _lifecycle_state(current_status)
     checks["rule_status"] = {
-        "status": active_status,
-        "passed": active_status == "active",
+        "status": current_status,
+        "snapshot_status": snapshot.get("status"),
+        "status_source": "rule.status",
+        "mode": lifecycle["mode"],
+        "candidate_only": lifecycle["candidate_only"],
+        "executable_now": lifecycle["executable_now"],
+        "expected_after_publish": lifecycle["expected_after_publish"],
+        "passed": lifecycle["mode"] != "blocked",
     }
-    if active_status != "active":
+    if lifecycle["mode"] == "blocked":
         return _result(
             sample, checks,
-            rulespec.unmatched(rulespec.REASON_RULE_NOT_ACTIVE, {"status": active_status}),
+            rulespec.unmatched(
+                rulespec.REASON_RULE_NOT_ACTIVE,
+                {"status": current_status, "mode": lifecycle["mode"]},
+            ),
         )
 
     checks["pause"] = {"flags": pause, "passed": not any(
@@ -263,6 +305,21 @@ def simulate_sample(
 
     # 7. 预计执行结果（纯推演，绝不调用动作执行器）
     planned = _planned_action(action_type, action_params, sample)
+    if lifecycle["candidate_only"]:
+        # draft 候选仿真：条件匹配、预计动作成立，但当前不会真实执行
+        return _result(
+            sample,
+            checks,
+            rulespec.unmatched(
+                rulespec.REASON_CANDIDATE_ONLY,
+                {
+                    "status": current_status,
+                    "expected_task_count": planned["expected_task_count"],
+                },
+            ),
+            planned=planned,
+            expected_task_count=0,
+        )
     return _result(
         sample,
         checks,
@@ -401,13 +458,28 @@ def run_simulation(
         samples = parse_samples(raw_samples)
         pause = rulespec.pause_flags(db, rule.brand_id, rule.id)
         pause_snapshot = pause
+        # 生命周期状态一律取数据库当前值，不取历史版本快照中的 status
+        current_status = str(rule.status or "")
+        lifecycle = _lifecycle_state(current_status)
 
         results: list[dict[str, Any]] = []
         for sample in samples:
-            results.append(simulate_sample(db, snapshot, sample, pause, rule.status))
+            results.append(simulate_sample(db, snapshot, sample, pause, current_status))
 
         matched = [r for r in results if r["matched"]]
+        candidate = [
+            r for r in results
+            if not r["matched"] and r["reason_code"] == rulespec.REASON_CANDIDATE_ONLY
+        ]
         expected_tasks = sum(int(r["expected_task_count"] or 0) for r in matched)
+        projected_tasks = expected_tasks + sum(
+            int((r["planned_action"] or {}).get("expected_task_count") or 0)
+            for r in candidate
+        )
+        sim.lifecycle_mode = lifecycle["mode"]
+        sim.lifecycle_status = current_status
+        sim.candidate_matched_count = len(candidate)
+        sim.projected_task_count = projected_tasks
 
         window_hours = 0.0
         if window_start and window_end:
@@ -523,6 +595,16 @@ def _collect_samples(
 # 查询与序列化
 # ============================================================
 
+def _lifecycle_note(mode: str, status: str) -> str:
+    if mode == "active":
+        return "规则处于启用状态，条件匹配即当前可执行。"
+    if mode == "candidate":
+        return "候选仿真：draft 规则尚未发布，条件匹配只代表发布后预计触发，当前不会真实执行。"
+    if status == "paused":
+        return "规则处于暂停状态，当前不可执行；解除暂停前仿真结果不代表真实触发。"
+    return "规则处于禁用状态，当前不可执行；启用前仿真结果不代表真实触发。"
+
+
 def serialize_simulation(
     db: Session, sim: GrowthAutomationSimulation, include_results: bool = False
 ) -> dict[str, Any]:
@@ -540,6 +622,13 @@ def serialize_simulation(
         "unmatched_count": sim.unmatched_count,
         "expected_action_count": sim.expected_action_count,
         "expected_task_count": sim.expected_task_count,
+        "lifecycle_mode": sim.lifecycle_mode,
+        "lifecycle_status": sim.lifecycle_status,
+        "candidate_matched_count": sim.candidate_matched_count,
+        "projected_task_count": sim.projected_task_count,
+        "executable_now": sim.lifecycle_mode == "active",
+        "candidate_only": sim.lifecycle_mode == "candidate",
+        "lifecycle_note": _lifecycle_note(sim.lifecycle_mode, sim.lifecycle_status),
         "risk_level": sim.risk_level,
         "risk_reasons": sim.risk_reasons or [],
         "started_at": sim.started_at.isoformat() if sim.started_at else None,

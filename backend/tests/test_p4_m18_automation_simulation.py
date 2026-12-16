@@ -1229,3 +1229,350 @@ class TestApi:
         assert paths.count("/api/v1/growth-automation/simulations") == 1
         assert paths.count("/api/v1/growth-automation/rules/{rule_id}/publish") == 1
         assert paths.count("/api/v1/growth-automation/rules/{rule_id}/simulate") == 1
+
+
+# ============================================================
+# P4-M18-R1：规则生命周期状态与历史版本快照解耦
+# 所有断言基于真实数据库读写，不使用 Mock 代替业务成功判定。
+# ============================================================
+
+def set_rule_status(rule_id: uuid.UUID, status: str) -> None:
+    """直接更新数据库中的当前规则状态（模拟人工启用 / 暂停 / 禁用）。"""
+    with SessionLocal() as db:
+        rule = db.get(GrowthAutomationRule, rule_id)
+        rule.status = status
+        db.commit()
+
+
+def make_pause(scope: str, scope_id: uuid.UUID | None, reason: str) -> uuid.UUID:
+    with SessionLocal() as db:
+        pause = GrowthAutomationPause(
+            scope=scope, scope_id=scope_id, reason=reason, paused_by="test"
+        )
+        db.add(pause)
+        db.commit()
+        db.refresh(pause)
+        return pause.id
+
+
+def remove_pause(pause_id: uuid.UUID) -> None:
+    with SessionLocal() as db:
+        row = db.get(GrowthAutomationPause, pause_id)
+        if row is not None:
+            db.delete(row)
+            db.commit()
+
+
+class TestR1Lifecycle:
+    """R1：生命周期状态取数据库当前值；draft 允许只读候选仿真。"""
+
+    def test_r1_01_draft_candidate_simulation(self, admin, env):
+        """draft 规则可以执行候选仿真，并正确展示匹配结果。"""
+        from app.growth_automation import simulation
+
+        brand_id = create_brand(env, admin[0], "R1 候选仿真品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(
+                db, brand_id, status="draft",
+                action_params={"execution_plan_id": str(plan_id), "title": "候选任务"},
+            )
+            result = simulation.run_simulation(
+                db, SysAuth(), rule.id, {"samples": [sample()]},
+            )
+            assert result["simulation_status"] == "completed"
+            assert result["lifecycle_status"] == "draft"
+            assert result["lifecycle_mode"] == "candidate"
+            assert result["candidate_only"] is True
+            assert result["executable_now"] is False
+            assert result["matched_count"] == 0
+            assert result["candidate_matched_count"] == 1
+            assert result["expected_task_count"] == 0
+            assert result["projected_task_count"] == 1
+            row = result["results"][0]
+            assert row["matched"] is False
+            assert row["reason_code"] == "CANDIDATE_ONLY"
+            assert row["checks"]["rule_status"]["mode"] == "candidate"
+            assert row["checks"]["rule_status"]["executable_now"] is False
+            assert row["checks"]["rule_status"]["expected_after_publish"] is True
+            assert row["planned_action"]["action_type"] == "create_task"
+            assert row["planned_action"]["side_effects"] == "none (simulation only)"
+
+    def test_r1_02_draft_simulation_no_real_run(self, admin, env):
+        """draft 候选仿真不创建真实 GrowthAutomationRun。"""
+        from app.growth_automation import simulation
+
+        brand_id = create_brand(env, admin[0], "R1 候选无运行品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(
+                db, brand_id, status="draft",
+                action_params={"execution_plan_id": str(plan_id)},
+            )
+            before = side_effect_counts(brand_id)
+            result = simulation.run_simulation(
+                db, SysAuth(), rule.id, {"samples": [sample(), sample()]},
+            )
+            assert result["candidate_matched_count"] == 2
+        after = side_effect_counts(brand_id)
+        assert after["runs"] == before["runs"] == 0
+        assert after["receipts"] == before["receipts"] == 0
+        assert after["events"] == before["events"] == 0
+
+    def test_r1_03_draft_simulation_no_task(self, admin, env):
+        """draft 候选仿真不创建 GrowthExecutionTask。"""
+        from app.growth_automation import simulation
+
+        brand_id = create_brand(env, admin[0], "R1 候选无任务品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(
+                db, brand_id, status="draft",
+                action_params={"execution_plan_id": str(plan_id)},
+            )
+            before = side_effect_counts(brand_id)
+            simulation.run_simulation(db, SysAuth(), rule.id, {"samples": [sample()]})
+        after = side_effect_counts(brand_id)
+        assert after["tasks"] == before["tasks"]
+        with SessionLocal() as db:
+            created = db.scalar(
+                select(func.count()).select_from(GrowthExecutionTask).where(
+                    GrowthExecutionTask.brand_id == brand_id,
+                    GrowthExecutionTask.external_reference.isnot(None),
+                )
+            )
+            assert int(created or 0) == 0
+
+    def test_r1_04_draft_passes_release_validation(self, admin, env):
+        """draft 仿真成功后可以通过发布前验证，并可人工发布为 active。"""
+        from app.growth_automation import release, simulation
+
+        brand_id = create_brand(env, admin[0], "R1 候选发布品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(
+                db, brand_id, status="draft",
+                precondition={"type": "all_tasks_completed", "execution_plan_id": str(plan_id)},
+                action_params={"execution_plan_id": str(plan_id)},
+            )
+            sim = simulation.run_simulation(db, SysAuth(), rule.id, {"samples": [sample()]})
+            assert sim["candidate_matched_count"] == 1
+
+            evaluation = release.evaluate_release(db, SysAuth(), rule.id)
+            assert evaluation["can_release"] is True, evaluation["blocking"]
+            assert evaluation["current_status"] == "draft"
+            assert evaluation["latest_valid_simulation"]["simulation_id"] == sim["simulation_id"]
+
+            published = release.publish_rule(db, SysAuth(), rule.id, {
+                "authorized": True, "authorization_note": "候选规则人工确认发布",
+            })
+            assert published["from_status"] == "draft"
+            assert published["to_status"] == "active"
+            db.refresh(rule)
+            assert rule.status == "active"
+
+    def test_r1_05_old_simulation_not_valid_for_new_version(self, admin, env):
+        """仿真后规则版本变化，旧仿真不能用于新版本发布。"""
+        from app.growth_automation import release, schemas, simulation
+
+        brand_id = create_brand(env, admin[0], "R1 版本漂移品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(
+                db, brand_id, status="draft",
+                action_params={"execution_plan_id": str(plan_id)},
+            )
+            old = simulation.run_simulation(db, SysAuth(), rule.id, {"samples": [sample()]})
+            schemas.update_rule(db, SysAuth(), rule.id, {"description": "发布前调整"})
+            db.refresh(rule)
+
+            evaluation = release.evaluate_release(db, SysAuth(), rule.id)
+            assert evaluation["can_release"] is False
+            codes = {item["code"] for item in evaluation["blocking"]}
+            assert "SIMULATION_REQUIRED" in codes
+            assert evaluation["latest_valid_simulation"] is None
+
+            with pytest.raises(Exception) as exc:
+                release.publish_rule(db, SysAuth(), rule.id, {
+                    "authorized": True,
+                    "authorization_note": "使用旧仿真发布",
+                    "simulation_id": old["simulation_id"],
+                })
+            message = str(exc.value)
+            assert "SIMULATION_VERSION_MISMATCH" in message or "SIMULATION_STALE" in message
+
+    def test_r1_06_active_simulation(self, admin, env):
+        """active 规则仿真正确，标记为当前可执行。"""
+        from app.growth_automation import simulation
+
+        brand_id = create_brand(env, admin[0], "R1 启用仿真品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(db, brand_id, action_params={"execution_plan_id": str(plan_id)})
+            result = simulation.run_simulation(db, SysAuth(), rule.id, {"samples": [sample()]})
+            assert result["lifecycle_mode"] == "active"
+            assert result["executable_now"] is True
+            assert result["candidate_only"] is False
+            assert result["matched_count"] == 1
+            assert result["expected_task_count"] == 1
+            assert result["candidate_matched_count"] == 0
+            assert result["results"][0]["checks"]["rule_status"]["mode"] == "active"
+
+    def test_r1_07_paused_reflected(self, admin, env):
+        """active 转 paused 后，仿真反映当前暂停状态。"""
+        from app.growth_automation import simulation
+
+        brand_id = create_brand(env, admin[0], "R1 暂停仿真品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(db, brand_id, action_params={"execution_plan_id": str(plan_id)})
+            rule_id = rule.id
+        set_rule_status(rule_id, "paused")
+        with SessionLocal() as db:
+            rule = db.get(GrowthAutomationRule, rule_id)
+            result = simulation.run_simulation(db, SysAuth(), rule.id, {"samples": [sample()]})
+            assert result["lifecycle_status"] == "paused"
+            assert result["lifecycle_mode"] == "blocked"
+            assert result["executable_now"] is False
+            assert result["matched_count"] == 0
+            row = result["results"][0]
+            assert row["reason_code"] == "RULE_NOT_ACTIVE"
+            assert row["checks"]["rule_status"]["status"] == "paused"
+            assert row["checks"]["rule_status"]["passed"] is False
+
+    def test_r1_08_disabled_reflected(self, admin, env):
+        """active 转 disabled 后，仿真反映当前禁用状态。"""
+        from app.growth_automation import simulation
+
+        brand_id = create_brand(env, admin[0], "R1 禁用仿真品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(db, brand_id, action_params={"execution_plan_id": str(plan_id)})
+            rule_id = rule.id
+        set_rule_status(rule_id, "disabled")
+        with SessionLocal() as db:
+            rule = db.get(GrowthAutomationRule, rule_id)
+            result = simulation.run_simulation(db, SysAuth(), rule.id, {"samples": [sample()]})
+            assert result["lifecycle_status"] == "disabled"
+            assert result["lifecycle_mode"] == "blocked"
+            assert result["executable_now"] is False
+            assert result["results"][0]["reason_code"] == "RULE_NOT_ACTIVE"
+            assert "禁用" in result["lifecycle_note"]
+
+    def test_r1_09_snapshot_status_never_overrides(self, admin, env):
+        """旧版本快照中的 status 不得覆盖当前规则状态。"""
+        from app.growth_automation import schemas, simulation
+
+        brand_id = create_brand(env, admin[0], "R1 快照状态品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(db, brand_id, action_params={"execution_plan_id": str(plan_id)})
+            rule_id = rule.id
+        set_rule_status(rule_id, "paused")
+        with SessionLocal() as db:
+            rule = db.get(GrowthAutomationRule, rule_id)
+            schemas.update_rule(db, SysAuth(), rule.id, {"description": "暂停状态下的变更"})
+            db.refresh(rule)
+            assert rule.status == "paused"
+            snapshot_v2 = db.scalar(
+                select(GrowthAutomationRuleVersion).where(
+                    GrowthAutomationRuleVersion.rule_id == rule.id,
+                    GrowthAutomationRuleVersion.version == 2,
+                )
+            )
+            assert snapshot_v2.snapshot["status"] == "paused"
+            # 用 v1 快照仿真：v1 快照 status=active，但当前规则为 paused
+            result = simulation.run_simulation(
+                db, SysAuth(), rule.id, {"rule_version": 1, "samples": [sample()]},
+            )
+            assert result["rule_version"] == 1
+            assert result["rule_snapshot"]["status"] == "active"
+            assert result["lifecycle_status"] == "paused"
+            assert result["matched_count"] == 0
+            row = result["results"][0]
+            assert row["reason_code"] == "RULE_NOT_ACTIVE"
+            assert row["checks"]["rule_status"]["snapshot_status"] == "active"
+            assert row["checks"]["rule_status"]["status"] == "paused"
+            assert row["checks"]["rule_status"]["status_source"] == "rule.status"
+
+    def test_r1_10_global_pause_blocks_execution(self, admin, env):
+        """全局暂停仍然阻止真实执行，并在仿真中明确体现。"""
+        from app.growth_automation import simulation
+
+        brand_id = create_brand(env, admin[0], "R1 全局暂停品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(db, brand_id, action_params={"execution_plan_id": str(plan_id)})
+            rule_id = rule.id
+        pause_id = make_pause("global", None, "R1 全局演练暂停")
+        try:
+            with SessionLocal() as db:
+                rule = db.get(GrowthAutomationRule, rule_id)
+                result = simulation.run_simulation(db, SysAuth(), rule.id, {"samples": [sample()]})
+                assert result["lifecycle_mode"] == "active"
+                assert result["matched_count"] == 0
+                row = result["results"][0]
+                assert row["reason_code"] == "GLOBALLY_PAUSED"
+                assert row["checks"]["pause"]["flags"]["global"] is True
+        finally:
+            remove_pause(pause_id)
+        assert side_effect_counts(brand_id)["runs"] == 0
+
+    def test_r1_11_draft_cannot_trigger_real_execution(self, admin, env):
+        """draft 候选仿真不能直接触发真实执行：真实匹配只取 active 规则。"""
+        from app.growth_automation import matching
+
+        brand_id = create_brand(env, admin[0], "R1 候选不执行品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(
+                db, brand_id, status="draft",
+                action_params={"execution_plan_id": str(plan_id)},
+            )
+            matched = matching.match_rules(db, brand_id, "task.completed")
+            assert all(r.id != rule.id for r in matched)
+        assert side_effect_counts(brand_id)["runs"] == 0
+
+    def test_r1_12_draft_with_rule_pause(self, admin, env):
+        """draft 且规则暂停：暂停优先于候选仿真，明确标记为暂停。"""
+        from app.growth_automation import simulation
+
+        brand_id = create_brand(env, admin[0], "R1 候选暂停品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            rule = create_rule(
+                db, brand_id, status="draft",
+                action_params={"execution_plan_id": str(plan_id)},
+            )
+            rule_id = rule.id
+        pause_id = make_pause("rule", rule_id, "候选期维护")
+        try:
+            with SessionLocal() as db:
+                rule = db.get(GrowthAutomationRule, rule_id)
+                result = simulation.run_simulation(db, SysAuth(), rule.id, {"samples": [sample()]})
+                assert result["lifecycle_mode"] == "candidate"
+                assert result["candidate_matched_count"] == 0
+                assert result["results"][0]["reason_code"] == "RULE_PAUSED"
+        finally:
+            remove_pause(pause_id)
+
+    def test_r1_13_m17_execution_requires_active(self, admin, env):
+        """M17 真实执行语义不变：只有 active 规则参与真实匹配。"""
+        from app.growth_automation import matching
+
+        brand_id = create_brand(env, admin[0], "R1 M17 语义品牌")
+        plan_id = make_plan(brand_id)
+        with SessionLocal() as db:
+            draft_rule = create_rule(
+                db, brand_id, status="draft",
+                action_params={"execution_plan_id": str(plan_id)},
+            )
+            active_rule = create_rule(
+                db, brand_id, status="active",
+                action_params={"execution_plan_id": str(plan_id)},
+            )
+            matched = matching.match_rules(db, brand_id, "task.completed")
+            ids = {r.id for r in matched}
+            assert active_rule.id in ids
+            assert draft_rule.id not in ids
+

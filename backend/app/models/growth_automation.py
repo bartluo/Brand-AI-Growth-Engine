@@ -450,6 +450,14 @@ class GrowthAutomationSimulation(Base):
     unmatched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     expected_action_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     expected_task_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 生命周期状态（R1）：仿真时点的当前 rule.status，不来自历史版本快照
+    # mode：active（当前可执行）/ candidate（draft 候选仿真）/ blocked（paused、disabled）
+    lifecycle_mode: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
+    lifecycle_status: Mapped[str] = mapped_column(String(20), nullable=False, default="active")
+    # 候选仿真中条件匹配但当前不会执行的样本数
+    candidate_matched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 预计任务数：已启用部分 + 候选仿真发布后预计产生的任务
+    projected_task_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # 风险（仿真时点的静态风险检查结果，供发布校验引用）
     risk_level: Mapped[str] = mapped_column(String(20), nullable=False, default="low")
     risk_reasons: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)

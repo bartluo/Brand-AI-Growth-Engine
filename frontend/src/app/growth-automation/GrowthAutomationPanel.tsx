@@ -209,6 +209,13 @@ type SimulationRow = {
   unmatched_count: number;
   expected_action_count: number;
   expected_task_count: number;
+  lifecycle_mode?: string;
+  lifecycle_status?: string;
+  candidate_matched_count?: number;
+  projected_task_count?: number;
+  executable_now?: boolean;
+  candidate_only?: boolean;
+  lifecycle_note?: string;
   risk_level: string;
   risk_reasons?: RiskFinding[];
   started_at: string | null;
@@ -312,6 +319,7 @@ const REASON_LABELS: Record<string, string> = {
   PAYLOAD_NOT_IN_MISMATCH: "payload 取值在排除集合内",
   OUTSIDE_EFFECTIVE_WINDOW: "不在规则生效窗口内",
   RULE_NOT_ACTIVE: "规则未处于启用状态",
+  CANDIDATE_ONLY: "候选规则仿真：条件满足，但规则未启用，发布后才会真实执行",
   GLOBALLY_PAUSED: "全局暂停生效",
   BRAND_PAUSED: "品牌暂停生效",
   RULE_PAUSED: "规则暂停生效",
@@ -895,7 +903,7 @@ export default function GrowthAutomationPanel() {
         { method: "POST", body: JSON.stringify(body) },
       );
       setSimulationDetail(result);
-      setMessage(`仿真完成：${result.matched_count} 匹配 / ${result.unmatched_count} 未匹配，预计创建任务 ${result.expected_task_count} 个（风险 ${RISK_LEVEL_LABELS[result.risk_level] ?? result.risk_level}）`);
+      setMessage(`仿真完成：${result.matched_count} 匹配 / ${result.unmatched_count} 未匹配，预计创建任务 ${result.expected_task_count} 个${result.candidate_only ? `，候选命中 ${result.candidate_matched_count ?? 0} 个（规则未发布，当前不会真实执行）` : ""}（风险 ${RISK_LEVEL_LABELS[result.risk_level] ?? result.risk_level}）`);
       setSimForm((prev) => ({ ...prev, samples: "" }));
       await Promise.all([loadSimulations(), loadOverview()]);
     } catch (err) {
@@ -1895,10 +1903,22 @@ export default function GrowthAutomationPanel() {
                 <div>未匹配：{simulationDetail.unmatched_count}</div>
                 <div>预计任务：{simulationDetail.expected_task_count}</div>
                 <div>预计动作：{simulationDetail.expected_action_count}</div>
+                <div>候选命中：{simulationDetail.candidate_matched_count ?? 0}</div>
+                <div>发布后预计任务：{simulationDetail.projected_task_count ?? simulationDetail.expected_task_count}</div>
+                <div>规则状态：{simulationDetail.lifecycle_status ?? "—"}</div>
+                <div>当前可执行：{simulationDetail.executable_now ? "是" : "否"}</div>
                 <div>创建人：{simulationDetail.created_by}</div>
                 <div>开始：{formatDate(simulationDetail.started_at)}</div>
                 <div>结束：{formatDate(simulationDetail.finished_at)}</div>
               </div>
+              {simulationDetail.lifecycle_note && (
+                <p className="rounded bg-slate-50 px-3 py-2 text-xs text-slate-600">{simulationDetail.lifecycle_note}</p>
+              )}
+              {simulationDetail.candidate_only && (
+                <p className="rounded bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                  候选仿真：规则尚未发布，条件匹配只代表发布后预计触发，当前不会真实执行。
+                </p>
+              )}
               {simulationDetail.failure_reason && (
                 <p className="rounded bg-red-50 px-3 py-2 text-xs text-red-700">失败原因：{simulationDetail.failure_reason}</p>
               )}
@@ -1969,7 +1989,9 @@ export default function GrowthAutomationPanel() {
                   <th className="py-1">时间</th>
                   <th>规则版本</th>
                   <th>状态</th>
+                  <th>规则状态</th>
                   <th>匹配</th>
+                  <th>候选命中</th>
                   <th>预计任务</th>
                   <th>风险</th>
                   <th>操作</th>
@@ -1981,7 +2003,9 @@ export default function GrowthAutomationPanel() {
                     <td className="py-1">{formatDate(sim.created_at)}</td>
                     <td>v{sim.rule_version}</td>
                     <td>{SIMULATION_STATUS_LABELS[sim.simulation_status] ?? sim.simulation_status}</td>
+                    <td>{`${sim.lifecycle_status ?? "—"}${sim.candidate_only ? "（候选）" : ""}`}</td>
                     <td>{sim.matched_count}</td>
+                    <td>{sim.candidate_matched_count ?? 0}</td>
                     <td>{sim.expected_task_count}</td>
                     <td>{riskBadge(sim.risk_level)}</td>
                     <td>
@@ -1993,7 +2017,7 @@ export default function GrowthAutomationPanel() {
                 ))}
                 {simulations.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="py-2 text-slate-400">暂无仿真记录</td>
+                    <td colSpan={9} className="py-2 text-slate-400">暂无仿真记录</td>
                   </tr>
                 )}
               </tbody>
