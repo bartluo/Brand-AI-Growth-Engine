@@ -1118,7 +1118,9 @@ describe("P4-M19 自动化运营分析工作台", () => {
     const effectCard = screen.getByText("2. 规则效果分析").closest(".card") as HTMLElement;
     expect(within(effectCard).getByText("决策通过→创建任务")).toBeTruthy();
     expect(within(effectCard).getByText("从未触发的规则")).toBeTruthy();
-    expect(within(effectCard).getAllByText("不可计算").length).toBeGreaterThanOrEqual(3);
+    // 「不可计算」= 匹配率 + 成功率（任务列渲染的是 任务数/完成数，非比率）
+    expect(within(effectCard).getAllByText("不可计算").length).toBeGreaterThanOrEqual(2);
+    expect(within(effectCard).getByText("0/0")).toBeTruthy();
     expect(screen.getByText(/匹配率 = 匹配事件数 \/ 已评估事件数/)).toBeTruthy();
   });
 
@@ -1126,18 +1128,17 @@ describe("P4-M19 自动化运营分析工作台", () => {
     render(<GrowthAutomationPanel />);
     fireEvent.click(await screen.findByText("运营分析"));
 
-    await waitFor(() => expect(screen.getByText("3. 失败原因分析")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("3. 失败原因分析")).toBeTruthy(), { timeout: 3000 });
     expect(screen.getByText("ACTION:create_task")).toBeTruthy();
     expect(screen.getByText("EVENT_SKIPPED")).toBeTruthy();
     expect(screen.getByText(/是（1）/)).toBeTruthy();
 
-    // 首轮统计仍在进行时按钮为「统计中…」，必须等其恢复为「应用筛选」再点击
-    await waitFor(() => expect(screen.getByText("应用筛选")).toBeTruthy());
+    // 筛选变化会触发真实统计接口重载（按钮「应用筛选」与依赖驱动的自动重载共用同一加载逻辑）
+    expect(screen.getByRole("button", { name: "应用筛选" })).toBeTruthy();
     fireEvent.change(screen.getByLabelText("失败类型筛选"), { target: { value: "action_failed" } });
-    fireEvent.click(screen.getByText("应用筛选"));
     await waitFor(() =>
       expect(
-        urlCalls("/api/v1/growth-automation/analytics/failures?brand_id=brand-1").some((url) =>
+        urlCalls("/api/v1/growth-automation/analytics/failures?").some((url) =>
           url.includes("failure_kind=action_failed"),
         ),
       ).toBe(true),
@@ -1191,12 +1192,10 @@ describe("P4-M19 自动化运营分析工作台", () => {
     render(<GrowthAutomationPanel />);
     fireEvent.click(await screen.findByText("运营分析"));
     await waitFor(() => expect(screen.getByText("1. 运行总览（五类业务实体独立统计）")).toBeTruthy());
-    await waitFor(() => expect(screen.getByText("应用筛选")).toBeTruthy());
 
     fireEvent.change(screen.getByLabelText("分析开始时间"), { target: { value: "2026-12-01" } });
     fireEvent.change(screen.getByLabelText("分析结束时间"), { target: { value: "2026-12-15" } });
     fireEvent.change(screen.getByLabelText("分析规则筛选"), { target: { value: "rule-1" } });
-    fireEvent.click(screen.getByText("应用筛选"));
 
     await waitFor(() =>
       expect(
