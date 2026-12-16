@@ -55,6 +55,15 @@ RUN_STATUSES = (
 # 暂停控制范围
 PAUSE_SCOPES = ("global", "brand", "rule")
 
+# P4-M18 仿真状态
+SIMULATION_STATUSES = ("running", "completed", "failed")
+
+# P4-M18 风险等级（由低到高）
+RISK_LEVELS = ("low", "medium", "high", "critical")
+
+# P4-M18 发布状态
+RELEASE_STATUSES = ("pending_validation", "released", "rejected")
+
 
 class GrowthAutomationRule(Base):
     """自动化规则：定义事件 → 条件 → 动作的映射。"""
@@ -393,4 +402,144 @@ class GrowthAutomationPause(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+# ============================================================
+# P4-M18 规则只读仿真与安全发布
+# ============================================================
+
+class GrowthAutomationSimulation(Base):
+    """规则只读仿真记录（与真实运行实例完全隔离）。
+
+    边界：
+    - 仿真只读业务数据，不创建 `GrowthAutomationRun`、不创建 M16 任务、
+      不写真实动作回执、不发送外部消息、不改预算、不扣款、不投放广告；
+    - `rule_snapshot` 固化仿真时使用的规则版本快照，规则后续更新不影响历史仿真；
+    - 仿真结果不可作为真实执行结果使用，前端与 API 均以独立实体展示。
+    """
+
+    __tablename__ = "growth_automation_simulations"
+    __table_args__ = (
+        Index("ix_growth_automation_simulations_brand_created", "brand_id", "created_at"),
+        Index("ix_growth_automation_simulations_rule_created", "rule_id", "created_at"),
+        Index("ix_growth_automation_simulations_brand_status", "brand_id", "simulation_status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="RESTRICT"), nullable=False
+    )
+    rule_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("growth_automation_rules.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # 仿真使用的规则版本（必须显式指定，不允许隐式使用“当前版本”替代）
+    rule_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    # 仿真时的规则快照（固化，不可变）
+    rule_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    # 仿真输入条件快照（时间范围 / 数据范围 / 样本）
+    input_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    # 状态：running / completed / failed
+    simulation_status: Mapped[str] = mapped_column(String(20), nullable=False, default="running")
+    failure_reason: Mapped[str | None] = mapped_column(Text)
+    # 统计
+    sample_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    matched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    unmatched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expected_action_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    expected_task_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 风险（仿真时点的静态风险检查结果，供发布校验引用）
+    risk_level: Mapped[str] = mapped_column(String(20), nullable=False, default="low")
+    risk_reasons: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    # 开始 / 结束时间
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 审计
+    created_by: Mapped[str] = mapped_column(String(120), nullable=False, default="system")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class GrowthAutomationSimulationResult(Base):
+    """仿真逐条样本结果明细（只读推演结果，不是真实执行回执）。"""
+
+    __tablename__ = "growth_automation_simulation_results"
+    __table_args__ = (
+        Index("ix_growth_automation_simulation_results_sim", "simulation_id", "created_at"),
+        Index("ix_growth_automation_simulation_results_brand", "brand_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    simulation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("growth_automation_simulations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="RESTRICT"), nullable=False
+    )
+    # 样本序号（同一次仿真的输入顺序）
+    sample_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 样本快照（事件类型 / 对象 / payload / 发生时间）
+    event_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    matched: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # 未匹配原因码与说明
+    reason_code: Mapped[str | None] = mapped_column(String(60))
+    reason: Mapped[str | None] = mapped_column(Text)
+    # 逐项判定明细（事件类型 / 条件 / 生效窗口 / 暂停 / 前置条件 / 动作 / 参数）
+    checks: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    # 预计执行结果（推演，不是真实动作）
+    planned_action: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    expected_task_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class GrowthAutomationRuleRelease(Base):
+    """规则安全发布记录（人工授权 + 仿真凭据 + 规则版本）。"""
+
+    __tablename__ = "growth_automation_rule_releases"
+    __table_args__ = (
+        Index("ix_growth_automation_rule_releases_rule", "rule_id", "created_at"),
+        Index("ix_growth_automation_rule_releases_brand", "brand_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    brand_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="RESTRICT"), nullable=False
+    )
+    rule_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("growth_automation_rules.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # 发布对应的规则版本（必须与仿真版本一致）
+    rule_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    # 作为发布凭据的仿真记录
+    simulation_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("growth_automation_simulations.id", ondelete="SET NULL"),
+    )
+    simulation_rule_version: Mapped[int | None] = mapped_column(Integer)
+    # 发布时的风险快照
+    risk_level: Mapped[str] = mapped_column(String(20), nullable=False, default="low")
+    risk_reasons: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    # 发布前 / 后规则状态（发布操作不得自动解除暂停）
+    from_status: Mapped[str | None] = mapped_column(String(20))
+    to_status: Mapped[str | None] = mapped_column(String(20))
+    # 人工授权信息
+    authorized: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    authorization_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    release_status: Mapped[str] = mapped_column(String(30), nullable=False, default="released")
+    # 发布时的暂停状态（仅记录，绝不自动解除）
+    pause_snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    released_by: Mapped[str] = mapped_column(String(120), nullable=False, default="system")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )

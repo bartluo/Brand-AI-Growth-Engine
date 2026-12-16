@@ -89,6 +89,9 @@ from app.models.growth_automation import (
     GrowthAutomationRule,
     GrowthAutomationRuleVersion,
     GrowthAutomationActionReceipt,
+    GrowthAutomationRuleRelease,
+    GrowthAutomationSimulation,
+    GrowthAutomationSimulationResult,
 )
 from app.models.seo_optimization import SEOOptimizationTask, SEOOptimizationTaskHistory
 from app.models.tracking import (
@@ -143,6 +146,8 @@ __all__ = [
     "GrowthAutomationEvent", "GrowthAutomationRun", "GrowthAutomationRunHistory",
     "GrowthAutomationDependency", "GrowthAutomationActionReceipt",
     "GrowthAutomationPause",
+    "GrowthAutomationSimulation", "GrowthAutomationSimulationResult",
+    "GrowthAutomationRuleRelease",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",

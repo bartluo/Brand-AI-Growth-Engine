@@ -154,9 +154,119 @@ type PauseRow = {
   active: boolean;
 };
 
+// ---- P4-M18 仿真 / 风险 / 发布 ----
+
+type PauseFlags = { global: boolean; brand: boolean; rule: boolean; reason: string };
+
+type RiskFinding = {
+  code: string;
+  level: string;
+  reason: string;
+  suggestion: string;
+  scope: string;
+  detail: Record<string, unknown>;
+};
+
+type RiskResult = {
+  rule_id: string;
+  brand_id: string;
+  rule_version: number;
+  current_version: number;
+  risk_level: string;
+  blocking: boolean;
+  findings: RiskFinding[];
+  reasons: string[];
+  suggestions: string[];
+  pause: PauseFlags;
+  recent_failures: Record<string, number>;
+  checked_at: string;
+};
+
+type SimulationCheck = { passed?: boolean; [key: string]: unknown };
+
+type SimulationResultRow = {
+  sample_index: number;
+  event_snapshot: Record<string, unknown>;
+  matched: boolean;
+  reason_code: string | null;
+  reason: string | null;
+  checks: Record<string, SimulationCheck>;
+  planned_action: Record<string, unknown>;
+  expected_task_count: number;
+};
+
+type SimulationRow = {
+  simulation_id: string;
+  brand_id: string;
+  rule_id: string;
+  rule_version: number;
+  simulation_status: string;
+  failure_reason: string | null;
+  input_snapshot: Record<string, unknown>;
+  rule_snapshot: Record<string, unknown>;
+  sample_count: number;
+  matched_count: number;
+  unmatched_count: number;
+  expected_action_count: number;
+  expected_task_count: number;
+  risk_level: string;
+  risk_reasons: RiskFinding[];
+  started_at: string | null;
+  finished_at: string | null;
+  created_by: string;
+  created_at: string | null;
+  is_simulation: boolean;
+  side_effects: string;
+  results?: SimulationResultRow[];
+};
+
+type ReleaseEvaluation = {
+  rule_id: string;
+  brand_id: string;
+  current_version: number;
+  current_status: string;
+  can_release: boolean;
+  blocking: Array<{ code: string; reason: string; suggestion: string }>;
+  risk_level: string;
+  risk_findings: RiskFinding[];
+  pause: PauseFlags;
+  latest_valid_simulation: SimulationRow | null;
+  authorized: boolean;
+  checked_at: string;
+};
+
+type ReleaseRow = {
+  release_id: string;
+  brand_id: string;
+  rule_id: string;
+  rule_version: number;
+  simulation_id: string | null;
+  simulation_rule_version: number | null;
+  risk_level: string;
+  risk_reasons: RiskFinding[];
+  from_status: string;
+  to_status: string;
+  authorized: boolean;
+  authorization_note: string;
+  release_status: string;
+  pause_snapshot: PauseFlags;
+  released_by: string;
+  created_at: string | null;
+};
+
 type ListPayload<T> = { items: T[]; total?: number; page?: number; page_size?: number };
 
-type TabKey = "overview" | "rules" | "rule-detail" | "runs" | "failures" | "dependencies" | "security";
+type TabKey =
+  | "overview"
+  | "rules"
+  | "rule-detail"
+  | "runs"
+  | "failures"
+  | "dependencies"
+  | "simulation"
+  | "risk"
+  | "release"
+  | "security";
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "overview", label: "自动化总览" },
@@ -165,8 +275,82 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "runs", label: "运行记录" },
   { key: "failures", label: "失败处理" },
   { key: "dependencies", label: "依赖关系" },
+  { key: "simulation", label: "规则仿真" },
+  { key: "risk", label: "风险检查" },
+  { key: "release", label: "安全发布与历史" },
   { key: "security", label: "安全控制" },
 ];
+
+const SIMULATION_STATUSES = ["running", "completed", "failed"];
+
+const RISK_LEVEL_LABELS: Record<string, string> = {
+  low: "低风险",
+  medium: "中风险",
+  high: "高风险",
+  critical: "严重风险",
+};
+
+const RISK_LEVEL_STYLES: Record<string, string> = {
+  low: "bg-emerald-50 text-emerald-700",
+  medium: "bg-amber-50 text-amber-700",
+  high: "bg-orange-50 text-orange-700",
+  critical: "bg-red-50 text-red-700",
+};
+
+const SIMULATION_STATUS_LABELS: Record<string, string> = {
+  running: "仿真中",
+  completed: "已完成",
+  failed: "已失败",
+};
+
+const REASON_LABELS: Record<string, string> = {
+  EVENT_TYPE_MISMATCH: "事件类型不匹配",
+  OBJECT_TYPE_MISMATCH: "对象类型不匹配",
+  OBJECT_ID_MISMATCH: "对象 ID 不匹配",
+  PAYLOAD_EQUALS_MISMATCH: "payload 字段不相等",
+  PAYLOAD_IN_MISMATCH: "payload 取值不在允许集合",
+  PAYLOAD_NOT_IN_MISMATCH: "payload 取值在排除集合内",
+  OUTSIDE_EFFECTIVE_WINDOW: "不在规则生效窗口内",
+  RULE_NOT_ACTIVE: "规则未处于启用状态",
+  GLOBALLY_PAUSED: "全局暂停生效",
+  BRAND_PAUSED: "品牌暂停生效",
+  RULE_PAUSED: "规则暂停生效",
+  PRECONDITION_NOT_SATISFIED: "前置条件不满足",
+  UNKNOWN_PRECONDITION: "前置条件类型未知",
+  ACTION_NOT_ALLOWED: "动作类型不在白名单",
+  ACTION_PARAMS_INVALID: "动作参数不合法",
+  SAMPLE_INVALID: "样本格式不合法",
+};
+
+function reasonLabel(code: string | null | undefined): string {
+  if (!code) return "—";
+  return REASON_LABELS[code] ?? code;
+}
+
+function riskBadge(level: string | null | undefined) {
+  const key = level || "low";
+  return (
+    <span className={`rounded px-1.5 py-0.5 text-[11px] ${RISK_LEVEL_STYLES[key] ?? "bg-slate-100 text-slate-600"}`}>
+      {RISK_LEVEL_LABELS[key] ?? key}
+    </span>
+  );
+}
+
+function pauseText(pause: PauseFlags | null | undefined): string {
+  if (!pause) return "—";
+  if (pause.global) return pause.reason || "全局暂停";
+  if (pause.brand) return pause.reason || "品牌暂停";
+  if (pause.rule) return pause.reason || "规则暂停";
+  return "无暂停";
+}
+
+function toIsoOrUndefined(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) throw new Error(`时间格式无效：${trimmed}`);
+  return parsed.toISOString();
+}
 
 const RUN_STATUSES = [
   "pending",
@@ -315,6 +499,16 @@ export default function GrowthAutomationPanel() {
   const [pauseForm, setPauseForm] = useState({ scope: "brand", rule_id: "", reason: "" });
   const [manualReason, setManualReason] = useState("");
 
+  // ---- P4-M18 仿真 / 风险 / 发布 ----
+  const [simulations, setSimulations] = useState<SimulationRow[]>([]);
+  const [simulationDetail, setSimulationDetail] = useState<SimulationRow | null>(null);
+  const [riskResult, setRiskResult] = useState<RiskResult | null>(null);
+  const [releaseEval, setReleaseEval] = useState<ReleaseEvaluation | null>(null);
+  const [releases, setReleases] = useState<ReleaseRow[]>([]);
+  const [simForm, setSimForm] = useState({ rule_id: "", rule_version: "", window_start: "", window_end: "", samples: "" });
+  const [releaseForm, setReleaseForm] = useState({ rule_id: "", simulation_id: "", authorization_note: "" });
+  const [simStatusFilter, setSimStatusFilter] = useState("");
+
   const resetFeedback = useCallback(() => {
     setMessage("");
     setError("");
@@ -379,18 +573,39 @@ export default function GrowthAutomationPanel() {
     setPauses(merged.filter((row) => (seen.has(row.id) ? false : (seen.add(row.id), true))));
   }, [brandId]);
 
+  // ---- P4-M18 仿真 / 发布数据加载 ----
+  const loadSimulations = useCallback(async () => {
+    if (!brandId) return;
+    const query = new URLSearchParams({ brand_id: brandId, limit: "50" });
+    if (simStatusFilter) query.set("status", simStatusFilter);
+    const data = await apiFetch<ListPayload<SimulationRow>>(`/api/v1/growth-automation/simulations?${query.toString()}`);
+    setSimulations(data.items);
+  }, [brandId, simStatusFilter]);
+
+  const loadReleases = useCallback(async () => {
+    if (!brandId) return;
+    if (!releaseForm.rule_id) {
+      setReleases([]);
+      return;
+    }
+    const data = await apiFetch<ListPayload<ReleaseRow>>(
+      `/api/v1/growth-automation/rules/${releaseForm.rule_id}/release-history`,
+    );
+    setReleases(data.items);
+  }, [brandId, releaseForm.rule_id]);
+
   const runLoaders = useCallback(async () => {
     resetFeedback();
     setLoading(true);
     try {
-      await Promise.all([loadOverview(), loadRules(), loadEvents(), loadRuns(), loadPauses()]);
+      await Promise.all([loadOverview(), loadRules(), loadEvents(), loadRuns(), loadPauses(), loadSimulations()]);
     } catch (err) {
       if (isForbidden(err)) setForbidden(true);
       else setError(errorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [loadOverview, loadRules, loadEvents, loadRuns, loadPauses, resetFeedback]);
+  }, [loadOverview, loadRules, loadEvents, loadRuns, loadPauses, loadSimulations, resetFeedback]);
 
   useEffect(() => {
     void runLoaders();
@@ -407,6 +622,18 @@ export default function GrowthAutomationPanel() {
     resetFeedback();
     void loadDependencies().catch((err) => setError(errorMessage(err)));
   }, [tab, loadDependencies, resetFeedback]);
+
+  useEffect(() => {
+    if (tab !== "simulation") return;
+    resetFeedback();
+    void loadSimulations().catch((err) => setError(errorMessage(err)));
+  }, [tab, loadSimulations, resetFeedback]);
+
+  useEffect(() => {
+    if (tab !== "release") return;
+    resetFeedback();
+    void Promise.all([loadSimulations(), loadReleases()]).catch((err) => setError(errorMessage(err)));
+  }, [tab, loadSimulations, loadReleases, resetFeedback]);
 
   // ============================================================
   // 规则
@@ -638,6 +865,126 @@ export default function GrowthAutomationPanel() {
       await Promise.all([loadPauses(), loadOverview()]);
     } catch (err) {
       setError(errorMessage(err));
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  // ============================================================
+  // P4-M18 仿真 / 风险 / 发布
+  // ============================================================
+
+  async function submitSimulation() {
+    if (!brandId) return;
+    resetFeedback();
+    setActionBusy(true);
+    try {
+      const body: Record<string, unknown> = {};
+      if (simForm.rule_version.trim()) body.rule_version = Number(simForm.rule_version);
+      const windowStart = toIsoOrUndefined(simForm.window_start);
+      const windowEnd = toIsoOrUndefined(simForm.window_end);
+      if (windowStart) body.window_start = windowStart;
+      if (windowEnd) body.window_end = windowEnd;
+      if (simForm.samples.trim()) {
+        const parsed = JSON.parse(simForm.samples);
+        if (!Array.isArray(parsed)) throw new Error("仿真样本必须是 JSON 数组");
+        body.samples = parsed;
+      }
+      const result = await apiFetch<SimulationRow>(
+        `/api/v1/growth-automation/rules/${simForm.rule_id}/simulate`,
+        { method: "POST", body: JSON.stringify(body) },
+      );
+      setSimulationDetail(result);
+      setMessage(`仿真完成：${result.matched_count} 匹配 / ${result.unmatched_count} 未匹配，预计创建任务 ${result.expected_task_count} 个（风险 ${RISK_LEVEL_LABELS[result.risk_level] ?? result.risk_level}）`);
+      setSimForm((prev) => ({ ...prev, samples: "" }));
+      await Promise.all([loadSimulations(), loadOverview()]);
+    } catch (err) {
+      if (isForbidden(err)) setForbidden(true);
+      else setError(errorMessage(err));
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function openSimulationDetail(simulationId: string) {
+    resetFeedback();
+    setLoading(true);
+    try {
+      const detail = await apiFetch<SimulationRow>(`/api/v1/growth-automation/simulations/${simulationId}`);
+      setSimulationDetail(detail);
+      setSimForm((prev) => ({ ...prev, rule_id: detail.rule_id, rule_version: String(detail.rule_version) }));
+    } catch (err) {
+      if (isForbidden(err)) setForbidden(true);
+      else setError(errorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function runRiskCheck() {
+    if (!brandId || !simForm.rule_id) return;
+    resetFeedback();
+    setActionBusy(true);
+    try {
+      const query = new URLSearchParams({ brand_id: brandId });
+      if (simForm.rule_version.trim()) query.set("rule_version", simForm.rule_version.trim());
+      const result = await apiFetch<RiskResult>(
+        `/api/v1/growth-automation/rules/${simForm.rule_id}/risk-check?${query.toString()}`,
+      );
+      setRiskResult(result);
+      setMessage(`风险检查完成：${RISK_LEVEL_LABELS[result.risk_level] ?? result.risk_level}${result.blocking ? "（阻断发布）" : "（可发布）"}`);
+    } catch (err) {
+      if (isForbidden(err)) setForbidden(true);
+      else setError(errorMessage(err));
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function runReleaseValidation() {
+    if (!brandId || !releaseForm.rule_id) return;
+    resetFeedback();
+    setActionBusy(true);
+    try {
+      const result = await apiFetch<ReleaseEvaluation>(
+        `/api/v1/growth-automation/rules/${releaseForm.rule_id}/validate-release`,
+        { method: "POST" },
+      );
+      setReleaseEval(result);
+      setMessage(result.can_release ? "满足发布条件，可进行人工授权发布" : "当前不满足发布条件");
+      await loadReleases();
+    } catch (err) {
+      if (isForbidden(err)) setForbidden(true);
+      else setError(errorMessage(err));
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function submitRelease() {
+    if (!brandId || !releaseForm.rule_id) return;
+    resetFeedback();
+    setActionBusy(true);
+    try {
+      const result = await apiFetch<ReleaseRow>(
+        `/api/v1/growth-automation/rules/${releaseForm.rule_id}/publish`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            authorized: true,
+            authorization_note: releaseForm.authorization_note,
+            rule_version: releaseEval?.current_version,
+            simulation_id: releaseForm.simulation_id || undefined,
+          }),
+        },
+      );
+      setMessage(`发布成功：v${result.rule_version} ${result.from_status} → ${result.to_status}`);
+      setReleaseForm((prev) => ({ ...prev, authorization_note: "", simulation_id: "" }));
+      await Promise.all([loadReleases(), loadRules(), loadOverview(), loadSimulations()]);
+      await runReleaseValidation();
+    } catch (err) {
+      if (isForbidden(err)) setForbidden(true);
+      else setError(errorMessage(err));
     } finally {
       setActionBusy(false);
     }
@@ -992,6 +1339,37 @@ export default function GrowthAutomationPanel() {
                   <div>当前版本：v{selectedRule.current_version}</div>
                   <div>状态：{labels.rule_status[selectedRule.status] ?? selectedRule.status}</div>
                   <div>生效窗口：{formatDate(selectedRule.effective_from)} ~ {formatDate(selectedRule.effective_to)}</div>
+                </div>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    className="btn-ghost"
+                    onClick={() => {
+                      setSimForm((prev) => ({ ...prev, rule_id: selectedRule.id, rule_version: String(selectedRule.current_version) }));
+                      setTab("simulation");
+                    }}
+                  >
+                    仿真此规则
+                  </button>
+                  <button
+                    className="btn-ghost"
+                    onClick={() => {
+                      setSimForm((prev) => ({ ...prev, rule_id: selectedRule.id, rule_version: String(selectedRule.current_version) }));
+                      setTab("risk");
+                    }}
+                  >
+                    风险检查
+                  </button>
+                  {canAdmin && (
+                    <button
+                      className="btn-ghost"
+                      onClick={() => {
+                        setReleaseForm((prev) => ({ ...prev, rule_id: selectedRule.id }));
+                        setTab("release");
+                      }}
+                    >
+                      安全发布
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1424,7 +1802,407 @@ export default function GrowthAutomationPanel() {
         </section>
       )}
 
-      {/* 7. 安全控制 */}
+      {/* 8. 规则仿真（只读，不产生真实副作用） */}
+      {!loading && tab === "simulation" && (
+        <section className="space-y-3">
+          <div className="card space-y-2">
+            <h2 className="text-sm font-semibold">规则只读仿真</h2>
+            <p className="text-xs text-slate-500">
+              使用指定版本的规则快照与真实业务数据做只读推演，不创建任务、不生成运行实例、不写真实回执、不调用动作执行器。
+            </p>
+            {canEdit ? (
+              <>
+                <div className="grid gap-2 md:grid-cols-2">
+                  <select
+                    className="input"
+                    aria-label="选择仿真规则"
+                    value={simForm.rule_id}
+                    onChange={(event) => setSimForm((prev) => ({ ...prev, rule_id: event.target.value }))}
+                  >
+                    <option value="">选择规则</option>
+                    {rules.map((rule) => (
+                      <option key={rule.id} value={rule.id}>
+                        {rule.name}（v{rule.current_version}）
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    className="input"
+                    aria-label="仿真规则版本"
+                    placeholder="规则版本（留空 = 当前版本）"
+                    value={simForm.rule_version}
+                    onChange={(event) => setSimForm((prev) => ({ ...prev, rule_version: event.target.value }))}
+                  />
+                  <input
+                    className="input"
+                    aria-label="仿真开始时间"
+                    type="datetime-local"
+                    value={simForm.window_start}
+                    onChange={(event) => setSimForm((prev) => ({ ...prev, window_start: event.target.value }))}
+                  />
+                  <input
+                    className="input"
+                    aria-label="仿真结束时间"
+                    type="datetime-local"
+                    value={simForm.window_end}
+                    onChange={(event) => setSimForm((prev) => ({ ...prev, window_end: event.target.value }))}
+                  />
+                </div>
+                <textarea
+                  className="input min-h-24 font-mono text-xs"
+                  aria-label="仿真样本 JSON 数组"
+                  placeholder={'可选：仿真事件样本 JSON 数组，如 [{"event_type":"task.completed","object_type":"task","object_id":"t1","payload":{"status":"done"}}]'}
+                  value={simForm.samples}
+                  onChange={(event) => setSimForm((prev) => ({ ...prev, samples: event.target.value }))}
+                />
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    className="btn"
+                    onClick={() => void submitSimulation()}
+                    disabled={actionBusy || !simForm.rule_id}
+                  >
+                    执行仿真
+                  </button>
+                  <button
+                    className="btn-ghost"
+                    onClick={() => void runRiskCheck()}
+                    disabled={actionBusy || !simForm.rule_id}
+                  >
+                    检查此规则风险
+                  </button>
+                </div>
+              </>
+            ) : (
+              <p className="text-xs text-slate-400">需要 content.edit 权限才能执行仿真（只读角色可查看历史仿真结果）。</p>
+            )}
+          </div>
+
+          {simulationDetail && (
+            <div className="card space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">仿真详情（v{simulationDetail.rule_version}）</h2>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {riskBadge(simulationDetail.risk_level)}
+                  <span className="text-slate-500">{SIMULATION_STATUS_LABELS[simulationDetail.simulation_status] ?? simulationDetail.simulation_status}</span>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs md:grid-cols-4">
+                <div>样本：{simulationDetail.sample_count}</div>
+                <div>匹配：{simulationDetail.matched_count}</div>
+                <div>未匹配：{simulationDetail.unmatched_count}</div>
+                <div>预计任务：{simulationDetail.expected_task_count}</div>
+                <div>预计动作：{simulationDetail.expected_action_count}</div>
+                <div>创建人：{simulationDetail.created_by}</div>
+                <div>开始：{formatDate(simulationDetail.started_at)}</div>
+                <div>结束：{formatDate(simulationDetail.finished_at)}</div>
+              </div>
+              {simulationDetail.failure_reason && (
+                <p className="rounded bg-red-50 px-3 py-2 text-xs text-red-700">失败原因：{simulationDetail.failure_reason}</p>
+              )}
+              {simulationDetail.risk_reasons.length > 0 && (
+                <div className="space-y-1">
+                  <h3 className="text-xs font-semibold text-slate-500">风险提示</h3>
+                  {simulationDetail.risk_reasons.map((finding, index) => (
+                    <p key={`${finding.code}-${index}`} className="text-xs text-slate-600">
+                      · [{finding.level}] {finding.reason} — {finding.suggestion}
+                    </p>
+                  ))}
+                </div>
+              )}
+              <div className="max-h-96 overflow-auto rounded border border-slate-200">
+                <table className="w-full text-xs">
+                  <thead className="sticky top-0 bg-slate-50">
+                    <tr className="text-left text-slate-500">
+                      <th className="py-1 pl-2">#</th>
+                      <th>事件</th>
+                      <th>匹配</th>
+                      <th>未匹配原因</th>
+                      <th>预计动作</th>
+                      <th>预计任务</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(simulationDetail.results ?? []).map((row) => (
+                      <tr key={row.sample_index} className="border-t border-slate-100">
+                        <td className="py-1 pl-2">{row.sample_index}</td>
+                        <td className="break-all">{jsonText(row.event_snapshot)}</td>
+                        <td>{row.matched ? "是" : "否"}</td>
+                        <td className="break-all">{row.matched ? "—" : `${reasonLabel(row.reason_code)}${row.reason ? `：${row.reason}` : ""}`}</td>
+                        <td className="break-all">{row.matched ? jsonText(row.planned_action) : "—"}</td>
+                        <td>{row.matched ? row.expected_task_count : "—"}</td>
+                      </tr>
+                    ))}
+                    {(simulationDetail.results ?? []).length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-2 pl-2 text-slate-400">无样本结果</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          <div className="card">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">仿真历史（独立存储，与真实执行完全隔离）</h2>
+              <select
+                className="input w-40"
+                aria-label="仿真状态筛选"
+                value={simStatusFilter}
+                onChange={(event) => setSimStatusFilter(event.target.value)}
+              >
+                <option value="">全部状态</option>
+                {SIMULATION_STATUSES.map((key) => (
+                  <option key={key} value={key}>
+                    {SIMULATION_STATUS_LABELS[key] ?? key}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <table className="mt-2 w-full text-xs">
+              <thead>
+                <tr className="text-left text-slate-500">
+                  <th className="py-1">时间</th>
+                  <th>规则版本</th>
+                  <th>状态</th>
+                  <th>匹配</th>
+                  <th>预计任务</th>
+                  <th>风险</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {simulations.map((sim) => (
+                  <tr key={sim.simulation_id} className="border-t border-slate-100">
+                    <td className="py-1">{formatDate(sim.created_at)}</td>
+                    <td>v{sim.rule_version}</td>
+                    <td>{SIMULATION_STATUS_LABELS[sim.simulation_status] ?? sim.simulation_status}</td>
+                    <td>{sim.matched_count}</td>
+                    <td>{sim.expected_task_count}</td>
+                    <td>{riskBadge(sim.risk_level)}</td>
+                    <td>
+                      <button className="btn-ghost" onClick={() => void openSimulationDetail(sim.simulation_id)}>
+                        查看详情
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {simulations.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="py-2 text-slate-400">暂无仿真记录</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* 9. 风险检查 */}
+      {!loading && tab === "risk" && (
+        <section className="space-y-3">
+          <div className="card space-y-2">
+            <h2 className="text-sm font-semibold">规则静态风险检查</h2>
+            <div className="grid gap-2 md:grid-cols-2">
+              <select
+                className="input"
+                aria-label="风险检查规则"
+                value={simForm.rule_id}
+                onChange={(event) => setSimForm((prev) => ({ ...prev, rule_id: event.target.value }))}
+              >
+                <option value="">选择规则</option>
+                {rules.map((rule) => (
+                  <option key={rule.id} value={rule.id}>
+                    {rule.name}（v{rule.current_version}）
+                  </option>
+                ))}
+              </select>
+              <input
+                className="input"
+                aria-label="风险检查规则版本"
+                placeholder="规则版本（留空 = 当前版本）"
+                value={simForm.rule_version}
+                onChange={(event) => setSimForm((prev) => ({ ...prev, rule_version: event.target.value }))}
+              />
+            </div>
+            <button className="btn" onClick={() => void runRiskCheck()} disabled={actionBusy || !simForm.rule_id}>
+              执行风险检查
+            </button>
+          </div>
+
+          {riskResult && (
+            <div className="card space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold">检查结果（v{riskResult.rule_version}，当前 v{riskResult.current_version}）</h2>
+                {riskBadge(riskResult.risk_level)}
+                {riskResult.blocking && <span className="rounded bg-red-50 px-1.5 py-0.5 text-[11px] text-red-700">阻断发布</span>}
+              </div>
+              <p className="text-xs text-slate-500">
+                暂停：{pauseText(riskResult.pause)}；近 24h 失败运行：{riskResult.recent_failures?.run_failed ?? 0}，失败事件：{riskResult.recent_failures?.event_failed ?? 0}
+              </p>
+              {riskResult.findings.length === 0 ? (
+                <p className="text-xs text-emerald-700">未发现风险项。</p>
+              ) : (
+                <ul className="space-y-2">
+                  {riskResult.findings.map((finding, index) => (
+                    <li key={`${finding.code}-${index}`} className="rounded border border-slate-200 p-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-mono">{finding.code}</span>
+                        {riskBadge(finding.level)}
+                        <span className="text-slate-400">影响范围：{finding.scope || "规则"}</span>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-600">{finding.reason}</p>
+                      <p className="mt-0.5 text-xs text-slate-500">建议：{finding.suggestion}</p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 10. 安全发布与历史 */}
+      {!loading && tab === "release" && (
+        <section className="space-y-3">
+          <div className="card space-y-2">
+            <h2 className="text-sm font-semibold">安全发布（人工授权）</h2>
+            <div className="grid gap-2 md:grid-cols-2">
+              <select
+                className="input"
+                aria-label="发布规则"
+                value={releaseForm.rule_id}
+                onChange={(event) => setReleaseForm((prev) => ({ ...prev, rule_id: event.target.value }))}
+              >
+                <option value="">选择规则</option>
+                {rules.map((rule) => (
+                  <option key={rule.id} value={rule.id}>
+                    {rule.name}（v{rule.current_version}）
+                  </option>
+                ))}
+              </select>
+              <select
+                className="input"
+                aria-label="发布仿真凭据"
+                value={releaseForm.simulation_id}
+                onChange={(event) => setReleaseForm((prev) => ({ ...prev, simulation_id: event.target.value }))}
+              >
+                <option value="">选择成功仿真记录（留空 = 自动取当前版本最近一次）</option>
+                {simulations
+                  .filter((sim) => sim.simulation_status === "completed")
+                  .map((sim) => (
+                    <option key={sim.simulation_id} value={sim.simulation_id}>
+                      v{sim.rule_version}（匹配 {sim.matched_count}，{RISK_LEVEL_LABELS[sim.risk_level] ?? sim.risk_level}）
+                    </option>
+                  ))}
+              </select>
+            </div>
+            {canAdmin ? (
+              <input
+                className="input"
+                aria-label="发布授权说明"
+                placeholder="人工授权说明（必填，至少 2 字，用于审计记录）"
+                value={releaseForm.authorization_note}
+                onChange={(event) => setReleaseForm((prev) => ({ ...prev, authorization_note: event.target.value }))}
+              />
+            ) : (
+              <p className="text-xs text-slate-400">需要 content.publish 权限才能发起发布（后端仍强制校验）。</p>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <button
+                className="btn-ghost"
+                onClick={() => void runReleaseValidation()}
+                disabled={actionBusy || !releaseForm.rule_id}
+              >
+                发布前校验
+              </button>
+              {canAdmin && (
+                <button
+                  className="btn"
+                  onClick={() => void submitRelease()}
+                  disabled={
+                    actionBusy ||
+                    !releaseForm.rule_id ||
+                    releaseForm.authorization_note.trim().length < 2 ||
+                    (releaseEval && !releaseEval.can_release)
+                  }
+                >
+                  人工授权发布
+                </button>
+              )}
+            </div>
+          </div>
+
+          {releaseEval && (
+            <div className="card space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold">发布条件评估（当前 v{releaseEval.current_version}，状态：{releaseEval.current_status}）</h2>
+                {releaseEval.can_release ? (
+                  <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] text-emerald-700">满足发布条件</span>
+                ) : (
+                  <span className="rounded bg-red-50 px-1.5 py-0.5 text-[11px] text-red-700">不满足发布条件</span>
+                )}
+                {riskBadge(releaseEval.risk_level)}
+              </div>
+              <p className="text-xs text-slate-500">暂停：{pauseText(releaseEval.pause)}</p>
+              {releaseEval.blocking.length === 0 ? (
+                <p className="text-xs text-emerald-700">无阻塞原因。</p>
+              ) : (
+                <ul className="space-y-1">
+                  {releaseEval.blocking.map((item, index) => (
+                    <li key={`${item.code}-${index}`} className="text-xs text-slate-600">
+                      · [{item.code}] {item.reason} — {item.suggestion}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {releaseEval.latest_valid_simulation && (
+                <p className="text-xs text-slate-500">
+                  最近有效仿真：v{releaseEval.latest_valid_simulation.rule_version}（匹配 {releaseEval.latest_valid_simulation.matched_count}，风险 {RISK_LEVEL_LABELS[releaseEval.latest_valid_simulation.risk_level] ?? releaseEval.latest_valid_simulation.risk_level}），{formatDate(releaseEval.latest_valid_simulation.created_at)}
+                </p>
+              )}
+            </div>
+          )}
+
+          <div className="card">
+            <h2 className="text-sm font-semibold">历史发布记录</h2>
+            <table className="mt-2 w-full text-xs">
+              <thead>
+                <tr className="text-left text-slate-500">
+                  <th className="py-1">时间</th>
+                  <th>版本</th>
+                  <th>状态变更</th>
+                  <th>风险</th>
+                  <th>授权说明</th>
+                  <th>操作人</th>
+                  <th>仿真凭据</th>
+                </tr>
+              </thead>
+              <tbody>
+                {releases.map((row) => (
+                  <tr key={row.release_id} className="border-t border-slate-100">
+                    <td className="py-1">{formatDate(row.created_at)}</td>
+                    <td>v{row.rule_version}</td>
+                    <td>{row.from_status} → {row.to_status}</td>
+                    <td>{riskBadge(row.risk_level)}</td>
+                    <td className="break-all">{row.authorization_note}</td>
+                    <td>{row.released_by}</td>
+                    <td>{row.simulation_rule_version ? `v${row.simulation_rule_version}` : "—"}</td>
+                  </tr>
+                ))}
+                {releases.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="py-2 text-slate-400">暂无发布记录（先选择规则后自动加载）</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* 11. 安全控制 */}
       {!loading && tab === "security" && (
         <section className="space-y-3">
           <div className="card space-y-2">

@@ -166,101 +166,38 @@ def check_preconditions(
     - `no_blocked_tasks`：指定 M16 计划下无阻塞任务
 
     配置来自运行实例**固化**的 rule_snapshot，绝不重新读取当前规则。
+
+    P4-M18：实现统一委托 `rulespec.evaluate_preconditions`，仿真与真实执行共用同一
+    前置条件判定，避免两套口径。
     """
-    from app.models.growth_execution import GrowthExecutionPlan, GrowthExecutionTask
+    from app.growth_automation import rulespec
 
-    raw = rule_snapshot.get("preconditions")
-    if raw is None:
-        single = rule_snapshot.get("precondition") or {}
-        raw = [single] if single else []
-    if isinstance(raw, dict):
-        raw = [raw]
-
-    detail: dict[str, Any] = {"checked": [], "unsatisfied": []}
-
-    def wait(reason: str, extra: dict[str, Any]) -> tuple[bool, str, dict[str, Any]]:
-        detail["unsatisfied"].append(extra)
-        return False, reason, detail
-
-    for item in raw:
-        if isinstance(item, str):
-            ptype, config = item, {}
-        elif isinstance(item, dict):
-            ptype = item.get("type", "")
-            config = dict(item.get("config") or item)
-            config.pop("type", None)
-        else:
-            ptype, config = "", {}
-        detail["checked"].append(ptype)
-
-        if ptype in ("dependency_satisfied", "dependencies_completed"):
-            unsatisfied = _unsatisfied_dependencies(db, run)
-            if unsatisfied:
-                return wait(
-                    f"等待依赖完成：{len(unsatisfied)} 个依赖运行实例未成功",
-                    {"type": ptype, "run_ids": [str(r) for r in unsatisfied]},
-                )
-
-        elif ptype == "task_completed":
-            task_id = config.get("task_id") or config.get("execution_task_id")
-            if task_id:
-                task = db.get(GrowthExecutionTask, uuid.UUID(str(task_id)))
-                if task is None or task.status != "completed":
-                    return wait(
-                        f"等待任务完成：{task_id}",
-                        {"type": ptype, "task_id": str(task_id)},
-                    )
-
-        elif ptype in ("all_tasks_completed", "no_blocked_tasks"):
-            plan_id = config.get("execution_plan_id") or run.execution_plan_id
-            if not plan_id:
-                continue
-            plan = db.get(GrowthExecutionPlan, uuid.UUID(str(plan_id)))
-            if plan is None:
-                return wait(f"执行计划不存在：{plan_id}", {"type": ptype, "plan_id": str(plan_id)})
-            tasks = db.scalars(
-                select(GrowthExecutionTask).where(
-                    GrowthExecutionTask.execution_plan_id == plan.id
-                )
-            ).all()
-            if ptype == "no_blocked_tasks":
-                blocked = [str(t.id) for t in tasks if t.status == "blocked"]
-                if blocked:
-                    return wait(
-                        f"存在阻塞任务：{', '.join(blocked)}",
-                        {"type": ptype, "task_ids": blocked},
-                    )
-            else:
-                incomplete = [
-                    str(t.id) for t in tasks
-                    if t.status not in ("completed", "cancelled")
-                ]
-                if incomplete or not tasks:
-                    return wait(
-                        f"等待计划内任务完成：{len(incomplete)} 个未完成",
-                        {"type": ptype, "task_ids": incomplete},
-                    )
-
-        # 未知前置条件类型：保守处理为不满足（防止绕过检查）
-        else:
-            return wait(f"未知前置条件类型：{ptype}", {"type": ptype, "error": "未知前置条件类型"})
-
-    return True, "", detail
+    return rulespec.evaluate_preconditions(
+        db,
+        rule_snapshot,
+        dependency_run_ids=_dependency_run_ids(db, run),
+        fallback_plan_id=run.execution_plan_id,
+    )
 
 
-def _unsatisfied_dependencies(
-    db: Session, run: GrowthAutomationRun
-) -> list[uuid.UUID]:
+def _dependency_run_ids(db: Session, run: GrowthAutomationRun) -> list[uuid.UUID]:
+    """运行实例声明的依赖运行实例 ID 列表。"""
     deps = db.scalars(
         select(GrowthAutomationDependency).where(
             GrowthAutomationDependency.run_id == run.id
         )
     ).all()
+    return [dep.depends_on_run_id for dep in deps]
+
+
+def _unsatisfied_dependencies(
+    db: Session, run: GrowthAutomationRun
+) -> list[uuid.UUID]:
     unsatisfied: list[uuid.UUID] = []
-    for dep in deps:
-        dep_run = db.get(GrowthAutomationRun, dep.depends_on_run_id)
+    for dep_id in _dependency_run_ids(db, run):
+        dep_run = db.get(GrowthAutomationRun, dep_id)
         if dep_run is None or dep_run.status != "succeeded":
-            unsatisfied.append(dep.depends_on_run_id)
+            unsatisfied.append(dep_id)
     return unsatisfied
 
 

@@ -16,7 +16,16 @@ from sqlalchemy.orm import Session
 from app.auth.context import AuthContext
 from app.auth.dependencies import get_auth_context, require_permission
 from app.db.session import get_db
-from app.growth_automation import actions, matching, outbox, schemas
+from app.growth_automation import (
+    actions,
+    matching,
+    outbox,
+    release,
+    risk,
+    rulespec,
+    schemas,
+    simulation,
+)
 from app.growth_execution.service import ApiException
 from app.models import (
     GrowthAutomationEvent,
@@ -120,6 +129,91 @@ def rule_versions(
         }
         for r in rows
     ]
+
+
+# ============================================================
+# P4-M18 规则只读仿真与安全发布
+# ============================================================
+
+@router.post("/rules/{rule_id}/simulate", status_code=201, dependencies=EDIT)
+def simulate_rule(
+    rule_id: uuid.UUID,
+    payload: dict[str, Any] | None = None,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """执行规则只读仿真（不产生任何真实业务副作用）。"""
+    return simulation.run_simulation(db, auth, rule_id, payload or {})
+
+
+@router.get("/simulations", dependencies=VIEW)
+def list_simulations(
+    brand_id: uuid.UUID = Query(...),
+    rule_id: uuid.UUID | None = Query(None),
+    status: str | None = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    return {
+        "items": simulation.list_simulations(
+            db, auth, _resolve_brand(db, auth, brand_id), rule_id, status, limit
+        )
+    }
+
+
+@router.get("/simulations/{simulation_id}", dependencies=VIEW)
+def simulation_detail(
+    simulation_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    return simulation.get_simulation(db, auth, simulation_id)
+
+
+@router.get("/rules/{rule_id}/risk-check", dependencies=VIEW)
+def rule_risk_check(
+    rule_id: uuid.UUID,
+    rule_version: int | None = Query(None),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    rule = simulation.load_rule(db, auth, rule_id)
+    version, snapshot = simulation.load_version_snapshot(db, rule, rule_version)
+    pause = rulespec.pause_flags(db, rule.brand_id, rule.id)
+    result = risk.check_rule(db, rule, snapshot, pause=pause)
+    result["rule_version"] = version
+    return result
+
+
+@router.post("/rules/{rule_id}/validate-release", dependencies=ADMIN)
+def validate_release(
+    rule_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """发布前校验：返回是否满足发布条件与阻塞原因。"""
+    return release.evaluate_release(db, auth, rule_id)
+
+
+@router.post("/rules/{rule_id}/publish", dependencies=ADMIN)
+def publish_rule(
+    rule_id: uuid.UUID,
+    payload: dict[str, Any] | None = None,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """人工授权发布规则（必须提供有效仿真凭据与授权说明）。"""
+    return release.publish_rule(db, auth, rule_id, payload or {})
+
+
+@router.get("/rules/{rule_id}/release-history", dependencies=VIEW)
+def release_history(
+    rule_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    return {"items": release.list_releases(db, auth, rule_id)}
 
 
 # ============================================================

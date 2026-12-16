@@ -359,25 +359,18 @@ def serialize_rule(rule: GrowthAutomationRule) -> dict[str, Any]:
 # ============================================================
 
 def _rule_in_effective_window(rule: GrowthAutomationRule) -> bool:
-    """检查规则是否在生效时间范围内。"""
-    now = datetime.now(timezone.utc)
-    if rule.effective_from:
-        effective_from = (
-            rule.effective_from
-            if rule.effective_from.tzinfo
-            else rule.effective_from.replace(tzinfo=timezone.utc)
-        )
-        if now < effective_from:
-            return False
-    if rule.effective_to:
-        effective_to = (
-            rule.effective_to
-            if rule.effective_to.tzinfo
-            else rule.effective_to.replace(tzinfo=timezone.utc)
-        )
-        if now > effective_to:
-            return False
-    return True
+    """检查规则是否在生效时间范围内。
+
+    P4-M18：统一委托 `rulespec.in_effective_window`，保证真实执行与只读仿真同一口径。
+    """
+    from app.growth_automation import rulespec
+
+    return rulespec.in_effective_window(
+        {
+            "effective_from": rule.effective_from,
+            "effective_to": rule.effective_to,
+        }
+    )
 
 
 def _conditions_match(
@@ -385,37 +378,22 @@ def _conditions_match(
     event_payload: dict[str, Any],
     event: GrowthAutomationEvent,
 ) -> bool:
-    """检查结构化过滤条件（禁止任意代码执行）。"""
-    if not conditions:
-        return True
+    """检查结构化过滤条件（禁止任意代码执行）。
 
-    if "object_type" in conditions:
-        if event.object_type != str(conditions["object_type"]):
-            return False
+    P4-M18：统一委托 `rulespec.match_conditions`，仿真与真实执行共用同一判定实现。
+    """
+    from app.growth_automation import rulespec
 
-    if "object_id" in conditions:
-        if str(event.object_id) != str(conditions["object_id"]):
-            return False
-
-    payload_conditions = conditions.get("payload", {})
-    if isinstance(payload_conditions, dict):
-        for key, matcher in payload_conditions.items():
-            actual = event_payload.get(key)
-            if isinstance(matcher, dict):
-                if "equals" in matcher:
-                    if str(actual) != str(matcher["equals"]):
-                        return False
-                if "in" in matcher:
-                    if str(actual) not in [str(v) for v in matcher["in"]]:
-                        return False
-                if "not_in" in matcher:
-                    if str(actual) in [str(v) for v in matcher["not_in"]]:
-                        return False
-            else:
-                if str(actual) != str(matcher):
-                    return False
-
-    return True
+    outcome = rulespec.match_conditions(
+        conditions or {},
+        rulespec.EventSample(
+            event_type=event.event_type,
+            object_type=event.object_type or "",
+            object_id=str(event.object_id) if event.object_id else None,
+            payload=dict(event_payload or {}),
+        ),
+    )
+    return outcome.matched
 
 
 def match_rules(

@@ -57,6 +57,27 @@ vi.mock("@/lib/api", () => ({
       if (url.includes("scope=global")) return { items: [], total: 0 };
       return { items: [pauseRow()], total: 1 };
     }
+    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/simulate$/.test(url)) {
+      return simulationRow({ simulation_status: "completed", matched_count: 1, results: [simulationResult()] });
+    }
+    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/risk-check/.test(url)) {
+      return riskResult();
+    }
+    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/validate-release$/.test(url)) {
+      return releaseEvaluation();
+    }
+    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/publish$/.test(url)) {
+      return releaseRow();
+    }
+    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/release-history/.test(url)) {
+      return { items: [releaseRow()], total: 1 };
+    }
+    if (/\/api\/v1\/growth-automation\/simulations\/sim-1$/.test(url)) {
+      return simulationRow({ simulation_status: "completed", matched_count: 1, results: [simulationResult()] });
+    }
+    if (url.includes("/api/v1/growth-automation/simulations")) {
+      return { items: [simulationRow({ simulation_status: "completed", matched_count: 1 })], total: 1 };
+    }
     return {};
   }),
 }));
@@ -246,6 +267,110 @@ function pauseRow() {
     resumed_by: null,
     resumed_at: null,
     active: true,
+  };
+}
+
+function simulationResult() {
+  return {
+    sample_index: 1,
+    event_snapshot: { event_type: "task.completed", object_id: "t1", payload: { status: "done" } },
+    matched: true,
+    reason_code: null,
+    reason: null,
+    checks: {},
+    planned_action: { action_type: "create_task" },
+    expected_task_count: 1,
+  };
+}
+
+function simulationRow(overrides: Record<string, unknown> = {}) {
+  return {
+    simulation_id: "sim-1",
+    brand_id: "brand-1",
+    rule_id: "rule-1",
+    rule_version: 1,
+    simulation_status: "completed",
+    failure_reason: null,
+    input_snapshot: {},
+    rule_snapshot: {},
+    sample_count: 1,
+    matched_count: 1,
+    unmatched_count: 0,
+    expected_action_count: 1,
+    expected_task_count: 1,
+    risk_level: "low",
+    risk_reasons: [],
+    started_at: "2026-12-16T01:00:00+00:00",
+    finished_at: "2026-12-16T01:00:05+00:00",
+    created_by: "user:ops",
+    created_at: "2026-12-16T01:00:05+00:00",
+    is_simulation: true,
+    side_effects: "none",
+    ...overrides,
+  };
+}
+
+function riskResult() {
+  return {
+    rule_id: "rule-1",
+    brand_id: "brand-1",
+    rule_version: 1,
+    current_version: 1,
+    risk_level: "medium",
+    blocking: false,
+    findings: [
+      {
+        code: "TOO_BROAD_CONDITIONS",
+        level: "medium",
+        reason: "匹配条件过宽，可能匹配大量事件",
+        suggestion: "收紧触发条件，增加过滤维度",
+        scope: "rule",
+        detail: {},
+      },
+    ],
+    reasons: ["匹配条件过宽"],
+    suggestions: ["收紧触发条件"],
+    pause: { global: false, brand: false, rule: false, reason: "" },
+    recent_failures: { run_failed: 0, event_failed: 0 },
+    checked_at: "2026-12-16T01:00:00+00:00",
+  };
+}
+
+function releaseEvaluation() {
+  return {
+    rule_id: "rule-1",
+    brand_id: "brand-1",
+    current_version: 1,
+    current_status: "active",
+    can_release: true,
+    blocking: [],
+    risk_level: "low",
+    risk_findings: [],
+    pause: { global: false, brand: false, rule: false, reason: "" },
+    latest_valid_simulation: simulationRow({ simulation_status: "completed", matched_count: 1 }),
+    authorized: true,
+    checked_at: "2026-12-16T01:00:00+00:00",
+  };
+}
+
+function releaseRow() {
+  return {
+    release_id: "rel-1",
+    brand_id: "brand-1",
+    rule_id: "rule-1",
+    rule_version: 1,
+    simulation_id: "sim-1",
+    simulation_rule_version: 1,
+    risk_level: "low",
+    risk_reasons: [],
+    from_status: "draft",
+    to_status: "active",
+    authorized: true,
+    authorization_note: "运营确认仿真通过后发布",
+    release_status: "released",
+    pause_snapshot: { global: false, brand: false, rule: false, reason: "" },
+    released_by: "user:ops",
+    created_at: "2026-12-16T01:05:00+00:00",
   };
 }
 
@@ -458,5 +583,122 @@ describe("P4-M17 增长执行自动化工作台", () => {
     render(<GrowthAutomationPanel />);
 
     await waitFor(() => expect(screen.getByText(/500: 自动化服务异常/)).toBeTruthy());
+  });
+
+  // ---- P4-M18 仿真 / 风险 / 安全发布 ----
+
+  it("仿真页执行真实仿真并展示匹配结果与预计任务数", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则仿真"));
+
+    await waitFor(() => expect(screen.getByText("规则只读仿真")).toBeTruthy());
+    expect(screen.getByText(/不创建任务、不生成运行实例、不写真实回执/)).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("选择仿真规则"), { target: { value: "rule-1" } });
+    fireEvent.click(screen.getByText("执行仿真"));
+
+    await waitFor(() =>
+      expect(
+        state.calls.some(
+          (call) => call.method === "POST" && call.url === "/api/v1/growth-automation/rules/rule-1/simulate",
+        ),
+      ).toBe(true),
+    );
+    expect(await screen.findByText(/仿真完成：1 匹配/)).toBeTruthy();
+    expect(screen.getByText("预计任务：1")).toBeTruthy();
+    expect(screen.getByText("仿真历史（独立存储，与真实执行完全隔离）")).toBeTruthy();
+  });
+
+  it("仿真详情页可查看单个仿真结果明细", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则仿真"));
+
+    await waitFor(() => expect(screen.getByText("查看详情")).toBeTruthy());
+    fireEvent.click(screen.getByText("查看详情"));
+
+    await waitFor(() =>
+      expect(state.calls.some((call) => call.url === "/api/v1/growth-automation/simulations/sim-1")).toBe(true),
+    );
+    expect(await screen.findByText(/仿真详情（v1）/)).toBeTruthy();
+  });
+
+  it("风险检查页展示风险等级、原因与修复建议", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("风险检查"));
+
+    fireEvent.change(screen.getByLabelText("风险检查规则"), { target: { value: "rule-1" } });
+    fireEvent.click(screen.getByText("执行风险检查"));
+
+    await waitFor(() =>
+      expect(
+        state.calls.some(
+          (call) => call.method === "GET" && call.url.includes("/rules/rule-1/risk-check"),
+        ),
+      ).toBe(true),
+    );
+    expect(await screen.findByText(/检查结果（v1，当前 v1）/)).toBeTruthy();
+    expect(screen.getByText(/TOO_BROAD_CONDITIONS/)).toBeTruthy();
+    expect(screen.getByText(/匹配条件过宽，可能匹配大量事件/)).toBeTruthy();
+    expect(screen.getByText(/建议：收紧触发条件/)).toBeTruthy();
+  });
+
+  it("安全发布页执行发布前校验并展示阻塞原因或可发布状态", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("安全发布与历史"));
+
+    await waitFor(() => expect(screen.getByText("安全发布（人工授权）")).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText("发布规则"), { target: { value: "rule-1" } });
+    fireEvent.click(screen.getByText("发布前校验"));
+
+    await waitFor(() =>
+      expect(
+        state.calls.some(
+          (call) => call.method === "POST" && call.url === "/api/v1/growth-automation/rules/rule-1/validate-release",
+        ),
+      ).toBe(true),
+    );
+    expect(await screen.findByText("满足发布条件")).toBeTruthy();
+    expect(screen.getByText(/最近有效仿真：v1/)).toBeTruthy();
+  });
+
+  it("人工授权发布提交真实接口并记录授权说明", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("安全发布与历史"));
+
+    await waitFor(() => expect(screen.getByText("安全发布（人工授权）")).toBeTruthy());
+    fireEvent.change(screen.getByLabelText("发布规则"), { target: { value: "rule-1" } });
+    fireEvent.change(screen.getByLabelText("发布授权说明"), { target: { value: "运营确认仿真通过" } });
+    fireEvent.click(screen.getByText("人工授权发布"));
+
+    await waitFor(() => {
+      const created = state.calls.find(
+        (call) => call.method === "POST" && call.url === "/api/v1/growth-automation/rules/rule-1/publish",
+      );
+      expect(created?.body).toMatchObject({ authorized: true, authorization_note: "运营确认仿真通过" });
+    });
+    expect(await screen.findByText(/发布成功：v1/)).toBeTruthy();
+  });
+
+  it("只读角色看不到发布操作但可见只读提示", async () => {
+    loginAs("analyst");
+    render(<GrowthAutomationPanel />);
+
+    await waitFor(() => expect(screen.getByText("安全发布与历史")).toBeTruthy());
+    fireEvent.click(screen.getByText("安全发布与历史"));
+    await waitFor(() =>
+      expect(screen.getByText("需要 content.publish 权限才能发起发布（后端仍强制校验）。")).toBeTruthy(),
+    );
+    expect(screen.queryByText("人工授权发布")).toBeNull();
+  });
+
+  it("仿真接口 403 时展示无权限提示", async () => {
+    state.forbidden = true;
+    render(<GrowthAutomationPanel />);
+
+    await waitFor(() =>
+      expect(screen.getByText("无权限访问增长执行自动化（需要 content.view 权限）")).toBeTruthy(),
+    );
+    expect(screen.queryByText("规则仿真")).toBeNull();
   });
 });
