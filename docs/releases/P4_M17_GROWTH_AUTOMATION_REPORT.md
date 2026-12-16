@@ -240,4 +240,12 @@
 | R1 修复提交 | `fix(P4-M17): complete reliable automation execution loop`：迁移 0024 修正暂停作用域外键、运行实例自动执行闭环（dispatcher / state / 租约 / 三级暂停 / 重试）、动作回执幂等、M16/M13/M08/M10/M07/M12 真实业务事务接入 Outbox 事件、事件接入与执行闭环专项测试 |
 | 报告提交 | 本交付报告 |
 
-CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvector)`、`Frontend Checks (tsc + Vitest + Next build)`。推送 master 后以 CI 结果为准，本文档在功能提交时记录，CI 结论以仓库 Actions 页面为准。
+CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvector)`、`Frontend Checks (tsc + Vitest + Next build)`。
+
+R1 提交 `cf42964` 推送 master 后，CI Run `49758320278` 三 Job 全绿：
+
+- `Backend Tests (pytest)` ✓（4m51s）
+- `Database Migrations (Alembic + pgvector)` ✓（1m6s）
+- `Frontend Checks (tsc + Vitest + Next build)` ✓（1m25s）
+
+CI 结论以仓库 Actions 页面为准。
