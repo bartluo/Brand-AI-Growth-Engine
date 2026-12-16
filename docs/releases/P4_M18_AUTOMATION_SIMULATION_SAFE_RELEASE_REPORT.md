@@ -5,7 +5,7 @@
 - 状态：**已完成并推送，等待负责人基于远程仓库实际提交与 CI 结果进行阶段关闭**
 - 授权基线 SHA：`60be0a903725a00700e65b608290ba07e1e3f43f`（P4-M17 最终报告提交，master HEAD）
 - 功能提交 SHA：`a7e9d012baba9ac884d4a7f31783fb9b79ec273e`（提交 A，见第 10 节）
-- 报告提交 SHA：`__REPORT_COMMIT__`（提交 B，见第 10 节；最终 master HEAD 见第 10 节）
+- 报告提交 SHA：`6e00b01887173da92fde15edbf6c8217cb536ee0`（提交 B，见第 10 节；其后仅有一次报告 SHA 回填提交，代码不变）
 
 ---
 
@@ -193,7 +193,7 @@ M18 在 M17 之上**新增**仿真、风险检查、安全发布三层能力，�
 | --- | --- |
 | 授权基线 | `60be0a903725a00700e65b608290ba07e1e3f43f`（P4-M17 最终报告提交，master HEAD） |
 | 功能提交（A） | `a7e9d012baba9ac884d4a7f31783fb9b79ec273e` `feat(P4-M18): automation rule simulation & safe release`：统一匹配口径 rulespec、只读仿真服务、仿真/结果/发布数据模型与迁移 0025、静态风险检查、人工授权安全发布流程、7 个 API 端点、前端仿真/风险/发布工作台、M18 专项测试 40 项 |
-| 报告提交（B） | `__REPORT_COMMIT__` 本交付报告 |
+| 报告提交（B） | `6e00b01887173da92fde15edbf6c8217cb536ee0` `docs(P4-M18): 回填 CI Run 49812748327 三 Job 全绿与修复记录`：本交付报告，记录授权基线、功能提交、迁移版本、文件清单、API 清单、前端清单、测试结果与 CI 结果 |
 | 前端修复（C） | `64c32dfc7ec66620856ac0d1202688ed1f3edc03` `fix(P4-M18): resolve TS2322 boolean-null on release button disabled`：修复发布按钮 `disabled` 条件返回 `null` 的 TS2322 |
 | 前端修复（D） | `e049f5bf21ec3d2efee124612ba0bf2d663e2ae5` `fix(P4-M18): 修正前端 M18 测试 mock 路由顺序并对可选字段做空值保护`：修正测试 mock 中 `/rules` 通配分支抢先匹配 M18 子路由的问题；渲染区与列表赋值对可选字段做空数组兜底 |
 | 前端修复（E） | `a24fabdb9121ca89f16fda23b91429bf6b37da4a` `fix(P4-M18): 发布成功后静默重校验，避免覆盖发布成功提示`：发布成功后重校验改为静默模式，成功提示不再被清空 |
