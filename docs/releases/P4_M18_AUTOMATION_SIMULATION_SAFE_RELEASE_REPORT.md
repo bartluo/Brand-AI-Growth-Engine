@@ -198,7 +198,7 @@ M18 在 M17 之上**新增**仿真、风险检查、安全发布三层能力，�
 | 前端修复（D） | `e049f5bf21ec3d2efee124612ba0bf2d663e2ae5` `fix(P4-M18): 修正前端 M18 测试 mock 路由顺序并对可选字段做空值保护`：修正测试 mock 中 `/rules` 通配分支抢先匹配 M18 子路由的问题；渲染区与列表赋值对可选字段做空数组兜底 |
 | 前端修复（E） | `a24fabdb9121ca89f16fda23b91429bf6b37da4a` `fix(P4-M18): 发布成功后静默重校验，避免覆盖发布成功提示`：发布成功后重校验改为静默模式，成功提示不再被清空 |
 
-最终 master HEAD：`a24fabdb9121ca89f16fda23b91429bf6b37da4a`（提交 E，CI 全绿）。
+最终 master HEAD：`a24fabdb9121ca89f16fda23b91429bf6b37da4a`（提交 E，代码最终状态，CI Run `49812748327` 全绿）。
 
 CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvector)`、`Frontend Checks (tsc + Vitest + Next build)`。
 
@@ -262,6 +262,7 @@ CI 结果：Run `49812748327` 中 `Frontend Checks` 全绿，`growth-automation.
 > 推送 master 后由 GitHub Actions 自动触发。最终结果以仓库 Actions 页面为准。
 
 - CI Run ID：`49812748327`（对应 master HEAD `a24fabdb9121ca89f16fda23b91429bf6b37da4a`，整体结论 `success`）
+- 最终 master HEAD `5aa23cb6f56b19714a268769943e1ab7480bf47e` 的 Run `49814263237`：三 Job 同样全部 `success`（该提交仅文档回填，代码与 `a24fabd` 一致）
 - `Backend Tests (pytest)`：✅ success（Job ID `153469553273` 对应本 Run；pytest 全量 `933 passed, 3 skipped`）
 - `Database Migrations (Alembic + pgvector)`：✅ success（单 head 断言、全新库 upgrade head、重复 upgrade 幂等、downgrade base、再 upgrade head、最终 revision 全部通过）
 - `Frontend Checks (tsc + Vitest + Next build)`：✅ success（TypeScript 类型检查、Vitest 490 项、Next.js 生产构建全部通过）
