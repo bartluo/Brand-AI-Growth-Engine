@@ -80,6 +80,16 @@ from app.models.growth_execution import (
     GrowthExecutionTask,
     GrowthExecutionTaskHistory,
 )
+from app.models.growth_automation import (
+    GrowthAutomationDependency,
+    GrowthAutomationEvent,
+    GrowthAutomationPause,
+    GrowthAutomationRun,
+    GrowthAutomationRunHistory,
+    GrowthAutomationRule,
+    GrowthAutomationRuleVersion,
+    GrowthAutomationActionReceipt,
+)
 from app.models.seo_optimization import SEOOptimizationTask, SEOOptimizationTaskHistory
 from app.models.tracking import (
     ConversionAttribution,
@@ -128,6 +138,11 @@ __all__ = [
     # P4-M16 增长执行编排与任务闭环
     "GrowthExecutionPlan", "GrowthExecutionPlanHistory",
     "GrowthExecutionTask", "GrowthExecutionTaskHistory",
+    # P4-M17 增长执行自动化与触发编排
+    "GrowthAutomationRule", "GrowthAutomationRuleVersion",
+    "GrowthAutomationEvent", "GrowthAutomationRun", "GrowthAutomationRunHistory",
+    "GrowthAutomationDependency", "GrowthAutomationActionReceipt",
+    "GrowthAutomationPause",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",

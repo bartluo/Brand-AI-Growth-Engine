@@ -127,12 +127,12 @@ type RoleCode = string;
 
 const ROLE_MENUS: Record<RoleCode, string[]> = {
   super_admin:  ["dashboard", "", "brands", "products", "facts", "knowledge", "search", "audits",
-                 "questions", "ai-tests", "ai-metrics", "content", "calendar", "campaigns", "analytics", "seo-optimization", "tracking", "growth-performance", "growth-execution", "publishing", "authority", "competitors", "growth", "reports", "audit-logs"],
+                 "questions", "ai-tests", "ai-metrics", "content", "calendar", "campaigns", "analytics", "seo-optimization", "tracking", "growth-performance", "growth-execution", "growth-automation", "publishing", "authority", "competitors", "growth", "reports", "audit-logs"],
   org_admin:    ["dashboard", "", "brands", "products", "facts", "knowledge", "search", "audits",
-                 "questions", "content", "calendar", "campaigns", "analytics", "seo-optimization", "tracking", "growth-performance", "growth-execution", "publishing", "authority", "competitors", "reports"],
+                 "questions", "content", "calendar", "campaigns", "analytics", "seo-optimization", "tracking", "growth-performance", "growth-execution", "growth-automation", "publishing", "authority", "competitors", "reports"],
   brand_manager:["dashboard", "", "brands", "products", "facts", "knowledge", "search", "audits",
-                 "content", "calendar", "campaigns", "analytics", "seo-optimization", "tracking", "growth-performance", "growth-execution", "publishing", "authority", "reports"],
-  content_editor:["dashboard", "", "facts", "knowledge", "search", "content", "calendar", "campaigns", "analytics", "seo-optimization", "tracking", "growth-performance", "growth-execution", "publishing"],
+                 "content", "calendar", "campaigns", "analytics", "seo-optimization", "tracking", "growth-performance", "growth-execution", "growth-automation", "publishing", "authority", "reports"],
+  content_editor:["dashboard", "", "facts", "knowledge", "search", "content", "calendar", "campaigns", "analytics", "seo-optimization", "tracking", "growth-performance", "growth-execution", "growth-automation", "publishing"],
   analyst:      ["dashboard", "", "analytics", "reports", "ai-metrics"],
   viewer:       ["dashboard", ""],
 };

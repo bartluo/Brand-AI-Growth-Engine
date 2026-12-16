@@ -2087,6 +2087,41 @@ def _apply_decision_action(
         to_status=target,
         note=(note or "").strip(),
     )
+    db.flush()
+    # P4-M17 Outbox 事件：决策状态变化（同事务写入，不丢失）
+    if action == "approve":
+        from app.growth_automation.outbox import publish_event
+        publish_event(
+            db,
+            event_type="decision.approved",
+            brand_id=row.brand_id,
+            object_type="decision",
+            object_id=row.id,
+            payload={"decision_id": str(row.id), "action": action, "actor": actor},
+            dedup_key=f"decision:{row.id}:approved:{row.current_version if hasattr(row, 'current_version') else previous}",
+        )
+    elif action == "reject":
+        from app.growth_automation.outbox import publish_event
+        publish_event(
+            db,
+            event_type="decision.rejected",
+            brand_id=row.brand_id,
+            object_type="decision",
+            object_id=row.id,
+            payload={"decision_id": str(row.id), "action": action, "actor": actor},
+            dedup_key=f"decision:{row.id}:rejected",
+        )
+    elif action == "complete":
+        from app.growth_automation.outbox import publish_event
+        publish_event(
+            db,
+            event_type="decision.completed",
+            brand_id=row.brand_id,
+            object_type="decision",
+            object_id=row.id,
+            payload={"decision_id": str(row.id), "action": action, "actor": actor},
+            dedup_key=f"decision:{row.id}:completed",
+        )
     db.commit()
     db.refresh(row)
     return serialize_decision(row)

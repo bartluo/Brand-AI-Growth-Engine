@@ -140,6 +140,7 @@ const PAGE_CASES: PageCase[] = [
   { name: "tracking", path: "/tracking", loader: () => import("@/app/tracking/page"), allowedRole: "brand_manager", deniedRole: "analyst", firstApi: "/api/v1/brands", intervalOnMount: false },
   { name: "growth-performance", path: "/growth-performance", loader: () => import("@/app/growth-performance/page"), allowedRole: "brand_manager", deniedRole: "analyst", firstApi: "/api/v1/brands", intervalOnMount: false },
   { name: "growth-execution", path: "/growth-execution", loader: () => import("@/app/growth-execution/page"), allowedRole: "brand_manager", deniedRole: "analyst", firstApi: "/api/v1/brands", intervalOnMount: false },
+  { name: "growth-automation", path: "/growth-automation", loader: () => import("@/app/growth-automation/page"), allowedRole: "brand_manager", deniedRole: "analyst", firstApi: "/api/v1/brands", intervalOnMount: false },
   { name: "ai-tests", path: "/ai-tests", loader: () => import("@/app/ai-tests/page"), allowedRole: "super_admin", deniedRole: "org_admin", firstApi: "/api/v1/brands", intervalOnMount: false },
   { name: "growth", path: "/growth", loader: () => import("@/app/growth/page"), allowedRole: "super_admin", deniedRole: "org_admin", firstApi: "/api/v1/brands", intervalOnMount: false },
   { name: "search", path: "/search", loader: () => import("@/app/search/page"), allowedRole: "content_editor", deniedRole: "viewer", firstApi: "/api/v1/brands", intervalOnMount: false },
@@ -201,7 +202,7 @@ afterEach(() => {
   document.cookie = "bage_access=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT";
 });
 
-describe("RISK-FE-1 页面级访问守卫接入（21 页）", () => {
+describe("RISK-FE-1 页面级访问守卫接入（22 页）", () => {
   // 前置：确认用例元数据中的角色假设与真实 canAccess 一致（防止测试自身角色写错导致假绿）。
   it("P0：用例角色假设与真实 canAccess 白名单一致", () => {
     for (const c of PAGE_CASES) {
