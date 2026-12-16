@@ -25,6 +25,7 @@ from app.adapters.publishing.wordpress import (
     to_html,
 )
 from app.db.session import SessionLocal
+from app.growth_automation.outbox import emit_business_event
 from app.models import (
     ContentAsset,
     ContentPlatformVariant,
@@ -426,6 +427,22 @@ def _succeed(record_id: uuid.UUID, asset_id: uuid.UUID | None, mode: str,
             asset.published_at = record.published_at
             asset.status = "published"
             asset.primary_platform = "wordpress"
+        # P4-M17-R1: 发布成功终态事件；dedup 用 attempts + 外部文章 id。
+        # 只放 id/状态/时间，禁止外部 URL、凭证等字段进入 payload。
+        emit_business_event(
+            db,
+            event_type="publishing.succeeded",
+            brand_id=record.brand_id,
+            object_type="publishing_record",
+            object_id=record.id,
+            dedup_key=f"m07:publishing:{record.id}:{record.attempts}:succeeded",
+            payload={
+                "record_id": record.id,
+                "asset_id": asset_id,
+                "status": record.publish_status,
+                "published_at": record.published_at,
+            },
+        )
         db.commit()
         return {
             "status": record.publish_status,
@@ -443,6 +460,23 @@ def _fail(record_id: uuid.UUID, code: str, message: str, *, retryable: bool,
         if record is None:  # pragma: no cover
             return {"status": "skipped", "reason": "record_not_found"}
         _set_failure(record, code, message, status=status)
+        # P4-M17-R1: 仅真实失败终态发事件（unknown 为中间态，不发）。
+        # 只放 id/错误码/attempts，禁止 error_message/凭证/URL 进入 payload。
+        if status == STATUS_FAILED:
+            emit_business_event(
+                db,
+                event_type="publishing.failed",
+                brand_id=record.brand_id,
+                object_type="publishing_record",
+                object_id=record.id,
+                dedup_key=f"m07:publishing:{record.id}:{record.attempts}:failed",
+                payload={
+                    "record_id": record.id,
+                    "status": record.publish_status,
+                    "error_code": record.last_error_code,
+                    "attempts": record.attempts,
+                },
+            )
         db.commit()
     logger.warning("发布失败: record=%s code=%s retryable=%s", record_id, code, retryable)
     return {"status": status, "error_code": code, "message": message, "retryable": retryable}

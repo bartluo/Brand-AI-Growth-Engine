@@ -10,6 +10,7 @@ from app.content_factory.context import build_generation_context
 from app.content_factory.generator import generate_content
 from app.content_factory.quality import fact_check, quality_score
 from app.db.session import SessionLocal
+from app.growth_automation.outbox import emit_business_event
 from app.models import ContentAsset, ContentTopic, ContentVersion
 
 ALLOWED_TRANSITIONS = {
@@ -121,7 +122,8 @@ def transition_asset(asset_id: uuid.UUID, action: str, note: str | None = None,
         allowed = ALLOWED_TRANSITIONS[action]
         if asset.status not in allowed:
             raise ValueError(f"不允许从 {asset.status} 执行 {action}")
-        asset.status = allowed[asset.status]
+        from_status = asset.status
+        asset.status = allowed[from_status]
         if action == "reject":
             asset.reviewer_note = note
         elif action == "approve" and note:
@@ -132,6 +134,26 @@ def transition_asset(asset_id: uuid.UUID, action: str, note: str | None = None,
         # 审核动作产生新版本，保留审核轨迹（change_note 为稳定动作标签，note 为审核说明）
         asset.current_version += 1
         _snapshot(db, asset, change_note or note or action, created_by=created_by)
+        # P4-M17-R1: 审核状态变更事件（仅 approve/reject 由 reviewing 流出的真实审核动作）。
+        # dedup 用 asset.id + current_version + 目标状态（每次审核版本号递增，稳定且支持多次审核）。
+        # 只放 id/状态/版本/actor，禁止 reviewer_note/change_note 等自由文本进入 payload。
+        if action in ("approve", "reject"):
+            emit_business_event(
+                db,
+                event_type="content.review_status_changed",
+                brand_id=asset.brand_id,
+                object_type="content_asset",
+                object_id=asset.id,
+                dedup_key=f"m08:content-review:{asset.id}:v{asset.current_version}:{asset.status}",
+                payload={
+                    "asset_id": asset.id,
+                    "from_status": from_status,
+                    "to_status": asset.status,
+                    "action": action,
+                    "version": asset.current_version,
+                    "actor": created_by,
+                },
+            )
         db.commit()
         db.refresh(asset)
         return asset

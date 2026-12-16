@@ -7,6 +7,7 @@ RBAC：读取 content.view / 编辑 content.edit / 全局暂停 content.publish
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
@@ -21,7 +22,6 @@ from app.models import (
     GrowthAutomationEvent,
     GrowthAutomationPause,
     GrowthAutomationRun,
-    GrowthAutomationRunHistory,
     GrowthAutomationRule,
     GrowthAutomationRuleVersion,
 )
@@ -201,38 +201,19 @@ def retry_run(
     db: Session = Depends(get_db),
     auth: AuthContext = Depends(get_auth_context),
 ):
-    """人工重执行失败任务（保留旧历史）。"""
-    from datetime import datetime, timezone
-    from app.models import GrowthAutomationRun
+    """人工授权重试 failed / manual_review 实例（保留完整历史）。"""
+    from app.growth_automation import dispatcher
 
     run = db.get(GrowthAutomationRun, run_id)
     if run is None:
         _raise(404, "RUN_NOT_FOUND", "运行实例不存在")
     _resolve_brand(db, auth, run.brand_id)
-    if run.status not in ("failed",):
-        _raise(409, "INVALID_RUN_STATUS", f"运行实例状态 {run.status} 不可重执行")
-
-    actor = _actor(auth)
-    old_status = run.status
-    run.status = "pending"
-    run.retry_count = 0
-    run.failure_reason = None
-    run.failure_class = None
-    db.add(
-        GrowthAutomationRunHistory(
-            run_id=run.id,
-            brand_id=run.brand_id,
-            action="retry",
-            from_status=old_status,
-            to_status="pending",
-            actor=actor,
-            note="人工重执行",
-            payload={},
+    try:
+        return dispatcher.manual_retry(
+            db, run_id, _actor(auth), "人工重执行（明确授权）"
         )
-    )
-    db.commit()
-    db.refresh(run)
-    return schemas.serialize_run(run)
+    except Exception as exc:
+        _raise(409, "INVALID_RUN_STATUS", str(exc))
 
 
 @router.post("/runs/{run_id}/cancel", dependencies=EDIT)
@@ -243,32 +224,25 @@ def cancel_run(
     auth: AuthContext = Depends(get_auth_context),
 ):
     """取消运行实例。"""
-    from app.models import GrowthAutomationRun
+    from app.growth_automation import dispatcher
+    from app.growth_automation.state import InvalidTransition
 
     run = db.get(GrowthAutomationRun, run_id)
     if run is None:
         _raise(404, "RUN_NOT_FOUND", "运行实例不存在")
     _resolve_brand(db, auth, run.brand_id)
-    if run.status in ("succeeded", "cancelled", "failed"):
-        _raise(409, "INVALID_RUN_STATUS", f"运行实例状态 {run.status} 不可取消")
 
     actor = _actor(auth)
-    old_status = run.status
-    run.status = "cancelled"
-    run.finished_at = datetime.now(timezone.utc)
     reason = (payload or {}).get("reason", "")
-    db.add(
-        GrowthAutomationRunHistory(
-            run_id=run.id,
-            brand_id=run.brand_id,
-            action="cancel",
-            from_status=old_status,
-            to_status="cancelled",
-            actor=actor,
-            note=reason,
-            payload={},
+    try:
+        dispatcher.transition(
+            db, run, "cancelled", action="cancel",
+            actor=actor, note=reason,
         )
-    )
+        run.finished_at = datetime.now(timezone.utc)
+    except InvalidTransition as exc:
+        db.rollback()
+        _raise(409, "INVALID_RUN_STATUS", str(exc))
     db.commit()
     db.refresh(run)
     return schemas.serialize_run(run)
@@ -281,35 +255,26 @@ def assign_manual_review(
     db: Session = Depends(get_db),
     auth: AuthContext = Depends(get_auth_context),
 ):
-    """人工接管：将运行实例标记为 manual_review。"""
-    from datetime import datetime, timezone
-    from app.models import GrowthAutomationRun
+    """人工接管：将运行实例标记为 manual_review（状态机校验 + 审计历史）。"""
+    from app.growth_automation import dispatcher
 
     run = db.get(GrowthAutomationRun, run_id)
     if run is None:
         _raise(404, "RUN_NOT_FOUND", "运行实例不存在")
     _resolve_brand(db, auth, run.brand_id)
-    if run.status in ("succeeded", "cancelled"):
-        _raise(409, "INVALID_RUN_STATUS", f"运行实例状态 {run.status} 不可人工接管")
 
     actor = _actor(auth)
-    old_status = run.status
-    run.status = "manual_review"
     run.manual_review_reason = (payload or {}).get("reason", "人工接管")
     run.manual_review_by = actor
     run.manual_review_at = datetime.now(timezone.utc)
-    db.add(
-        GrowthAutomationRunHistory(
-            run_id=run.id,
-            brand_id=run.brand_id,
-            action="manual_review",
-            from_status=old_status,
-            to_status="manual_review",
-            actor=actor,
-            note=run.manual_review_reason,
-            payload={},
+    try:
+        dispatcher.transition(
+            db, run, "manual_review", action="manual_review",
+            actor=actor, note=run.manual_review_reason,
         )
-    )
+    except Exception as exc:
+        db.rollback()
+        _raise(409, "INVALID_RUN_STATUS", str(exc))
     db.commit()
     db.refresh(run)
     return schemas.serialize_run(run)

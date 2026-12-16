@@ -16,6 +16,7 @@ from app.auth.context import AuthContext
 from app.auth.resolver import ResolvedUser
 from app.content_factory.platform_adapter import PLATFORM_SPECS
 from app.core.exceptions import AppError, ConflictError, NotFoundError, ValidationError
+from app.growth_automation.outbox import emit_business_event
 from app.models import (
     ApiKey,
     ContentAsset,
@@ -650,6 +651,21 @@ def cancel_schedule(db: Session, schedule_id: uuid.UUID, ctx: AuthContext):
     schedule.last_error_code = None
     schedule.last_error_message = None
     schedule.updated_by = actor(ctx)
+    # P4-M17-R1: 排期取消事件（真实状态流转→cancelled）。
+    emit_business_event(
+        db,
+        event_type="schedule.status_changed",
+        brand_id=schedule.brand_id,
+        object_type="content_schedule",
+        object_id=schedule.id,
+        dedup_key=f"m10:schedule:{schedule.id}:{schedule.execution_attempt}:cancelled",
+        payload={
+            "schedule_id": schedule.id,
+            "to_status": "cancelled",
+            "attempt": schedule.execution_attempt,
+            "actor": actor(ctx),
+        },
+    )
     db.commit()
     db.refresh(schedule)
     return schedule
@@ -688,6 +704,21 @@ def retry_schedule(db: Session, schedule_id: uuid.UUID, ctx: AuthContext):
     schedule.last_error_message = None
     schedule.updated_by = actor(ctx)
     # publishing_record_id 保留最近一次尝试的追溯；新尝试会创建新记录
+    # P4-M17-R1: 排期重试事件（失败→scheduled，attempt 已递增，作为稳定幂等键）。
+    emit_business_event(
+        db,
+        event_type="schedule.status_changed",
+        brand_id=schedule.brand_id,
+        object_type="content_schedule",
+        object_id=schedule.id,
+        dedup_key=f"m10:schedule:{schedule.id}:{schedule.execution_attempt}:scheduled",
+        payload={
+            "schedule_id": schedule.id,
+            "to_status": "scheduled",
+            "attempt": schedule.execution_attempt,
+            "actor": actor(ctx),
+        },
+    )
     db.commit()
     db.refresh(schedule)
     return schedule
@@ -876,8 +907,24 @@ async def run_due_schedule(
                 code=record.last_error_code if record else "publish_failed",
                 message=record.last_error_message if record else str(result),
             )
-        db.commit()
+        # P4-M17-R1: 排期最终状态变更事件（覆盖 published/needs_review/failed/publishing）。
+        # 用 final_status + attempt 作稳定键；只放 id/状态/错误码/attempt，禁止 message 自由文本。
         final_status = schedule.schedule_status
+        emit_business_event(
+            db,
+            event_type="schedule.status_changed",
+            brand_id=schedule.brand_id,
+            object_type="content_schedule",
+            object_id=schedule.id,
+            dedup_key=f"m10:schedule:{schedule.id}:{schedule.execution_attempt}:{final_status}",
+            payload={
+                "schedule_id": schedule.id,
+                "to_status": final_status,
+                "attempt": schedule.execution_attempt,
+                "error_code": schedule.last_error_code,
+            },
+        )
+        db.commit()
     return {"status": final_status, "result": result}
 
 

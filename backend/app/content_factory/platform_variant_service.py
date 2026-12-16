@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.content_factory.platform_adapter import PLATFORM_SPECS, _check_rules, adapt_to_platform
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.growth_automation.outbox import emit_business_event
 from app.models.content import ContentAsset
 from app.models.platform_variant import (
     ContentPlatformVariant,
@@ -445,12 +446,32 @@ def transition_variant(
                 "平台规则检查未通过，批准前需在说明中写明例外原因（含 force 或 例外）"
             )
 
+    from_status = current.review_status
     current.review_status = target_status
     current.review_note = note
     current.reviewed_by = actor
     current.reviewed_at = now()
     variant.review_status = target_status
     variant.updated_at = now()
+    # P4-M17-R1: 平台版本审核状态变更事件（仅 approve/reject 审核动作）。
+    # 只放 id/状态/版本/actor，禁止 review_note 自由文本进入 payload。
+    if action in ("approve", "reject"):
+        emit_business_event(
+            db,
+            event_type="content.review_status_changed",
+            brand_id=variant.brand_id,
+            object_type="content_platform_variant",
+            object_id=variant.id,
+            dedup_key=f"m08:variant-review:{variant.id}:v{current.version}:{target_status}",
+            payload={
+                "variant_id": variant.id,
+                "from_status": from_status,
+                "to_status": target_status,
+                "action": action,
+                "version": current.version,
+                "actor": actor,
+            },
+        )
     db.commit()
     db.refresh(current)
     db.refresh(variant)

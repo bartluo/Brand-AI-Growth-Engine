@@ -373,9 +373,9 @@ class GrowthAutomationPause(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     scope: Mapped[str] = mapped_column(String(20), nullable=False)  # global / brand / rule
-    scope_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE")
-    )
+    # scope_id 按 scope 区分：global=None、brand=brand_id、rule=rule_id
+    # R1 修正：不再对 brands.id 建外键（规则级暂停需要存 rule_id）
+    scope_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     brand_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("brands.id", ondelete="RESTRICT")
     )

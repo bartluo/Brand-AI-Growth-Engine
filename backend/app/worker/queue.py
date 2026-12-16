@@ -41,6 +41,7 @@ from app.auth.worker_claim import (
 )
 from app.core.config import settings
 from app.db.session import SessionLocal
+from app.growth_automation.dispatcher import dispatch_due_automation_runs
 from app.growth_automation.outbox import dispatch_due_automation_events
 # 业务 pipeline 函数延迟 import（Worker 内部按需加载，避免顶层 pgvector 依赖链阻塞模块加载）
 
@@ -1248,6 +1249,7 @@ class WorkerSettings:
         scan_seo_opportunities,
         purge_tracking_retention,
         dispatch_due_automation_events,
+        dispatch_due_automation_runs,
     ]
     # P4-M10：数据库是排期事实来源，Worker 重启后仍可由周期扫描恢复。
     # P4-M12：数据源同步同样以数据库任务记录为准，按到期时间增量补采。
@@ -1255,6 +1257,8 @@ class WorkerSettings:
         cron(dispatch_due_content_schedules, second={0, 30}),
         cron(recover_stale_content_schedules, second=0),
         cron(dispatch_due_automation_events, second={15, 45}),
+        # P4-M17-R1：阶段二——运行实例真实执行（与事件扫描分离，不把"创建实例"当"执行完成"）
+        cron(dispatch_due_automation_runs, second={5, 35}),
         cron(sync_due_analytics_connections, hour={3}, minute={20}),
         cron(scan_seo_opportunities, hour={4}, minute={10}),
         cron(purge_tracking_retention, hour={4}, minute={30}),

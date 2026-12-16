@@ -3,7 +3,7 @@
 - 模块：P4-M17 增长执行自动化与触发编排
 - 链路：业务事件 → 规则匹配 → 前置条件检查 → 自动化运行实例 → 执行动作 → 幂等回执 → M16 执行任务更新 → 执行历史
 - 分支：`master`
-- 迁移：`0023`（`down_revision = 0022`，单 head）
+- 迁移：`0024`（`down_revision = 0023`，单 head）
 - API 前缀：`/api/v1/growth-automation`
 - 前端页面：`/growth-automation`
 
@@ -29,7 +29,9 @@
 
 ## 2. 数据模型与迁移
 
-迁移文件：`backend/alembic/versions/0023_growth_automation.py`，`revision = "0023"`，`down_revision = "0022"`。
+迁移文件：
+- `backend/alembic/versions/0023_growth_automation.py`，`revision = "0023"`，`down_revision = "0022"`。
+- `backend/alembic/versions/0024_fix_growth_automation_pause_scope_fk.py`，`revision = "0024"`，`down_revision = "0023"`。修正 `growth_automation_pauses.scope` 外键作用域（全局 / 品牌 / 规则三级暂停）。
 
 | 表 | 作用 | 关键约束 |
 | --- | --- | --- |
@@ -50,11 +52,19 @@
 ## 3. 事件处理机制（Transactional Outbox）
 
 - 业务事务内同事务写入 `growth_automation_events` 行（`status = pending`），业务回滚则事件一并回滚，业务提交则事件必然落库，不存在“业务成功但事件丢失”。
+- 统一入口 `emit_business_event`（`backend/app/growth_automation/outbox.py`）：内部 `_json_safe` 归一 UUID / datetime 等非 JSON 原生类型，保证 payload 可序列化。
 - Worker 周期扫描器 `dispatch_due_automation_events` 注册于 `backend/app/worker/queue.py`，`cron(second={15, 45})`。
 - 领取采用 `SELECT ... FOR UPDATE SKIP LOCKED` + `claimed_by` / `claimed_at` 租约，多 Worker 并发不重复处理。
-- 去重：`dedup_key` 部分唯一索引；重复投递在 `publish_event` 阶段即抛 `OutboxError`，不进入后续匹配。
+- 去重：`dedup_key` 部分唯一索引；重复投递经 `publish_event_safely` 以 SAVEPOINT 去重，不中断业务事务；`publish_event` 阶段即抛 `OutboxError`，不进入后续匹配。
 - 乱序与重试：事件按 `created_at` 顺序领取；处理异常时 `retry_count + 1`，小于 3 回到 `pending`，达到上限置 `failed`，不允许无限重试。
-- 已接入事件类型（17 种白名单）：`decision.approved` / `decision.rejected` / `decision.completed`、`plan.*`、`task.*`、`seo_optimization.completed`、`content.review_status_changed`、`schedule.status_changed`、`publishing.succeeded` / `publishing.failed`、`analytics.sync_completed` 等。
+- 已接入事件类型（17 种白名单）已在真实业务事务中挂载调用点，均在各自模块唯一 `db.commit()` 之前同事务写入：
+  - M15 决策：`_apply_decision_action`（`decision.approved` / `decision.rejected` / `decision.completed`）。
+  - M16 计划/任务：`_apply_plan_action`（`plan.submitted` / `plan.started` / `plan.completed`）、`_task_transition`（`task.assigned` / `task.blocked` / `task.resumed` / `task.completed`）、`update_task`（assign → `task.assigned`）、`_materialize_template` 与 `create_task`（`task.created`，`external_reference` 非 `auto:` 前缀防回环）。
+  - M13 SEO/GEO：`complete_task` → `seo_optimization.completed`。
+  - M08 内容审核：`transition_asset` / `transition_variant` approve/reject → `content.review_status_changed`（避开 note）。
+  - M10 内容排期：`cancel_schedule` / `retry_schedule` / `run_due_schedule` 终态 → `schedule.status_changed`（不发 dispatching 中间态）。
+  - M07 发布执行：`_succeed` → `publishing.succeeded`；`_fail`（仅 `STATUS_FAILED`）→ `publishing.failed`（只读，不伪造回执）。
+  - M12 SEO/GEO 分析：`run_sync_job` 成功分支 → `analytics.sync_completed`（避开凭证/错误详情）。
 
 ---
 
@@ -88,11 +98,11 @@
 ## 5. 幂等与重试设计
 
 - **实例幂等**：`idempotent_key = "{event_id}:{rule_id}:{rule_version}"`，唯一索引保证同一事件对同一规则版本只创建一个运行实例。
-- **动作幂等**：执行动作前检查 `growth_automation_action_receipts` 回执，命中则直接返回既有结果，不重复创建任务。
+- **动作幂等**：`idempotency_key = "{run.id}:{action_type}:{retry_count}"`，执行动作前检查 `growth_automation_action_receipts` 回执，命中则直接返回既有结果，不重复创建任务；重试轮次不同则键不同，保证每轮重试各自幂等。
 - **失败分类**：动作异常携带 `retryable` 标记，不可重试的失败直接进入失败终态，不做无效重试。
 - **重试上限**：达到规则 `max_retries` 后转 `manual_review`，不无限重试。
 - **人工重执行**：`POST /runs/{id}/retry` 仅允许 `failed` 状态，重执行保留旧历史（追加式），`manual_review` 状态返回 409，防止人工接管被自动流程抢占。
-- **租约恢复**：`claimed` 超过租约的事件由扫描器重新领取，避免 Worker 崩溃导致事件永久悬挂。
+- **租约恢复**：运行实例执行租约 `RUN_LEASE_SECONDS = 300`，`claimed` 超过租约的运行由扫描器重新领取，避免 Worker 崩溃导致运行实例永久悬挂；事件租约同理恢复。
 
 ---
 
@@ -142,7 +152,7 @@
 
 ### 9.1 后端专项测试
 
-文件：`backend/tests/test_p4_m17_growth_automation.py`，25 项，全部通过。
+文件：`backend/tests/test_p4_m17_growth_automation.py`，48 项，全部通过（含 R1 执行闭环与事件接入专项）。
 
 | 编号 | 用例 | 覆盖点 |
 | --- | --- | --- |
@@ -172,22 +182,28 @@
 | 24 | 只读角色不能建规则 | RBAC |
 | 25 | 非法状态重执行拒绝 | 状态机校验 |
 
+#### R1 执行闭环与事件接入专项
+
+`TestR1ExecutionLoop`：运行实例从 `pending` 经真实入口（`claim_runs` → `execute_run` → 状态迁移）到达终态，动作回执幂等（同 `retry_count` 不重复执行）、`create_task_group` 原子 / 部分恢复、重试轮次与幂等键、失败注入可追踪。
+
+`TestR1EventIntegration`（r1e_01 .. r1e_09）：`service.create_plan`（draft）→ `submit_plan` 后断言事件；`emit_business_event` payload 自动 `_json_safe`（UUID 转 str）；合法 `task_type="content_create"` 且 `brand_id` 传 UUID；并扩展检查 M16 / M13 / M12 / M07 / M08 / M10 七模块源码均含 `emit_business_event(` 调用点。
+
 ### 9.2 后端全量回归
 
 ```
-864 passed, 3 skipped, 61 warnings in 325.09s (0:05:25)
+900 passed, 0 failed, 0 error in 348.92s (0:05:48)
 ```
 
-无既有用例回归。
+无既有用例回归。此前因 M09 teardown 未清 `growth_automation_events` 导致外键违规，已在 `tests/test_p4_m09_platform_adaptation.py` 导入 `GrowthAutomationEvent` 并在删除品牌前清理事件行，修复后全绿。
 
 ### 9.3 Alembic 验证
 
 | 验证项 | 结果 |
 | --- | --- |
-| 单 head 检查（`alembic heads`） | `0023 (head)` 唯一 |
-| 主库 `alembic current` | `0023 (head)` |
-| `downgrade 0022` → `upgrade head` 往返 | 成功 |
-| 全新空库 `upgrade head`（0001 → 0023） | 成功 |
+| 单 head 检查（`alembic heads`） | `0024 (head)` 唯一 |
+| 主库 `alembic current` | `0024 (head)` |
+| `downgrade 0023` → `upgrade head` 往返 | 成功 |
+| 全新空库 `upgrade head`（0001 → 0024） | 成功 |
 
 ### 9.4 前端验证
 
@@ -203,7 +219,7 @@
 
 - 前端 `tsc` / Vitest / `next build` 仅由 CI 验证，本地未执行（本机无 Node.js）。
 - Outbox 扫描器为真实 ARQ Worker 依赖，端到端“业务操作 → 事件投递 → 自动建任务”的跨进程链路未做人工实机演练，仅由单元与接口级测试覆盖。
-- 事件接入目前完成 M15 决策状态流转入口；其余模块（M16 计划/任务、M13、M08、M10、M07、M12）的白名单事件类型已定义并可通过 `publish_event` 写入，但尚未逐模块在各自服务层挂载调用点。
+- 事件接入已覆盖 M15 / M16 / M13 / M08 / M10 / M07 / M12 七模块真实业务事务（见第 3 节），无需再挂载调用点。
 
 ### 上线风险
 
@@ -221,6 +237,7 @@
 | 提交 | 内容 |
 | --- | --- |
 | 功能提交 | P4-M17 增长执行自动化与触发编排：数据模型、迁移 0023、Outbox、规则与版本、动作执行器、依赖与循环检测、幂等与重试、API、前端工作台、专项测试 |
+| R1 修复提交 | `fix(P4-M17): complete reliable automation execution loop`：迁移 0024 修正暂停作用域外键、运行实例自动执行闭环（dispatcher / state / 租约 / 三级暂停 / 重试）、动作回执幂等、M16/M13/M08/M10/M07/M12 真实业务事务接入 Outbox 事件、事件接入与执行闭环专项测试 |
 | 报告提交 | 本交付报告 |
 
 CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvector)`、`Frontend Checks (tsc + Vitest + Next build)`。推送 master 后以 CI 结果为准，本文档在功能提交时记录，CI 结论以仓库 Actions 页面为准。

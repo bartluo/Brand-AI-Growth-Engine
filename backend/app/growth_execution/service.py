@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from app.auth.context import AuthContext
 from app.core.exceptions import AppError, NotFoundError
 from app.growth_execution import rules
+from app.growth_automation.outbox import emit_business_event
 from app.models import (
     Brand,
     ContentAsset,
@@ -43,6 +44,15 @@ from app.models.content_schedule import ContentSchedule
 
 DEFAULT_PAGE_SIZE = 20
 DUE_SOON_DAYS = 3
+
+# P4-M17-R1: 任务动作 → 自动化事件白名单类型。start/cancel 不在白名单，不触发自动化。
+TASK_ACTION_EVENT = {
+    "claim": "task.assigned",
+    "assign": "task.assigned",
+    "block": "task.blocked",
+    "resume": "task.resumed",
+    "complete": "task.completed",
+}
 
 PLAN_SORT_FIELDS = {
     "created_at": GrowthExecutionPlan.created_at,
@@ -798,6 +808,21 @@ def _materialize_template(
                     payload={"template_key": task.template_key},
                 )
             )
+            # P4-M17-R1: 模板任务创建事件（随 create_plan 的 commit 一起提交）。
+            emit_business_event(
+                db,
+                event_type="task.created",
+                brand_id=plan.brand_id,
+                object_type="growth_execution_task",
+                object_id=task.id,
+                dedup_key=f"m16:task-event:created:{task.id}",
+                payload={
+                    "task_id": task.id,
+                    "plan_id": plan.id,
+                    "status": task.status,
+                    "actor": _actor(auth),
+                },
+            )
     return tasks
 
 
@@ -926,6 +951,25 @@ def _apply_plan_action(
             payload={},
         )
     )
+    # P4-M17-R1: 真实业务事务内写 Outbox（随本函数唯一 commit 一起提交/回滚）。
+    # 仅白名单内的 submit/start/complete 发事件；cancel 不在自动化事件白名单。
+    _PLAN_EVENT = {"submit": "plan.submitted", "start": "plan.started", "complete": "plan.completed"}
+    if action in _PLAN_EVENT:
+        emit_business_event(
+            db,
+            event_type=_PLAN_EVENT[action],
+            brand_id=row.brand_id,
+            object_type="growth_execution_plan",
+            object_id=row.id,
+            dedup_key=f"m16:plan:{row.id}:{action}",
+            payload={
+                "plan_id": row.id,
+                "decision_id": row.decision_id,
+                "from_status": previous,
+                "to_status": target,
+                "actor": actor,
+            },
+        )
     db.commit()
     db.refresh(row)
     return _plan_rows_payload(db, auth, [row])[0]
@@ -1204,6 +1248,24 @@ def create_task(db: Session, auth: AuthContext, payload: dict[str, Any]) -> dict
             payload={"owner_user_id": str(owner_user_id) if owner_user_id else None},
         )
     )
+    # P4-M17-R1: 真实业务事务内写任务创建事件。
+    # 由 M17 自动化动作创建的任务带 auto: 前缀 external_reference，抑制回环事件，
+    # 避免 task.created → 规则 → 再建任务的自触发循环。
+    if not (row.external_reference or "").startswith("auto:"):
+        emit_business_event(
+            db,
+            event_type="task.created",
+            brand_id=brand_id,
+            object_type="growth_execution_task",
+            object_id=row.id,
+            dedup_key=f"m16:task-event:created:{row.id}",
+            payload={
+                "task_id": row.id,
+                "plan_id": plan.id,
+                "status": row.status,
+                "actor": row.created_by,
+            },
+        )
     db.commit()
     db.refresh(row)
     return _task_rows_payload(db, auth, [row])[0]
@@ -1311,25 +1373,43 @@ def update_task(
     after = snapshot()
     after_owner_value = str(row.owner_user_id) if row.owner_user_id else None
     note = (payload.get("note") or "编辑任务").strip() or "编辑任务"
-    db.add(
-        GrowthExecutionTaskHistory(
-            task_id=row.id,
+    task_history_row = GrowthExecutionTaskHistory(
+        task_id=row.id,
+        brand_id=row.brand_id,
+        plan_id=row.execution_plan_id,
+        action=history_action,
+        from_status=before_status,
+        to_status=row.status,
+        actor=_actor(auth),
+        note=note,
+        payload={
+            "before": before,
+            "after": after,
+            "owner_before": before_owner_value,
+            "owner_after": after_owner_value,
+            "owner_changed": before_owner != row.owner_user_id,
+        },
+    )
+    db.add(task_history_row)
+    db.flush()
+    # P4-M17-R1: 负责人编辑使 pending→assigned（action="assign"）时发 task.assigned。
+    if history_action == "assign":
+        emit_business_event(
+            db,
+            event_type="task.assigned",
             brand_id=row.brand_id,
-            plan_id=row.execution_plan_id,
-            action=history_action,
-            from_status=before_status,
-            to_status=row.status,
-            actor=_actor(auth),
-            note=note,
+            object_type="growth_execution_task",
+            object_id=row.id,
+            dedup_key=f"m16:task-event:{task_history_row.id}",
             payload={
-                "before": before,
-                "after": after,
-                "owner_before": before_owner_value,
-                "owner_after": after_owner_value,
-                "owner_changed": before_owner != row.owner_user_id,
+                "task_id": row.id,
+                "plan_id": row.execution_plan_id,
+                "action": "assign",
+                "from_status": before_status,
+                "to_status": row.status,
+                "actor": _actor(auth),
             },
         )
-    )
     db.commit()
     db.refresh(row)
     return _task_rows_payload(db, auth, [row])[0]
@@ -1371,7 +1451,7 @@ def _task_transition(
     target_status: str | None = None,
     payload: dict[str, Any] | None = None,
     owner_before: uuid.UUID | None = None,
-) -> None:
+) -> GrowthExecutionTaskHistory:
     allowed_from, default_target = rules.TASK_TRANSITIONS[action]
     if task.status not in allowed_from:
         raise ApiException(
@@ -1391,19 +1471,40 @@ def _task_transition(
     history_payload = dict(payload or {})
     history_payload.setdefault("owner_before", str(owner_before) if owner_before else None)
     history_payload.setdefault("owner_after", str(task.owner_user_id) if task.owner_user_id else None)
-    db.add(
-        GrowthExecutionTaskHistory(
-            task_id=task.id,
-            brand_id=task.brand_id,
-            plan_id=task.execution_plan_id,
-            action=action,
-            from_status=previous,
-            to_status=target,
-            actor=_actor(auth),
-            note=note.strip(),
-            payload=history_payload,
-        )
+    history = GrowthExecutionTaskHistory(
+        task_id=task.id,
+        brand_id=task.brand_id,
+        plan_id=task.execution_plan_id,
+        action=action,
+        from_status=previous,
+        to_status=target,
+        actor=_actor(auth),
+        note=note.strip(),
+        payload=history_payload,
     )
+    db.add(history)
+    db.flush()
+    # P4-M17-R1: 真实状态流转后写 Outbox，dedup 用 history.id（每次流转唯一）。
+    # 只放 id/状态/actor 等非敏感字段，不带 note/结果摘要/自由文本。
+    event_type = TASK_ACTION_EVENT.get(action)
+    if event_type:
+        emit_business_event(
+            db,
+            event_type=event_type,
+            brand_id=task.brand_id,
+            object_type="growth_execution_task",
+            object_id=task.id,
+            dedup_key=f"m16:task-event:{history.id}",
+            payload={
+                "task_id": task.id,
+                "plan_id": task.execution_plan_id,
+                "action": action,
+                "from_status": previous,
+                "to_status": target,
+                "actor": _actor(auth),
+            },
+        )
+    return history
 
 
 def _actor_user_id(auth: AuthContext) -> uuid.UUID:

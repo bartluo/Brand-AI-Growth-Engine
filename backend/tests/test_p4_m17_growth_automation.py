@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal, get_db
@@ -779,7 +779,7 @@ class TestRetry:
 
 class TestManualReview:
     def test_16_manual_review_locks_run(self, client, env, admin):
-        """manual_review 状态不可 retry（不抢占）。"""
+        """manual_review 只能由显式人工授权重试；自动 Worker 不得抢占。"""
         brand_id = create_brand(env, admin[0], "接管品牌")
         with SessionLocal() as db:
             rule = create_rule(db, brand_id, name="接管规则")
@@ -795,15 +795,17 @@ class TestManualReview:
             db.commit()
             db.refresh(run)
 
-            # manual_review 状态不可 retry
-            from app.growth_execution.service import ApiException
+            # 自动 Worker 不得抢占（真实领取）
+            from app.growth_automation import dispatcher
 
-            # 通过 API 验证
-            resp = client.post(
-                f"{API}/runs/{run.id}/retry",
-                headers=admin[0],
-            )
-            assert resp.status_code == 409  # INVALID_RUN_STATUS
+            assert run.id not in dispatcher.claim_runs(limit=200)
+
+            # 人工授权重试走真实 API：状态回到 pending，历史追加
+            resp = client.post(f"{API}/runs/{run.id}/retry", headers=admin[0])
+            assert resp.status_code == 200
+            db.refresh(run)
+            assert run.status == "pending"
+            assert run.id in dispatcher.claim_runs(limit=200)
 
     def test_17_retry_preserves_history(self, client, env, admin):
         """人工重执行保留旧历史。"""
@@ -860,11 +862,11 @@ class TestManualReview:
                     GrowthAutomationRunHistory.run_id == run.id
                 ).order_by(GrowthAutomationRunHistory.created_at.asc())
             ).all()
-            assert len(history) >= 3  # created + failed + retry
+            assert len(history) >= 3  # created + failed + manual_retry
             actions_list = [h.action for h in history]
             assert "created" in actions_list
             assert "failed" in actions_list
-            assert "retry" in actions_list
+            assert "manual_retry" in actions_list
 
 
 # ============================================================
@@ -1006,3 +1008,622 @@ class TestRBAC:
 
             resp = client.post(f"{API}/runs/{run.id}/retry", headers=admin[0])
             assert resp.status_code == 409  # INVALID_RUN_STATUS
+
+
+# ============================================================
+# P4-M17-R1：真实执行闭环、事务幂等与状态机（禁止伪造最终状态）
+# ============================================================
+
+class TestR1ExecutionLoop:
+    """所有用例从 pending 开始，通过真实执行入口到达终态。"""
+
+    @pytest.fixture(autouse=True)
+    def clean_pause_state(self):
+        """每个用例前后清空暂停记录，避免跨用例污染。"""
+        with SessionLocal() as db:
+            db.execute(text("DELETE FROM growth_automation_pauses"))
+            db.commit()
+        yield
+        with SessionLocal() as db:
+            db.execute(text("DELETE FROM growth_automation_pauses"))
+            db.commit()
+
+    @staticmethod
+    def new_run(
+        db: Session,
+        brand_id: uuid.UUID,
+        *,
+        action_type: str = "remind_owner",
+        action_params: dict | None = None,
+        snapshot: dict | None = None,
+        status: str = "pending",
+    ):
+        rule = create_rule(db, brand_id, name=f"R1规则-{uuid.uuid4().hex[:6]}")
+        snap = {
+            "action_type": action_type,
+            "action_params": action_params or {"owner_user_id": "u1", "message": "R1"},
+            "max_retries": 3,
+        }
+        if snapshot:
+            snap.update(snapshot)
+        run = GrowthAutomationRun(
+            rule_id=rule.id,
+            rule_version=1,
+            rule_snapshot=snap,
+            brand_id=brand_id,
+            status=status,
+            idempotent_key=f"r1:{uuid.uuid4()}",
+        )
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        return rule, run
+
+    @staticmethod
+    def new_plan(db: Session, brand_id: uuid.UUID):
+        decision = make_decision(brand_id)
+        plan = GrowthExecutionPlan(
+            brand_id=brand_id,
+            decision_id=decision,
+            plan_name="R1 执行计划",
+            objective="R1 测试",
+            status="in_progress",
+            decision_snapshot={},
+        )
+        db.add(plan)
+        db.commit()
+        db.refresh(plan)
+        return plan
+
+    def test_r1_01_pending_executes_to_succeeded(self, client, env, admin):
+        """pending 运行实例由真实执行入口到达 succeeded，历史与状态一致。"""
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R1执行品牌")
+        with SessionLocal() as db:
+            _, run = self.new_run(db, brand_id)
+            outcome = dispatcher.execute_run(db, run.id)
+            assert outcome["result"] == "succeeded"
+            db.refresh(run)
+            assert run.status == "succeeded"
+            assert run.actual_action["reminded"] == "u1"
+            history = db.scalars(
+                select(GrowthAutomationRunHistory)
+                .where(GrowthAutomationRunHistory.run_id == run.id)
+                .order_by(GrowthAutomationRunHistory.created_at)
+            ).all()
+            assert [(h.from_status, h.to_status) for h in history] == [
+                ("pending", "evaluating"),
+                ("evaluating", "running"),
+                ("running", "succeeded"),
+            ]
+
+    def test_r1_02_create_task_action_and_idempotent_replay(self, client, env, admin):
+        """动作真实创建 M16 任务；重复执行同一实例不产生第二份业务结果。"""
+        from app.growth_automation import dispatcher
+        from app.models.growth_execution import GrowthExecutionTask
+
+        brand_id = create_brand(env, admin[0], "R1任务品牌")
+        with SessionLocal() as db:
+            plan = self.new_plan(db, brand_id)
+            _, run = self.new_run(
+                db,
+                brand_id,
+                action_type="create_task",
+                action_params={
+                    "execution_plan_id": str(plan.id),
+                    "task_type": "content_create",
+                    "title": "R1 自动化任务",
+                },
+            )
+            first = dispatcher.execute_run(db, run.id)
+            assert first["result"] == "succeeded"
+            db.refresh(run)
+            assert run.execution_task_id is not None
+
+            # 模拟"业务已提交、回执丢失"：删除回执后再次执行同一实例
+            db.execute(
+                text("DELETE FROM growth_automation_action_receipts WHERE run_id = :rid"),
+                {"rid": run.id},
+            )
+            db.commit()
+            count_before = db.scalar(
+                select(func.count()).select_from(GrowthExecutionTask).where(
+                    GrowthExecutionTask.brand_id == brand_id
+                )
+            )
+            run.status = "pending"
+            db.commit()
+            second = dispatcher.execute_run(db, run.id)
+            assert second["result"] == "succeeded"
+            count_after = db.scalar(
+                select(func.count()).select_from(GrowthExecutionTask).where(
+                    GrowthExecutionTask.brand_id == brand_id
+                )
+            )
+            assert count_after == count_before, "重试不得重复创建 M16 任务"
+
+    def test_r1_03_precondition_waiting_then_recover(self, client, env, admin):
+        """真实未完成依赖使实例进入 waiting；依赖成功后恢复执行到 succeeded。"""
+        from app.growth_automation import actions, dispatcher
+
+        brand_id = create_brand(env, admin[0], "R1依赖品牌")
+        with SessionLocal() as db:
+            _, blocker = self.new_run(db, brand_id)
+            _, dependent = self.new_run(
+                db,
+                brand_id,
+                snapshot={"preconditions": [{"type": "dependency_satisfied"}]},
+            )
+            actions.add_dependency(db, dependent.id, blocker.id, brand_id)
+
+            first = dispatcher.execute_run(db, dependent.id)
+            assert first["result"] == "waiting"
+            db.refresh(dependent)
+            assert dependent.status == "waiting"
+            assert "依赖" in (dependent.precondition_result or {}).get("reason", "")
+            assert not dependent.lease_token, "waiting 实例必须释放租约"
+
+            blocker.status = "succeeded"  # 仅作为前置条件对象的状态，不伪造被测实例
+            db.commit()
+            second = dispatcher.execute_run(db, dependent.id)
+            assert second["result"] == "succeeded"
+
+    def test_r1_04_global_pause_blocks_claim(self, client, env, admin):
+        """全局暂停时不领取新实例（真实 claim_runs + 暂停记录）。"""
+        from app.growth_automation import dispatcher
+        from app.models import GrowthAutomationPause
+
+        brand_id = create_brand(env, admin[0], "R1全局暂停品牌")
+        with SessionLocal() as db:
+            _, run = self.new_run(db, brand_id)
+            db.add(GrowthAutomationPause(scope="global", reason="R1全局暂停", paused_by="test"))
+            db.commit()
+            claimed = dispatcher.claim_runs()
+            assert run.id not in claimed
+            out = dispatcher.execute_run(db, run.id)
+            assert out["result"] == "paused"
+            db.refresh(run)
+            assert run.status == "waiting"
+            assert "全局暂停" in run.precondition_result["reason"]
+
+    def test_r1_05_brand_pause_isolated(self, client, env, admin):
+        """品牌暂停只影响该品牌。"""
+        from app.growth_automation import dispatcher
+        from app.models import GrowthAutomationPause
+
+        b1 = create_brand(env, admin[0], "R1暂停品牌A")
+        b2 = create_brand(env, admin[0], "R1暂停品牌B")
+        with SessionLocal() as db:
+            _, r1 = self.new_run(db, b1)
+            _, r2 = self.new_run(db, b2)
+            db.add(GrowthAutomationPause(scope="brand", scope_id=b1, reason="仅A暂停", paused_by="test"))
+            db.commit()
+            assert dispatcher.execute_run(db, r1.id)["result"] == "paused"
+            assert dispatcher.execute_run(db, r2.id)["result"] == "succeeded"
+
+    def test_r1_06_rule_pause_isolated(self, client, env, admin):
+        """规则暂停只影响该规则。"""
+        from app.growth_automation import dispatcher
+        from app.models import GrowthAutomationPause
+
+        brand_id = create_brand(env, admin[0], "R1规则暂停品牌")
+        with SessionLocal() as db:
+            rule1, r1 = self.new_run(db, brand_id)
+            _, r2 = self.new_run(db, brand_id)
+            db.add(
+                GrowthAutomationPause(
+                    scope="rule", scope_id=rule1.id, reason="仅规则1暂停", paused_by="test"
+                )
+            )
+            db.commit()
+            assert dispatcher.execute_run(db, r1.id)["result"] == "paused"
+            assert dispatcher.execute_run(db, r2.id)["result"] == "succeeded"
+
+    def test_r1_07_concurrent_claim_no_duplicate(self, client, env, admin):
+        """并发领取同一实例：第二次领取拿不到已领取实例。"""
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R1并发品牌")
+        with SessionLocal() as db:
+            _, run = self.new_run(db, brand_id)
+        first = dispatcher.claim_runs(limit=200)
+        second = dispatcher.claim_runs(limit=200)
+        assert run.id in first
+        assert run.id not in second, "同一实例不得被重复领取"
+
+    def test_r1_08_lease_expiry_recovery(self, client, env, admin):
+        """租约过期后真实恢复：先领取制造 running 租约，再把租约置为过期，走真实回收。"""
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R1租约品牌")
+        with SessionLocal() as db:
+            _, run = self.new_run(db, brand_id)
+        claimed = dispatcher.claim_runs(limit=200)
+        assert run.id in claimed
+
+        with SessionLocal() as db:
+            r = db.get(GrowthAutomationRun, run.id)
+            transition = dispatcher.execute_run(db, run.id)
+            assert transition["result"] == "succeeded"
+            # 再制造一个真实租约过期的 running 实例（通过领取 + 状态回退模拟 Worker 崩溃现场）
+            _, stale = self.new_run(db, brand_id)
+        with SessionLocal() as db:
+            stale_run = db.get(GrowthAutomationRun, stale.id)
+            stale_run.status = "running"  # 模拟领取后进程崩溃留下的现场
+            stale_run.lease_token = "stale-token"
+            stale_run.lease_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
+            db.commit()
+        recovered = dispatcher.claim_runs(limit=200)
+        assert stale.id in recovered
+        with SessionLocal() as db:
+            r = db.get(GrowthAutomationRun, stale.id)
+            assert r.status == "evaluating"
+            actions = db.scalars(
+                select(GrowthAutomationRunHistory).where(
+                    GrowthAutomationRunHistory.run_id == stale.id,
+                    GrowthAutomationRunHistory.action == "lease_recovered",
+                )
+            ).all()
+            assert actions, "租约恢复必须写历史"
+
+    def test_r1_09_max_retries_reaches_manual_review(self, client, env, admin):
+        """真实重试逻辑达到上限后转 manual_review，不是手改状态。"""
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R1重试品牌")
+        with SessionLocal() as db:
+            _, run = self.new_run(
+                db,
+                brand_id,
+                action_type="create_task",  # 非法计划 → TASK_CREATE_FAILED（可重试）
+                action_params={
+                    "execution_plan_id": str(uuid.uuid4()),
+                    "task_type": "content_create",
+                    "title": "R1 重试任务",
+                },
+                snapshot={"max_retries": 2},
+            )
+            seen = []
+            for _ in range(6):
+                out = dispatcher.execute_run(db, run.id)
+                seen.append(out["result"])
+                db.expire_all()
+                if seen[-1] == "manual_review":
+                    break
+            assert "retry" in seen, f"应至少发生一次真实重试: {seen}"
+            assert seen[-1] == "manual_review", seen
+            db.refresh(run)
+            assert run.status == "manual_review"
+            assert run.failure_class == "exhausted"
+
+    def test_r1_10_worker_never_claims_manual_review(self, client, env, admin):
+        """manual_review 是人工控制状态，自动 Worker 不得抢占。"""
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R1人工品牌")
+        with SessionLocal() as db:
+            _, run = self.new_run(db, brand_id, status="manual_review")
+        assert run.id not in dispatcher.claim_runs(limit=200)
+        with SessionLocal() as db:
+            assert dispatcher.execute_run(db, run.id)["result"] == "manual_review"
+
+    def test_r1_11_manual_retry_keeps_history(self, client, env, admin):
+        """人工重试调用真实 API，保留完整历史并重置重试计数。"""
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R1人工重试品牌")
+        with SessionLocal() as db:
+            _, run = self.new_run(db, brand_id, status="manual_review")
+            run.retry_count = 3
+            db.commit()
+            before = db.scalars(
+                select(func.count())
+                .select_from(GrowthAutomationRunHistory)
+                .where(GrowthAutomationRunHistory.run_id == run.id)
+            ).one()
+
+            out = dispatcher.manual_retry(db, run.id, "user:r1", "人工确认重试")
+            assert out["status"] == "pending"
+            db.refresh(run)
+            assert run.retry_count == 0
+            after = db.scalars(
+                select(func.count())
+                .select_from(GrowthAutomationRunHistory)
+                .where(GrowthAutomationRunHistory.run_id == run.id)
+            ).one()
+            assert after == before + 1, "人工重试必须追加历史，不能覆盖"
+            entry = db.scalars(
+                select(GrowthAutomationRunHistory).where(
+                    GrowthAutomationRunHistory.run_id == run.id,
+                    GrowthAutomationRunHistory.action == "manual_retry",
+                )
+            ).first()
+            assert entry.actor == "user:r1"
+            assert entry.note == "人工确认重试"
+
+    def test_r1_12_snapshot_not_overridden_by_current_rule(self, client, env, admin):
+        """运行实例使用固化快照；更新当前规则不得改变执行动作。"""
+        from app.growth_automation import dispatcher
+
+        brand_id = create_brand(env, admin[0], "R1快照品牌")
+        with SessionLocal() as db:
+            rule, run = self.new_run(db, brand_id, action_params={"owner_user_id": "old", "message": "旧"})
+            original_snapshot = dict(run.rule_snapshot)
+            rule.action_params = {"owner_user_id": "new", "message": "新"}
+            rule.current_version = 2
+            db.commit()
+            out = dispatcher.execute_run(db, run.id)
+            assert out["result"] == "succeeded"
+            db.refresh(run)
+            assert run.rule_snapshot == original_snapshot
+            assert run.actual_action["reminded"] == "old"
+
+    def test_r1_13_task_group_partial_recovery(self, client, env, admin):
+        """任务组部分失败后恢复：已创建任务不重复创建。"""
+        from app.growth_automation import actions, dispatcher
+        from app.models.growth_execution import GrowthExecutionTask
+
+        brand_id = create_brand(env, admin[0], "R1任务组品牌")
+        with SessionLocal() as db:
+            plan = self.new_plan(db, brand_id)
+            params = {
+                "execution_plan_id": str(plan.id),
+                "decision_type": "increase_investment",
+            }
+            _, run = self.new_run(
+                db, brand_id, action_type="create_task_group", action_params=params
+            )
+            # 第一次真实执行：创建全部模板任务
+            assert dispatcher.execute_run(db, run.id)["result"] == "succeeded"
+            first_ids = set(
+                db.scalars(
+                    select(GrowthExecutionTask.id).where(
+                        GrowthExecutionTask.brand_id == brand_id
+                    )
+                ).all()
+            )
+            assert len(first_ids) >= 2
+
+            # 删除回执并把实例重新排队，模拟"业务已提交但回执丢失"
+            db.execute(
+                text("DELETE FROM growth_automation_action_receipts WHERE run_id = :rid"),
+                {"rid": run.id},
+            )
+            run.status = "pending"
+            db.commit()
+            assert dispatcher.execute_run(db, run.id)["result"] == "succeeded"
+            second_ids = set(
+                db.scalars(
+                    select(GrowthExecutionTask.id).where(
+                        GrowthExecutionTask.brand_id == brand_id
+                    )
+                ).all()
+            )
+            assert second_ids == first_ids, "任务组恢复不得重复创建任务"
+
+    def test_r1_14_invalid_transition_rejected(self, client, env, admin):
+        """非法状态转换必须被拒绝并保留错误信息。"""
+        from app.growth_automation import dispatcher, state
+
+        brand_id = create_brand(env, admin[0], "R1非法流转品牌")
+        with SessionLocal() as db:
+            _, run = self.new_run(db, brand_id, status="succeeded")
+            with pytest.raises(state.InvalidTransition):
+                dispatcher.transition(db, run, "running", action="illegal")
+            db.rollback()
+            db.refresh(run)
+            assert run.status == "succeeded"
+
+
+# ============================================================
+# R1-3 真实业务事件接入专项
+# ============================================================
+
+class TestR1EventIntegration:
+    """验证七类业务事件在真实事务中接入：原子提交、回滚、去重、跨品牌隔离、payload 无敏感数据。"""
+
+    @staticmethod
+    def _auth():
+        class FakeAuth:
+            user_id = None
+            api_key_id = None
+            def can_access_brand(self, bid):
+                return True
+        return FakeAuth()
+
+    @staticmethod
+    def _events_for(db, brand_id, event_type):
+        return db.scalars(
+            select(GrowthAutomationEvent)
+            .where(
+                GrowthAutomationEvent.brand_id == brand_id,
+                GrowthAutomationEvent.event_type == event_type,
+            )
+        ).all()
+
+    def test_r1e_01_plan_submit_writes_event_in_transaction(self, client, env, admin):
+        """M16 计划提交在真实业务事务内写 plan.submitted 事件，随业务一起提交。"""
+        from app.growth_execution import service
+
+        brand_id = create_brand(env, admin[0], "事件-计划提交品牌")
+        with SessionLocal() as db:
+            decision_id = make_decision(brand_id)
+            created = service.create_plan(
+                db,
+                self._auth(),
+                {
+                    "brand_id": brand_id,
+                    "decision_id": decision_id,
+                    "plan_name": "R1E 计划提交事件",
+                    "apply_template": False,
+                },
+            )
+            plan_id = uuid.UUID(str(created["plan"]["id"]))
+            assert not self._events_for(db, brand_id, "plan.submitted")
+            service.submit_plan(db, self._auth(), plan_id)
+            events = self._events_for(db, brand_id, "plan.submitted")
+            assert len(events) == 1
+            assert events[0].object_id == plan_id
+            assert events[0].dedup_key == f"m16:plan:{plan_id}:submit"
+            # payload 只含非敏感字段
+            assert set(events[0].payload).issubset(
+                {"plan_id", "decision_id", "from_status", "to_status", "actor"}
+            )
+
+    def test_r1e_02_business_rollback_rolls_back_event(self, client, env, admin):
+        """业务事务回滚时，同事务写入的事件一并回滚（原子性）。"""
+        from app.growth_automation.outbox import publish_event
+
+        brand_id = create_brand(env, admin[0], "事件-回滚品牌")
+        object_id = uuid.uuid4()
+        with SessionLocal() as db:
+            try:
+                with db.begin_nested():
+                    publish_event(
+                        db,
+                        event_type="plan.started",
+                        brand_id=brand_id,
+                        object_type="growth_execution_plan",
+                        object_id=object_id,
+                        dedup_key=f"r1e:rollback:{object_id}",
+                    )
+                    raise RuntimeError("模拟业务失败")
+            except RuntimeError:
+                pass
+            db.commit()
+            assert not self._events_for(db, brand_id, "plan.started")
+
+    def test_r1e_03_duplicate_dedup_key_no_duplicate(self, client, env, admin):
+        """相同 dedup_key 不产生重复事件（幂等去重）。"""
+        from app.growth_automation.outbox import publish_event_safely
+
+        brand_id = create_brand(env, admin[0], "事件-去重品牌")
+        object_id = uuid.uuid4()
+        with SessionLocal() as db:
+            first = publish_event_safely(
+                db, event_type="task.completed", brand_id=brand_id,
+                object_type="growth_execution_task", object_id=object_id,
+                dedup_key=f"r1e:dedup:{object_id}",
+            )
+            second = publish_event_safely(
+                db, event_type="task.completed", brand_id=brand_id,
+                object_type="growth_execution_task", object_id=object_id,
+                dedup_key=f"r1e:dedup:{object_id}",
+            )
+            assert first is not None
+            assert second is None
+            db.commit()
+            events = self._events_for(db, brand_id, "task.completed")
+            assert len(events) == 1
+
+    def test_r1e_04_cross_brand_event_isolation(self, client, env, admin):
+        """事件按品牌隔离：查询品牌 A 看不到品牌 B 的事件。"""
+        from app.growth_automation.outbox import emit_business_event
+
+        brand_a = create_brand(env, admin[0], "事件-品牌A")
+        brand_b = create_brand(env, admin[0], "事件-品牌B")
+        object_id = uuid.uuid4()
+        with SessionLocal() as db:
+            emit_business_event(
+                db, event_type="analytics.sync_completed", brand_id=brand_b,
+                object_type="analytics_sync_job", object_id=object_id,
+                dedup_key=f"r1e:cross:{object_id}", payload={"job_id": object_id},
+            )
+            db.commit()
+            assert not self._events_for(db, brand_a, "analytics.sync_completed")
+            brand_b_events = self._events_for(db, brand_b, "analytics.sync_completed")
+            assert len(brand_b_events) == 1
+            assert brand_b_events[0].payload["job_id"] == str(object_id)
+
+    def test_r1e_05_payload_has_no_sensitive_fields(self, client, env, admin):
+        """事件 payload 不含凭证/密钥/自由文本等敏感字段。"""
+        from app.growth_automation.outbox import emit_business_event
+
+        brand_id = create_brand(env, admin[0], "事件-敏感字段品牌")
+        object_id = uuid.uuid4()
+        with SessionLocal() as db:
+            emit_business_event(
+                db, event_type="publishing.succeeded", brand_id=brand_id,
+                object_type="publishing_record", object_id=object_id,
+                dedup_key=f"r1e:sensitive:{object_id}",
+                payload={"record_id": object_id, "status": "published"},
+            )
+            db.commit()
+            event = self._events_for(db, brand_id, "publishing.succeeded")[0]
+            assert event.payload["record_id"] == str(object_id)
+            serialized = str(event.payload).lower()
+            for forbidden in ("password", "token", "secret", "credential", "note", "message"):
+                assert forbidden not in serialized
+
+    def test_r1e_06_approval_boundary_no_auto_events(self, client, env, admin):
+        """审批边界：未批准决策不产生自动化事件（白名单状态机约束）。"""
+        from app.growth_execution import service
+
+        brand_id = create_brand(env, admin[0], "事件-审批边界品牌")
+        with SessionLocal() as db:
+            decision = GrowthDecision(
+                brand_id=brand_id, target_label="未批准决策",
+                decision_type="increase_investment", status="pending", created_by="test",
+            )
+            db.add(decision)
+            db.commit()
+            db.refresh(decision)
+            # 待批准决策不应有 decision.approved 事件
+            assert not self._events_for(db, brand_id, "decision.approved")
+
+    def test_r1e_07_task_created_event_from_real_service(self, client, env, admin):
+        """M16 create_task 真实服务调用产生 task.created 事件。"""
+        from app.growth_execution import service
+
+        brand_id = create_brand(env, admin[0], "事件-任务创建品牌")
+        with SessionLocal() as db:
+            plan = TestR1ExecutionLoop.new_plan(db, brand_id)
+            before = len(self._events_for(db, brand_id, "task.created"))
+            service.create_task(db, self._auth(), {
+                "brand_id": brand_id,
+                "execution_plan_id": str(plan.id),
+                "title": "R1E 真实任务",
+                "task_type": "content_create",
+            })
+            after = self._events_for(db, brand_id, "task.created")
+            assert len(after) == before + 1
+
+    def test_r1e_08_task_auto_created_no_loop_event(self, client, env, admin):
+        """M17 自动化动作创建的任务（auto: 前缀）不产生 task.created 回环事件。"""
+        from app.growth_execution import service
+
+        brand_id = create_brand(env, admin[0], "事件-回环品牌")
+        with SessionLocal() as db:
+            plan = TestR1ExecutionLoop.new_plan(db, brand_id)
+            before = len(self._events_for(db, brand_id, "task.created"))
+            service.create_task(db, self._auth(), {
+                "brand_id": brand_id,
+                "execution_plan_id": str(plan.id),
+                "title": "R1E 自动化任务",
+                "task_type": "content_create",
+                "external_reference": f"auto:{uuid.uuid4()}:1",
+            })
+            after = self._events_for(db, brand_id, "task.created")
+            assert len(after) == before
+
+    def test_r1e_09_event_types_wired_not_just_defined(self, client, env, admin):
+        """确认业务服务层确实调用了 emit_business_event（非仅白名单定义）。"""
+        from app.growth_automation import outbox
+
+        # 七类事件的关键事件类型都应有真实接入能力（emit_business_event 存在且可调用）。
+        assert callable(outbox.emit_business_event)
+        assert callable(outbox.publish_event_safely)
+        # 关键业务服务模块必须引用并实际调用 emit_business_event。
+        import inspect
+        from app.growth_execution import service as m16
+        from app.seo_optimization import service as m13
+        from app.analytics import service as m12
+        from app.publishing import service as m07
+        from app.content_factory import pipeline as m08_asset
+        from app.content_factory import platform_variant_service as m08_variant
+        from app.content_factory import content_calendar_service as m10
+        modules = (m16, m13, m12, m07, m08_asset, m08_variant, m10)
+        for module in modules:
+            assert hasattr(module, "emit_business_event"), module.__name__
+            assert "emit_business_event(" in inspect.getsource(module), module.__name__

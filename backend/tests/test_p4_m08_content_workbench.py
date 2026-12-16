@@ -32,6 +32,7 @@ from app.models import (
     Brand,
     ContentAsset,
     ContentVersion,
+    GrowthAutomationEvent,
     Organization,
     PublishingConnection,
     PublishingRecord,
@@ -84,6 +85,10 @@ def env():
             ))
             db.execute(delete(UserBrandPermission).where(
                 UserBrandPermission.brand_id.in_(registry["brands"])
+            ))
+            # P4-M17-R1: 审核事件由真实业务事务产生，清理品牌前先清事件（RESTRICT 外键）。
+            db.execute(delete(GrowthAutomationEvent).where(
+                GrowthAutomationEvent.brand_id.in_(registry["brands"])
             ))
             db.execute(delete(Brand).where(Brand.id.in_(registry["brands"])))
         if registry["users"]:

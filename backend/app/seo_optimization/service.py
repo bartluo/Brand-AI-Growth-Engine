@@ -32,6 +32,7 @@ from app.auth.context import AuthContext
 from app.content_factory.pipeline import evaluate_asset
 from app.core.exceptions import AppError, NotFoundError
 from app.db.session import SessionLocal
+from app.growth_automation.outbox import emit_business_event
 from app.models import (
     AnalyticsConnection,
     AnalyticsPageMapping,
@@ -578,8 +579,25 @@ def complete_task(db: Session, auth: AuthContext, task_id: uuid.UUID) -> dict[st
     task = _task_row(db, auth, task_id)
     if task.task_status == "completed":
         return serialize_task(db, task)
+    from_status = task.task_status
     _apply_transition(db, auth, task, "complete", note=None)
     task.completed_at = _now()
+    # P4-M17-R1: SEO 优化任务完成事件，随路由层 commit 一起提交/回滚。
+    emit_business_event(
+        db,
+        event_type="seo_optimization.completed",
+        brand_id=task.brand_id,
+        object_type="seo_optimization_task",
+        object_id=task.id,
+        dedup_key=f"m13:seo-opt-completed:{task.id}",
+        payload={
+            "task_id": task.id,
+            "from_status": from_status,
+            "to_status": task.task_status,
+            "actor": _actor(auth),
+            "completed_at": task.completed_at,
+        },
+    )
     return serialize_task(db, task)
 
 

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
 from app.models import (
+    GrowthAutomationActionReceipt,
     GrowthAutomationEvent,
     GrowthAutomationRun,
     GrowthAutomationRunHistory,
@@ -549,6 +550,12 @@ def run_detail(
         .order_by(GrowthAutomationRunHistory.created_at.asc())
     ).all()
 
+    receipts = db.scalars(
+        select(GrowthAutomationActionReceipt)
+        .where(GrowthAutomationActionReceipt.run_id == run.id)
+        .order_by(GrowthAutomationActionReceipt.created_at.asc())
+    ).all()
+
     return {
         **serialize_run(run),
         "history": [
@@ -562,6 +569,17 @@ def run_detail(
                 "created_at": h.created_at.isoformat() if h.created_at else None,
             }
             for h in history
+        ],
+        "receipts": [
+            {
+                "action_type": r.action_type,
+                "success": r.success,
+                "idempotent_key": r.idempotent_key,
+                "result": r.result,
+                "error_message": r.error_message,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in receipts
         ],
     }
 
@@ -582,6 +600,9 @@ def serialize_run(run: GrowthAutomationRun) -> dict[str, Any]:
         "actual_action": run.actual_action,
         "idempotent_key": run.idempotent_key,
         "retry_count": run.retry_count,
+        "lease_token": run.lease_token,
+        "lease_expires_at": run.lease_expires_at.isoformat() if run.lease_expires_at else None,
+        "lease_active": bool(run.lease_token and run.lease_expires_at and run.lease_expires_at > datetime.now(timezone.utc)),
         "failure_reason": run.failure_reason,
         "failure_class": run.failure_class,
         "manual_review_reason": run.manual_review_reason,

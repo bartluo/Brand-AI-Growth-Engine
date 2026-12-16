@@ -36,6 +36,7 @@ from app.auth.context import AuthContext
 from app.core.config import settings
 from app.core.exceptions import AppError, NotFoundError
 from app.db.session import SessionLocal
+from app.growth_automation.outbox import emit_business_event
 from app.models import (
     AnalyticsConnection,
     AnalyticsPageMapping,
@@ -624,6 +625,23 @@ def run_sync_job(job_id: uuid.UUID) -> dict[str, Any]:
                 connection.last_error_at = None
                 if connection.connection_status != "connected":
                     connection.connection_status = "connected"
+                # P4-M17-R1: 同步成功事件，随本事务 commit 一起提交/回滚。
+                # 只放 id/状态/行数/时间，禁止把凭证/密钥/error_message 放进 payload。
+                emit_business_event(
+                    db,
+                    event_type="analytics.sync_completed",
+                    brand_id=job.brand_id,
+                    object_type="analytics_sync_job",
+                    object_id=job.id,
+                    dedup_key=f"m12:analytics-sync:{job.id}:succeeded",
+                    payload={
+                        "job_id": job.id,
+                        "status": "succeeded",
+                        "rows_written": written,
+                        "triggered_by": job.triggered_by,
+                        "completed_at": job.completed_at,
+                    },
+                )
                 db.commit()
                 logger.info(
                     "analytics sync succeeded: job=%s provider=%s rows=%s",

@@ -36,6 +36,7 @@ from app.models import (
     ContentPlatformVariant,
     ContentPlatformVariantVersion,
     ContentVersion,
+    GrowthAutomationEvent,
     Organization,
     PublishingConnection,
     PublishingRecord,
@@ -108,6 +109,10 @@ def env():
             ))
             db.execute(delete(UserBrandPermission).where(
                 UserBrandPermission.brand_id.in_(registry["brands"])
+            ))
+            # P4-M17-R1: M07 发布结果会写 Outbox 事件（brand_id FK RESTRICT），先清理再删品牌
+            db.execute(delete(GrowthAutomationEvent).where(
+                GrowthAutomationEvent.brand_id.in_(registry["brands"])
             ))
             db.execute(delete(Brand).where(Brand.id.in_(registry["brands"])))
         if registry["users"]:

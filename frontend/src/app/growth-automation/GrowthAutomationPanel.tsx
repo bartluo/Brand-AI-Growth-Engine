@@ -111,6 +111,16 @@ type RunRow = {
   actual_action: Record<string, unknown>;
   idempotent_key: string;
   retry_count: number;
+  lease_expires_at: string | null;
+  lease_active: boolean;
+  receipts?: Array<{
+    action_type: string;
+    success: boolean;
+    idempotent_key: string;
+    result: Record<string, unknown>;
+    error_message: string | null;
+    created_at: string | null;
+  }>;
   failure_reason: string | null;
   failure_class: string | null;
   manual_review_reason: string | null;
@@ -1216,8 +1226,39 @@ export default function GrowthAutomationPanel() {
                 <div>计划动作：{jsonText(selectedRun.planned_action)}</div>
                 <div>实际动作：{jsonText(selectedRun.actual_action)}</div>
                 <div>失败分类：{selectedRun.failure_class ?? "—"}</div>
+                <div>失败原因：{selectedRun.failure_reason ?? "—"}</div>
+                <div>重试次数：{selectedRun.retry_count}</div>
+                <div>租约状态：{selectedRun.lease_active ? "执行中（已锁定）" : "未持有"}</div>
+                <div>租约到期：{formatDate(selectedRun.lease_expires_at)}</div>
+                <div>最近执行：{formatDate(selectedRun.started_at ?? selectedRun.finished_at)}</div>
                 <div>人工接管：{selectedRun.manual_review_reason ?? "—"}</div>
+                <div>接管人：{selectedRun.manual_review_by ?? "—"}</div>
+                <div className="md:col-span-2">等待原因：{
+                  String((selectedRun.precondition_result ?? {}).reason ?? "—")
+                }</div>
               </div>
+              {(selectedRun.receipts ?? []).length > 0 && (
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="text-left text-slate-500">
+                      <th className="py-1">动作回执</th>
+                      <th>结果</th>
+                      <th>幂等键</th>
+                      <th>错误</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(selectedRun.receipts ?? []).map((row, index) => (
+                      <tr key={`${row.idempotent_key}-${index}`} className="border-t border-slate-100">
+                        <td className="py-1">{row.action_type}</td>
+                        <td>{row.success ? "成功" : "失败"} {jsonText(row.result)}</td>
+                        <td className="break-all">{row.idempotent_key}</td>
+                        <td>{row.error_message ?? "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
               <table className="w-full text-xs">
                 <thead>
                   <tr className="text-left text-slate-500">
