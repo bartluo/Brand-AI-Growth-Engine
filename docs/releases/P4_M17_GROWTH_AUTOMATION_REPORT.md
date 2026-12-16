@@ -3,6 +3,8 @@
 - 模块：P4-M17 增长执行自动化与触发编排
 - 链路：业务事件 → 规则匹配 → 前置条件检查 → 自动化运行实例 → 执行动作 → 幂等回执 → M16 执行任务更新 → 执行历史
 - 分支：`master`
+- R2 基线：`293695136f244ba63d84cee8a2793d6c26578729`
+- R2 范围：普通 `create_task` 幂等恢复、真实故障/同标题冲突测试与关键故障测试清理；无新增迁移（仍为 `0024`）。
 - 迁移：`0024`（`down_revision = 0023`，单 head）
 - API 前缀：`/api/v1/growth-automation`
 - 前端页面：`/growth-automation`
@@ -80,7 +82,7 @@
 
 | 动作类型 | 行为 |
 | --- | --- |
-| `create_task` | 复用 M16 `create_task` 创建执行任务 |
+| `create_task` | 复用 M16 `create_task` 创建执行任务；保存 `external_reference = auto:{run.id}:task` |
 | `create_task_group` | 复用 M16 `template_for` 按模板批量拆解任务 |
 | `check_dependencies` | 前置未满足时运行实例置 `waiting` |
 | `remind_owner` | 记录提醒回执，不越权发送外部消息 |
@@ -99,6 +101,7 @@
 
 - **实例幂等**：`idempotent_key = "{event_id}:{rule_id}:{rule_version}"`，唯一索引保证同一事件对同一规则版本只创建一个运行实例。
 - **动作幂等**：`idempotency_key = "{run.id}:{action_type}:{retry_count}"`，执行动作前检查 `growth_automation_action_receipts` 回执，命中则直接返回既有结果，不重复创建任务；重试轮次不同则键不同，保证每轮重试各自幂等。
+- **create_task 稳定业务标识（R2）**：通过 M16 `create_task` 正式服务层传递并保存 `external_reference = "auto:{run.id}:task"`。恢复时只按当前 run 专属引用查询，不按标题猜测；同一 run 同一动作多次执行仅创建一个任务，不同 run 即使同标题也各建各的任务。已删除未参与恢复的 `business_key()` 死代码。`create_task_group` 仍按 `auto:{run.id}:{seq}` 恢复，与普通任务引用不冲突。
 - **失败分类**：动作异常携带 `retryable` 标记，不可重试的失败直接进入失败终态，不做无效重试。
 - **重试上限**：达到规则 `max_retries` 后转 `manual_review`，不无限重试。
 - **人工重执行**：`POST /runs/{id}/retry` 仅允许 `failed` 状态，重执行保留旧历史（追加式），`manual_review` 状态返回 409，防止人工接管被自动流程抢占。
@@ -152,7 +155,7 @@
 
 ### 9.1 后端专项测试
 
-文件：`backend/tests/test_p4_m17_growth_automation.py`，48 项，全部通过（含 R1 执行闭环与事件接入专项）。
+文件：`backend/tests/test_p4_m17_growth_automation.py`，54 项，全部通过（含 R1 执行闭环与事件接入、R2 create_task 幂等恢复专项）。
 
 | 编号 | 用例 | 覆盖点 |
 | --- | --- | --- |
@@ -184,17 +187,31 @@
 
 #### R1 执行闭环与事件接入专项
 
-`TestR1ExecutionLoop`：运行实例从 `pending` 经真实入口（`claim_runs` → `execute_run` → 状态迁移）到达终态，动作回执幂等（同 `retry_count` 不重复执行）、`create_task_group` 原子 / 部分恢复、重试轮次与幂等键、失败注入可追踪。
+`TestR1ExecutionLoop`：运行实例从 `pending` 经真实入口（`claim_runs` → `execute_run` → 状态迁移）到达终态，动作回执幂等（同 `retry_count` 不重复执行）、重试轮次与幂等键、失败注入可追踪。租约恢复经真实领取 + running 崩溃现场 + 过期租约 + 真实回收验证；任务组部分恢复经真实动作执行 + 第 2 个模板创建故障注入，恢复后仅补建缺失任务。
 
-`TestR1EventIntegration`（r1e_01 .. r1e_09）：`service.create_plan`（draft）→ `submit_plan` 后断言事件；`emit_business_event` payload 自动 `_json_safe`（UUID 转 str）；合法 `task_type="content_create"` 且 `brand_id` 传 UUID；并扩展检查 M16 / M13 / M12 / M07 / M08 / M10 七模块源码均含 `emit_business_event(` 调用点。
+`TestR1EventIntegration`（r1e_01 .. r1e_09）：`service.create_plan`（draft）→ `submit_plan` 后断言事件；`emit_business_event` payload 自动 `_json_safe`（UUID 转 str）；合法 `task_type="content_create"` 且 `brand_id` 传 UUID；并扩展检查 M16 / M13 / M12 / M07 / M08 / M10 七模块源码均含 `emit_business_event(` 调用点。Outbox rollback 通过真实 `emit_business_event` 写入后 `db.rollback()` / `db.commit()` 验证事件回滚与落库；`task.created` 经真实 M16 `create_task` 服务调用验证。
+
+`TestR2CreateTaskIdempotency`（r2_01 .. r2_06）：
+- r2_01：任务保存专属 `external_reference = auto:{run.id}:task`。
+- r2_02：真实 M16 `create_task` 提交后删除成功回执、重置 run 模拟 Worker 故障，重新执行通过稳定引用找回原任务；验证数据库仅 1 条任务、任务 ID 不变、成功回执重新持久化、run → succeeded。
+- r2_03：预先存在 system 创建的同标题任务，自动化仍创建自己的任务，不复用。
+- r2_04：同一 run 重试仅恢复自己的任务，数据库总数不变。
+- r2_05：两个不同 run 创建同标题任务，任务 ID 与专属引用互不干扰。
+- r2_06：`business_key()` 伪幂等死代码已移除。
+
+R2 关键故障测试清理（不依赖人工删除回执 / 直接重置状态作为唯一证据）：
+- 租约恢复（r1_08）：真实 `claim_runs` 领取获得租约 → running 崩溃现场 + 租约过期 → 真实 `claim_runs` 回收，断言 `lease_recovered` 历史与状态回收。
+- 任务组部分恢复（r1_13）：真实动作执行 + 第 2 个模板 `create_task` 故障注入，可重试失败回到 `pending`；恢复后已建任务不重复（`partial_ids ⊆ final_ids`），任务总数等于模板数。
+- Outbox rollback（r1e_02）：真实 `emit_business_event` 写入后 `db.rollback()` 事件不存在、`db.commit()` 后事件落库。
+- 事件接入（r1e_07 / r1e_08）：真实 M16 `create_task` 服务调用后断言 `task.created` 事件落库。
 
 ### 9.2 后端全量回归
 
 ```
-900 passed, 0 failed, 0 error in 348.92s (0:05:48)
+896 passed, 0 failed, 0 error, 3 skipped
 ```
 
-无既有用例回归。此前因 M09 teardown 未清 `growth_automation_events` 导致外键违规，已在 `tests/test_p4_m09_platform_adaptation.py` 导入 `GrowthAutomationEvent` 并在删除品牌前清理事件行，修复后全绿。
+无既有用例回归（R1 阶段为 900 项；R2 合并/重写部分重复用例后为 896 项，M17 专项由 48 项增至 54 项）。此前因 M09 teardown 未清 `growth_automation_events` 导致外键违规，已在 `tests/test_p4_m09_platform_adaptation.py` 导入 `GrowthAutomationEvent` 并在删除品牌前清理事件行，修复后全绿。
 
 ### 9.3 Alembic 验证
 
@@ -220,6 +237,12 @@
 - 前端 `tsc` / Vitest / `next build` 仅由 CI 验证，本地未执行（本机无 Node.js）。
 - Outbox 扫描器为真实 ARQ Worker 依赖，端到端“业务操作 → 事件投递 → 自动建任务”的跨进程链路未做人工实机演练，仅由单元与接口级测试覆盖。
 - 事件接入已覆盖 M15 / M16 / M13 / M08 / M10 / M07 / M12 七模块真实业务事务（见第 3 节），无需再挂载调用点。
+- R2 的 create_task 回执丢失恢复在单进程内通过删除回执 + 重置运行实例复现（模拟 Worker 故障），未做真实 Worker 进程被强杀的实机演练。
+
+### 上线前事项
+
+- 生产首次部署前确认 `growth_automation_events` / `growth_automation_runs` 扫描 cron 已随 Worker 启动，并配置全局暂停开关的操作手册。
+- 观察首个自动化规则上线后的运行实例成功率与 `manual_review` 占比，确认重试阈值符合业务预期。
 
 ### 上线风险
 
@@ -228,7 +251,7 @@
 | 事件投递延迟 | Outbox 为周期扫描（每 30 秒两次），非实时推送 | 自动化场景容忍秒级延迟；需要时提高 cron 频率 |
 | 扫描积压 | 单轮最多领取 50 条 | 提高扫描频率或并发 Worker |
 | 动作误触发 | 规则配置错误可能批量创建执行任务 | 全局暂停开关 + 规则级暂停 + 失败转人工 + 人工重执行可取消 |
-| 重试放大 | 重试策略不当可能造成任务重复 | 实例幂等键 + 动作回执双重去重 |
+| 重试放大 | 重试策略不当可能造成任务重复 | 实例幂等键 + 动作回执双重去重 + `external_reference` 稳定恢复 |
 
 ---
 
@@ -238,6 +261,7 @@
 | --- | --- |
 | 功能提交 | P4-M17 增长执行自动化与触发编排：数据模型、迁移 0023、Outbox、规则与版本、动作执行器、依赖与循环检测、幂等与重试、API、前端工作台、专项测试 |
 | R1 修复提交 | `fix(P4-M17): complete reliable automation execution loop`：迁移 0024 修正暂停作用域外键、运行实例自动执行闭环（dispatcher / state / 租约 / 三级暂停 / 重试）、动作回执幂等、M16/M13/M08/M10/M07/M12 真实业务事务接入 Outbox 事件、事件接入与执行闭环专项测试 |
+| R2 修复提交 | `f67532a` `fix(P4-M17): recover create_task idempotency by external_reference`：稳定业务标识、真实回执丢失恢复、同标题冲突与故障注入测试、租约/任务组/Outbox 故障测试清理 |
 | 报告提交 | 本交付报告 |
 
 CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvector)`、`Frontend Checks (tsc + Vitest + Next build)`。
@@ -247,5 +271,11 @@ R1 提交 `cf42964` 推送 master 后，CI Run `49758320278` 三 Job 全绿：
 - `Backend Tests (pytest)` ✓（4m51s）
 - `Database Migrations (Alembic + pgvector)` ✓（1m6s）
 - `Frontend Checks (tsc + Vitest + Next build)` ✓（1m25s）
+
+R2 提交 `f67532a` 推送 master 后，CI Run `49789632939` 三 Job 全绿：
+
+- `Backend Tests (pytest)` ✓（5m51s，全量后端套件 + JUnit 报告）
+- `Database Migrations (Alembic + pgvector)` ✓
+- `Frontend Checks (tsc + Vitest + Next build)` ✓
 
 CI 结论以仓库 Actions 页面为准。
