@@ -735,6 +735,8 @@ beforeEach(() => {
   state.calls.length = 0;
   state.forbidden = false;
   state.failOverview = false;
+  state.failAnalytics = false;
+  state.forbidAnalytics = false;
   state.simulations = null;
   vi.stubGlobal("fetch", vi.fn(async () => makeResponse(200, {})));
   loginAs("brand_manager");
@@ -1112,9 +1114,11 @@ describe("P4-M19 自动化运营分析工作台", () => {
     fireEvent.click(await screen.findByText("运营分析"));
 
     await waitFor(() => expect(screen.getByText("2. 规则效果分析")).toBeTruthy());
-    expect(screen.getByText("决策通过→创建任务")).toBeTruthy();
-    expect(screen.getByText("从未触发的规则")).toBeTruthy();
-    expect(screen.getAllByText("不可计算").length).toBeGreaterThanOrEqual(3);
+    // 规则名同时出现在规则效果表与异常规则卡片中，必须限定在「2. 规则效果分析」卡片内
+    const effectCard = screen.getByText("2. 规则效果分析").closest(".card") as HTMLElement;
+    expect(within(effectCard).getByText("决策通过→创建任务")).toBeTruthy();
+    expect(within(effectCard).getByText("从未触发的规则")).toBeTruthy();
+    expect(within(effectCard).getAllByText("不可计算").length).toBeGreaterThanOrEqual(3);
     expect(screen.getByText(/匹配率 = 匹配事件数 \/ 已评估事件数/)).toBeTruthy();
   });
 
@@ -1127,6 +1131,8 @@ describe("P4-M19 自动化运营分析工作台", () => {
     expect(screen.getByText("EVENT_SKIPPED")).toBeTruthy();
     expect(screen.getByText(/是（1）/)).toBeTruthy();
 
+    // 首轮统计仍在进行时按钮为「统计中…」，必须等其恢复为「应用筛选」再点击
+    await waitFor(() => expect(screen.getByText("应用筛选")).toBeTruthy());
     fireEvent.change(screen.getByLabelText("失败类型筛选"), { target: { value: "action_failed" } });
     fireEvent.click(screen.getByText("应用筛选"));
     await waitFor(() =>
@@ -1144,9 +1150,11 @@ describe("P4-M19 自动化运营分析工作台", () => {
     fireEvent.click(await screen.findByText("运营分析"));
 
     await waitFor(() => expect(screen.getByText("4. 自动化任务转化")).toBeTruthy());
-    expect(screen.getByText("生成执行计划")).toBeTruthy();
-    expect(screen.getByText("任务完成率")).toBeTruthy();
-    expect(screen.getByText("自动化：发布内容")).toBeTruthy();
+    // 「任务完成率」同时出现在运行总览与任务转化两处，必须限定在任务转化卡片内
+    const conversionCard = screen.getByText("4. 自动化任务转化").closest(".card") as HTMLElement;
+    expect(within(conversionCard).getByText("生成执行计划")).toBeTruthy();
+    expect(within(conversionCard).getByText("任务完成率")).toBeTruthy();
+    expect(within(conversionCard).getByText("自动化：发布内容")).toBeTruthy();
     expect(screen.getByText(/无法归因任务 1 个/)).toBeTruthy();
   });
 
@@ -1183,6 +1191,7 @@ describe("P4-M19 自动化运营分析工作台", () => {
     render(<GrowthAutomationPanel />);
     fireEvent.click(await screen.findByText("运营分析"));
     await waitFor(() => expect(screen.getByText("1. 运行总览（五类业务实体独立统计）")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("应用筛选")).toBeTruthy());
 
     fireEvent.change(screen.getByLabelText("分析开始时间"), { target: { value: "2026-12-01" } });
     fireEvent.change(screen.getByLabelText("分析结束时间"), { target: { value: "2026-12-15" } });
@@ -1203,7 +1212,8 @@ describe("P4-M19 自动化运营分析工作台", () => {
     fireEvent.click(await screen.findByText("运营分析"));
     await waitFor(() => expect(screen.getByText("2. 规则效果分析")).toBeTruthy());
 
-    fireEvent.click(screen.getByText("决策通过→创建任务"));
+    const effectCard = screen.getByText("2. 规则效果分析").closest(".card") as HTMLElement;
+    fireEvent.click(within(effectCard).getByText("决策通过→创建任务"));
     await waitFor(() =>
       expect(state.calls.some((call) => call.url === "/api/v1/growth-automation/rules/rule-1")).toBe(true),
     );
@@ -1235,11 +1245,14 @@ describe("P4-M19 自动化运营分析工作台", () => {
   });
 
   it("只读角色可查看运营分析但看不到任何写操作入口", async () => {
-    loginAs("analyst");
+    // analyst 的菜单白名单不含 growth-automation（fail-closed），
+    // 这里用可进入该页面但不具备 publish 权限的 content_editor 验证只读语义
+    loginAs("content_editor");
     render(<GrowthAutomationPanel />);
     fireEvent.click(await screen.findByText("运营分析"));
 
-    await waitFor(() => expect(screen.getByText("6. 异常规则识别（只读，不自动暂停或修改规则）")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("1. 运行总览（五类业务实体独立统计）")).toBeTruthy());
+    expect(screen.getByText("6. 异常规则识别（只读，不自动暂停或修改规则）")).toBeTruthy();
     expect(screen.queryByText("开启暂停")).toBeNull();
     expect(screen.queryByText("人工重执行")).toBeNull();
   });
