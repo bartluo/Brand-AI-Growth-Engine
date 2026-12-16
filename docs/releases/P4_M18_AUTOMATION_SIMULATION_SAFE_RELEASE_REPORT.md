@@ -1,0 +1,280 @@
+# P4-M18 自动化规则仿真与安全发布 交付报告
+
+- 项目：Brand AI Growth Engine
+- 阶段：P4-M18 Automation Rule Simulation & Safe Release
+- 状态：**已完成并推送，等待负责人基于远程仓库实际提交与 CI 结果进行阶段关闭**
+- 授权基线 SHA：`60be0a903725a00700e65b608290ba07e1e3f43f`（P4-M17 最终报告提交，master HEAD）
+- 功能提交 SHA：`a7e9d012baba9ac884d4a7f31783fb9b79ec273e`（提交 A，见第 10 节）
+- 报告提交 SHA：`__REPORT_COMMIT__`（提交 B，见第 10 节）
+
+---
+
+## 1. 目标回顾
+
+让运营人员在启用自动化规则之前，能够使用真实规则配置与真实业务数据执行只读仿真，了解规则是否匹配、会触发什么动作、预计产生什么影响，以及是否存在安全风险。仿真不得产生真实业务副作用。通过仿真、风险检查和人工确认，形成安全的规则启用流程。
+
+本阶段重点解决：
+1. 规则正式启用前无法充分验证。
+2. 规则条件错误导致意外匹配。
+3. 规则动作配置不合理。
+4. 无法预估规则启用后可能创建多少任务。
+5. 规则版本变更后缺乏上线前验证。
+6. 规则启用过程缺少明确验证记录。
+
+---
+
+## 2. 复用 M17 既有机制（未重写）
+
+直接复用 M17 的既有能力，未重新实现自动化规则引擎：
+- 规则表 `growth_automation_rules`、追加式版本快照 `growth_automation_rule_versions`。
+- 事件 Outbox `growth_automation_events`、运行实例 `growth_automation_runs`、动作回执 `growth_automation_action_receipts`。
+- 暂停 `GrowthAutomationPause`（global / brand / rule 三级作用域 + scope_id）。
+- 动作白名单（17 种事件类型、5 种动作、4 种前置条件）、品牌隔离、RBAC 权限体系。
+
+M18 在 M17 之上**新增**仿真、风险检查、安全发布三层能力，未改动 M17 的规则生命周期（`draft/active/paused/disabled` 状态机保持不变）。
+
+---
+
+## 3. M18-01 规则只读仿真引擎
+
+新增统一匹配口径模块 `backend/app/growth_automation/rulespec.py`（纯函数），作为**唯一**的匹配判定实现，仿真与真实执行共用，消除两套口径。
+
+`backend/app/growth_automation/simulation.py` 提供只读仿真服务：
+- 输入：`brand_id`、`rule_id`、`rule_version`、`window_start`、`window_end`、`samples`（事件样本数组）。
+- 仿真必须使用**指定版本的规则快照**（`load_version_snapshot` 读取 `growth_automation_rule_versions` 固化的 `snapshot`），仿真期间绝不回退读取当前规则。
+- 逐样本检查：事件类型 → 生效窗口 → 结构化 `trigger_conditions` → 规则启用状态 → 暂停（global / brand / rule）→ 动作白名单 → 动作参数 schema → 前置条件。
+- 产出：`matched` / `reason_code` / `reason` / `checks` / `planned_action` / `expected_task_count`，以及汇总 `matched_count` / `unmatched_count` / `expected_action_count` / `expected_task_count` / `risk_level` / `risk_reasons`。
+- 未匹配给出明确原因码（`EVENT_TYPE_MISMATCH`、`PAYLOAD_EQUALS_MISMATCH`、`PRECONDITION_NOT_SATISFIED`、`ACTION_PARAMS_INVALID` 等）。
+- 安全边界（模块级硬约束）：不创建 `GrowthExecutionTask`、不修改 `GrowthExecutionPlan`、不创建 `GrowthAutomationRun`、不写真实动作回执、不发外部消息、不发布内容、不改预算、不扣款、不投放广告；**不调用任何真实动作执行器**（不 import `actions.execute_action`）；仿真记录独立存储。
+
+### 仿真记录独立存储
+
+- 仿真运行实例：`growth_automation_simulations`。
+- 仿真结果明细：`growth_automation_simulation_results`。
+- 仿真记录带 `is_simulation: true`、`side_effects: "none"` 标记，与真实运行实例和动作回执完全隔离，不会被误认为真实执行结果。
+
+---
+
+## 4. M18-02 仿真记录与结果明细
+
+新增正式 Alembic 迁移 `0025_growth_automation_simulation_and_release.py`（revision `0025`，down_revision `0024`），仅新增三张表：
+
+| 表 | 说明 |
+| --- | --- |
+| `growth_automation_simulations` | 仿真运行实例（`brand_id`、`rule_id`、`rule_version`、`rule_snapshot`、`input_snapshot`、`simulation_status`、`failure_reason`、`sample_count`、`matched_count`、`unmatched_count`、`expected_action_count`、`expected_task_count`、`risk_level`、`risk_reasons`、`started_at`、`finished_at`、`created_by`、`created_at`） |
+| `growth_automation_simulation_results` | 仿真结果明细（`simulation_id`、`sample_index`、`event_snapshot`、`matched`、`reason_code`、`reason`、`checks`、`planned_action`、`expected_task_count`） |
+| `growth_automation_rule_releases` | 安全发布记录（`rule_id`、`rule_version`、`simulation_id`、`simulation_rule_version`、`risk_level`、`risk_reasons`、`from_status`、`to_status`、`authorized`、`authorization_note`、`release_status`、`pause_snapshot`、`released_by`、`created_at`） |
+
+约束满足：
+1. 品牌隔离：所有查询均带 `brand_id` 过滤，跨品牌返回 403。
+2. 仿真结果保留当时的规则版本快照（`rule_snapshot` JSONB 固化）。
+3. 规则后续更新不改变历史仿真结果（历史快照独立存储）。
+4. 仿真失败记录明确失败原因（`failure_reason`）。
+5. 仿真结果带 `is_simulation` 标记，不被误认为真实执行结果。
+6. 仿真过程不调用真实动作执行器（模块级硬约束）。
+
+---
+
+## 5. M18-03 规则风险检查
+
+`backend/app/growth_automation/risk.py` 实现 `check_rule(db, rule, snapshot, pause, simulation_stats)`，返回 `rule_id` / `brand_id` / `rule_version` / `current_version` / `risk_level` / `blocking` / `findings[]` / `reasons[]` / `suggestions[]` / `pause` / `recent_failures` / `checked_at`。
+
+风险检查项（每条给出 `code`、`level`、`reason`、`suggestion`、`scope`、`detail`）：
+
+| 风险码 | 等级 | 说明 |
+| --- | --- | --- |
+| `INVALID_EVENT_TYPE` | critical | 规则事件类型非法 |
+| `INVALID_ACTION_TYPE` | critical | 动作类型非法 |
+| `ACTION_PARAMS_INVALID` | high | 动作参数不完整 / 不满足 schema |
+| `EMPTY_CONDITIONS` | high | 空匹配条件 |
+| `TOO_BROAD_CONDITIONS` | medium | 过宽匹配条件 |
+| `HIGH_FREQUENCY_TRIGGER` | high/medium | 不合理的高频触发 |
+| `NO_PRECONDITION_FOR_HIGH_IMPACT` | high | 缺少前置条件的高影响动作 |
+| `DUPLICATE_TASK_RISK` | medium | 可能重复创建相同类型任务 |
+| `TASK_GROUP_WITHOUT_PRECONDITION` | medium | 任务组动作缺少前置条件 |
+| `VERSION_MISMATCH` | high | 检查版本与当前规则版本不一致 |
+| `GLOBAL_PAUSE_ACTIVE` | critical | 全局暂停生效 |
+| `BRAND_PAUSE_ACTIVE` | high | 品牌暂停生效 |
+| `RULE_PAUSE_ACTIVE` | medium | 规则暂停生效 |
+| `RECENT_RUN_FAILURES` | high | 近 24h 同规则 ≥3 次失败 |
+| `RECENT_EVENT_FAILURES` | medium | 近 24h 品牌+事件 ≥5 次失败 |
+| `LARGE_TASK_VOLUME` / `MEDIUM_TASK_VOLUME` | high/medium | 预计创建任务数过多 |
+| `NO_RISK_FOUND` | low | 未发现风险项 |
+
+风险等级：`low` / `medium` / `high` / `critical`。风险检查只提供建议，不修改规则。
+
+---
+
+## 6. M18-04 规则安全发布流程
+
+`backend/app/growth_automation/release.py` 实现：
+- `evaluate_release(db, auth, rule_id)`：返回 `can_release` / `blocking[]` / `risk_level` / `risk_findings` / `pause` / `latest_valid_simulation` / `authorized` / `checked_at`。
+- `publish_rule(db, auth, rule_id, payload)`：强制人工授权（`authorized=true` + `authorization_note` 至少 2 字），执行发布闸门。
+
+发布闸门（全部在后端强制，禁止绕过）：
+- 无 `content.publish` 权限 → 403 `RELEASE_FORBIDDEN`。
+- 未授权（`authorized` 非真）→ 403 `RELEASE_NOT_AUTHORIZED`。
+- 授权说明缺失 → 422 `AUTHORIZATION_NOTE_REQUIRED`。
+- 规则当前版本变化 → 409 `RULE_VERSION_CHANGED`。
+- 仿真记录不存在 / 未完成 → 404 `SIMULATION_NOT_FOUND` / 409 `SIMULATION_REQUIRED` / `SIMULATION_NOT_COMPLETED`。
+- 仿真版本与当前规则版本不一致 → 409 `SIMULATION_VERSION_MISMATCH`。
+- 仿真快照与规则快照不一致（仿真过期）→ 409 `SIMULATION_STALE`。
+- 仿真风险或当前风险 ≥ high → 409 `RELEASE_RISK_BLOCKED`。
+
+发布行为：
+- 已暂停规则 → 发布后仍保持 paused（不自动解除暂停）。
+- 已禁用规则 → 保持 disabled。
+- 已启用规则 → 保持 active（记录状态转换用于审计）。
+- 发布记录保留规则版本、仿真记录（`simulation_id` / `simulation_rule_version`）、操作者（`released_by`）、暂停快照（`pause_snapshot`）、授权说明（`authorization_note`）。
+- 旧版本仿真不能作为新版本发布凭据（`latest_valid_simulation` 只取当前版本且 completed）。
+- 全局 / 品牌暂停优先级最高，任何发布都无法解除。
+
+未破坏 M17 规则生命周期（状态机保持 `draft/active/paused/disabled`，无新增状态），旧数据完全兼容（0035 迁移只新增表，不改既有表）。
+
+---
+
+## 7. M18-05 仿真与发布 API
+
+统一前缀 `/api/v1/growth-automation`，在既有 router 上新增 7 个端点，无重复注册：
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/rules/{rule_id}/simulate` | EDIT | 执行只读仿真 |
+| GET | `/simulations` | VIEW | 仿真记录列表（品牌隔离） |
+| GET | `/simulations/{simulation_id}` | VIEW | 仿真详情（品牌隔离） |
+| GET | `/rules/{rule_id}/risk-check` | VIEW | 静态风险检查 |
+| POST | `/rules/{rule_id}/validate-release` | ADMIN | 发布前校验 |
+| POST | `/rules/{rule_id}/publish` | ADMIN | 人工授权发布 |
+| GET | `/rules/{rule_id}/release-history` | VIEW | 发布历史（品牌隔离） |
+
+安全属性：
+- 全部使用现有 `AuthContext` 与 RBAC 权限体系（`content.view` / `content.edit` / `content.publish`）。
+- 全部执行品牌访问校验，跨品牌请求返回 403。
+- 未认证请求返回 401（dev 环境 `rbac_strict=False` 时匿名放行为既有行为，测试通过临时置 True 验证 401）。
+- 非法状态转换返回明确错误码（`SIMULATION_VERSION_MISMATCH`、`RELEASE_RISK_BLOCKED` 等）。
+- 权限检查在后端强制执行，不依赖前端隐藏按钮。
+
+---
+
+## 8. M18-06 前端规则仿真与发布工作台
+
+扩展既有 `/growth-automation` 页面（`frontend/src/app/growth-automation/GrowthAutomationPanel.tsx`），未新建重复入口。新增 3 个标签页（原 7 个 → 10 个）：
+
+| 标签 | 功能区域 |
+| --- | --- |
+| 规则仿真 | 选择规则 / 版本、设置仿真时间范围、执行仿真、展示匹配与未匹配结果、仿真详情（事件样本、匹配条件、前置条件、预计动作、预计任务数、未匹配原因）、仿真历史 |
+| 风险检查 | 风险等级、风险原因、影响范围、修复建议、暂停状态、近 24h 失败统计 |
+| 安全发布与历史 | 当前规则版本、最近一次有效仿真版本、风险检查结果、发布条件（阻塞原因）、人工发布确认、历史发布记录 |
+
+另在「规则详情与版本」页新增「仿真此规则」「风险检查」「安全发布」快捷入口。
+
+所有数据来自真实 API（`simulate` / `simulations` / `simulations/{id}` / `risk-check` / `validate-release` / `publish` / `release-history`），无 Mock 数据。页面处理 loading / empty / error / 403 / 权限不足状态（只读角色 `analyst` 看不到发布操作，但仍由后端强制鉴权）。
+
+---
+
+## 9. 安全边界核查（本阶段未违反）
+
+1. ✅ 不自动投放广告、不自动扣款、不自动修改预算。
+2. ✅ 不自动批准 GrowthDecision、不自动批准内容。
+3. ✅ 不绕过 M08 审核、M10 排期、M07 发布权限。
+4. ✅ 不执行用户提供的 Python / SQL / Shell 或任意代码。
+5. ✅ 仿真不调用真实动作执行器。
+6. ✅ 不跨品牌读取仿真数据。
+7. ✅ 仿真结果不写入真实业务回执。
+8. ✅ 不通过仿真操作绕过全局暂停（仿真判定含全局暂停检查；发布无法解除暂停）。
+
+仿真为只读能力，发布为人工授权能力。
+
+---
+
+## 10. 提交记录
+
+| 提交 | 内容 |
+| --- | --- |
+| 授权基线 | `60be0a903725a00700e65b608290ba07e1e3f43f`（P4-M17 最终报告提交，master HEAD） |
+| 功能提交（A） | `a7e9d012baba9ac884d4a7f31783fb9b79ec273e` `feat(P4-M18): automation rule simulation & safe release`：统一匹配口径 rulespec、只读仿真服务、仿真/结果/发布数据模型与迁移 0025、静态风险检查、人工授权安全发布流程、7 个 API 端点、前端仿真/风险/发布工作台、M18 专项测试 40 项 |
+| 报告提交（B） | `__REPORT_COMMIT__` 本交付报告 |
+
+CI 三个 Job：`Backend Tests (pytest)`、`Database Migrations (Alembic + pgvector)`、`Frontend Checks (tsc + Vitest + Next build)`。
+
+---
+
+## 11. 专项测试结果
+
+### 后端 M18 专项（`backend/tests/test_p4_m18_automation_simulation.py`）
+
+40 项，全部基于真实数据库读写，不使用 Mock 代替业务成功判定：
+
+- **仿真（sim_01–sim_11）**：正常匹配 / 不匹配 / 事件类型不匹配 / 结构化条件不匹配 / 前置条件不满足 / 版本快照一致性 / 规则更新后旧仿真不变 / 仿真失败记录 / 不创建真实任务 / 不创建运行实例 / 不产生真实动作回执（真实 DB 计数前后对比验证零副作用）。
+- **风险检查（risk_01–risk_10）**：非法动作类型 / 缺少必要参数 / 过宽匹配条件 / 高频触发 / 高风险与严重风险分级 / 暂停状态识别 / 近期失败识别。
+- **安全发布（rel_01–rel_11）**：未仿真不得发布 / 版本不一致需重新仿真 / high-critical 不得发布 / 人工授权成功 / 未授权 403 / 跨品牌拒绝 / 暂停不得被解除 / 历史发布记录。
+- **API（api_01–api_08）**：401 / 403 / 品牌隔离 / 非法状态转换错误码。
+
+结果：**40 passed, 0 failed, 0 error, 0 skipped**。
+
+### 后端全量（pytest，936 项）
+
+**936 passed, 0 failed, 0 error, 3 skipped**（含 M18 40 项、M17 54 项回归，其余为既有历史套件）。
+
+### 后端 Alembic 迁移（本机验证通过）
+
+- 单 head：`alembic heads` → 仅 `0025`。
+- 全新库升级：`alembic upgrade head`（0001 → 0025）成功。
+- 降级：`alembic downgrade 0024`（0025 → 0024）成功。
+- 再升级：`alembic upgrade head`（0024 → 0025）成功，`alembic current` = 0025。
+
+### 前端测试（tsc + Vitest + Next build）
+
+本机无 Node.js 运行环境，`tsc --noEmit`、Vitest、`next build` **未在本地执行**，由 CI 的 `Frontend Checks` Job 完成验证。前端 Vitest 已新增 M18 用例（仿真执行与结果、仿真详情、风险检查展示、发布前校验、人工授权发布、只读角色权限控制、API 403 与异常处理）。
+
+---
+
+## 12. 新增 / 修改文件
+
+**新增（6）**
+- `backend/app/growth_automation/rulespec.py` — 统一匹配口径（纯函数）
+- `backend/app/growth_automation/simulation.py` — 只读仿真服务
+- `backend/app/growth_automation/risk.py` — 静态风险检查
+- `backend/app/growth_automation/release.py` — 安全发布流程
+- `backend/alembic/versions/0025_growth_automation_simulation_and_release.py` — 迁移 0025
+- `backend/tests/test_p4_m18_automation_simulation.py` — M18 专项测试（40 项）
+
+**修改（7）**
+- `backend/app/growth_automation/schemas.py` — 条件匹配委托 `rulespec`
+- `backend/app/growth_automation/dispatcher.py` — 前置条件与依赖委托 `rulespec`
+- `backend/app/models/growth_automation.py` — 新增 Simulation / SimulationResult / RuleRelease 模型
+- `backend/app/models/__init__.py` — 导出新模型
+- `backend/app/routers/growth_automation.py` — 新增 7 个 API 端点
+- `frontend/src/app/growth-automation/GrowthAutomationPanel.tsx` — 仿真 / 风险 / 发布工作台
+- `frontend/src/app/growth-automation/__tests__/growth-automation.page.test.tsx` — M18 前端用例
+
+---
+
+## 13. CI Run ID 与三个 Job 结果
+
+> 推送 master 后由 GitHub Actions 自动触发。最终结果以仓库 Actions 页面为准。
+
+- CI Run ID：`__CI_RUN_ID__`
+- `Backend Tests (pytest)`：`__CI_BACKEND__`
+- `Database Migrations (Alembic + pgvector)`：`__CI_MIGRATIONS__`
+- `Frontend Checks (tsc + Vitest + Next build)`：`__CI_FRONTEND__`
+
+---
+
+## 14. 已知未验证事项
+
+1. **前端构建 / 测试**：本机无 Node.js，`tsc`、Vitest、`next build` 未本地执行，依赖 CI `Frontend Checks` Job 验证。这是 NOT_VERIFIED，不是 PASS。
+2. **前端交互在真实浏览器端到端验证**：未做浏览器自动化验证，仅通过 Vitest 组件测试覆盖主要交互逻辑。
+3. **仿真时间范围采集真实事件**：仿真支持从事件 Outbox 按品牌 + 事件类型 + 时间窗采集真实样本（上限 100 条），在无历史事件的新品牌上会返回 0 样本，属正常行为。
+4. **发布后通知 / 审计日志外部渠道**：发布记录写入 `growth_automation_rule_releases` 表，未额外发送外部消息（符合安全边界，不自动发消息）。
+
+---
+
+## 15. 上线前注意事项
+
+1. **执行 Alembic 迁移**：部署时先运行 `alembic upgrade head`（0025）。迁移只新增三张表，不改既有表，低风险。
+2. **确认 CI 三 Job 全绿**：推送后以 GitHub Actions 页面为准；若 `Frontend Checks` 因 Node 环境问题失败，需定位并修复后重新推送。
+3. **运营使用**：启用规则前先在「规则仿真」页用当前版本执行仿真，确认匹配与预计任务数；再在「风险检查」页确认无 high/critical 风险；最后在「安全发布与历史」页人工授权发布。
+4. **发布权限**：仅 `content.publish` 权限角色可发布；只读角色（`analyst`）可查看仿真 / 风险 / 发布历史，但不可执行仿真或发布。
+5. **全局 / 品牌暂停优先级**：任何发布都无法解除暂停；如需解除，走既有暂停控制流程。
+6. **本报告为交付依据**：负责人应根据远程仓库实际提交与 CI 结果进行阶段关闭；本报告中的前端测试结果与 CI Run ID 以仓库 Actions 实际结果为准，不得把 NOT_VERIFIED 当作 PASS。
