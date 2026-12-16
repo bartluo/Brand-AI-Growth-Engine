@@ -27,6 +27,21 @@ vi.mock("@/lib/api", () => ({
       if (state.failOverview) throw new Error("500: 自动化服务异常");
       return overviewPayload();
     }
+    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/simulate$/.test(url)) {
+      return simulationRow({ simulation_status: "completed", matched_count: 1, results: [simulationResult()] });
+    }
+    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/risk-check/.test(url)) {
+      return riskResult();
+    }
+    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/validate-release$/.test(url)) {
+      return releaseEvaluation();
+    }
+    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/publish$/.test(url)) {
+      return releaseRow();
+    }
+    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/release-history/.test(url)) {
+      return { items: [releaseRow()], total: 1 };
+    }
     if (url.includes("/api/v1/growth-automation/rules")) {
       if (method === "POST") return { ...ruleRow(), current_version: 1 };
       if (/\/api\/v1\/growth-automation\/rules\/rule-1$/.test(url)) {
@@ -56,21 +71,6 @@ vi.mock("@/lib/api", () => ({
       if (method === "POST") return { id: "pause-1", message: "暂停已创建" };
       if (url.includes("scope=global")) return { items: [], total: 0 };
       return { items: [pauseRow()], total: 1 };
-    }
-    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/simulate$/.test(url)) {
-      return simulationRow({ simulation_status: "completed", matched_count: 1, results: [simulationResult()] });
-    }
-    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/risk-check/.test(url)) {
-      return riskResult();
-    }
-    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/validate-release$/.test(url)) {
-      return releaseEvaluation();
-    }
-    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/publish$/.test(url)) {
-      return releaseRow();
-    }
-    if (/\/api\/v1\/growth-automation\/rules\/rule-1\/release-history/.test(url)) {
-      return { items: [releaseRow()], total: 1 };
     }
     if (/\/api\/v1\/growth-automation\/simulations\/sim-1$/.test(url)) {
       return simulationRow({ simulation_status: "completed", matched_count: 1, results: [simulationResult()] });

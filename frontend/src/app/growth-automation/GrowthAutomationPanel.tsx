@@ -174,11 +174,11 @@ type RiskResult = {
   current_version: number;
   risk_level: string;
   blocking: boolean;
-  findings: RiskFinding[];
-  reasons: string[];
-  suggestions: string[];
-  pause: PauseFlags;
-  recent_failures: Record<string, number>;
+  findings?: RiskFinding[];
+  reasons?: string[];
+  suggestions?: string[];
+  pause?: PauseFlags;
+  recent_failures?: Record<string, number>;
   checked_at: string;
 };
 
@@ -210,7 +210,7 @@ type SimulationRow = {
   expected_action_count: number;
   expected_task_count: number;
   risk_level: string;
-  risk_reasons: RiskFinding[];
+  risk_reasons?: RiskFinding[];
   started_at: string | null;
   finished_at: string | null;
   created_by: string;
@@ -226,11 +226,11 @@ type ReleaseEvaluation = {
   current_version: number;
   current_status: string;
   can_release: boolean;
-  blocking: Array<{ code: string; reason: string; suggestion: string }>;
+  blocking?: Array<{ code: string; reason: string; suggestion: string }>;
   risk_level: string;
-  risk_findings: RiskFinding[];
-  pause: PauseFlags;
-  latest_valid_simulation: SimulationRow | null;
+  risk_findings?: RiskFinding[];
+  pause?: PauseFlags;
+  latest_valid_simulation?: SimulationRow | null;
   authorized: boolean;
   checked_at: string;
 };
@@ -243,13 +243,13 @@ type ReleaseRow = {
   simulation_id: string | null;
   simulation_rule_version: number | null;
   risk_level: string;
-  risk_reasons: RiskFinding[];
+  risk_reasons?: RiskFinding[];
   from_status: string;
   to_status: string;
   authorized: boolean;
   authorization_note: string;
   release_status: string;
-  pause_snapshot: PauseFlags;
+  pause_snapshot?: PauseFlags;
   released_by: string;
   created_at: string | null;
 };
@@ -579,7 +579,7 @@ export default function GrowthAutomationPanel() {
     const query = new URLSearchParams({ brand_id: brandId, limit: "50" });
     if (simStatusFilter) query.set("status", simStatusFilter);
     const data = await apiFetch<ListPayload<SimulationRow>>(`/api/v1/growth-automation/simulations?${query.toString()}`);
-    setSimulations(data.items);
+    setSimulations(data.items ?? []);
   }, [brandId, simStatusFilter]);
 
   const loadReleases = useCallback(async () => {
@@ -591,7 +591,7 @@ export default function GrowthAutomationPanel() {
     const data = await apiFetch<ListPayload<ReleaseRow>>(
       `/api/v1/growth-automation/rules/${releaseForm.rule_id}/release-history`,
     );
-    setReleases(data.items);
+    setReleases(data.items ?? []);
   }, [brandId, releaseForm.rule_id]);
 
   const runLoaders = useCallback(async () => {
@@ -1899,10 +1899,10 @@ export default function GrowthAutomationPanel() {
               {simulationDetail.failure_reason && (
                 <p className="rounded bg-red-50 px-3 py-2 text-xs text-red-700">失败原因：{simulationDetail.failure_reason}</p>
               )}
-              {simulationDetail.risk_reasons.length > 0 && (
+              {(simulationDetail.risk_reasons ?? []).length > 0 && (
                 <div className="space-y-1">
                   <h3 className="text-xs font-semibold text-slate-500">风险提示</h3>
-                  {simulationDetail.risk_reasons.map((finding, index) => (
+                  {(simulationDetail.risk_reasons ?? []).map((finding, index) => (
                     <p key={`${finding.code}-${index}`} className="text-xs text-slate-600">
                       · [{finding.level}] {finding.reason} — {finding.suggestion}
                     </p>
@@ -2041,11 +2041,11 @@ export default function GrowthAutomationPanel() {
               <p className="text-xs text-slate-500">
                 暂停：{pauseText(riskResult.pause)}；近 24h 失败运行：{riskResult.recent_failures?.run_failed ?? 0}，失败事件：{riskResult.recent_failures?.event_failed ?? 0}
               </p>
-              {riskResult.findings.length === 0 ? (
+              {(riskResult.findings ?? []).length === 0 ? (
                 <p className="text-xs text-emerald-700">未发现风险项。</p>
               ) : (
                 <ul className="space-y-2">
-                  {riskResult.findings.map((finding, index) => (
+                  {(riskResult.findings ?? []).map((finding, index) => (
                     <li key={`${finding.code}-${index}`} className="rounded border border-slate-200 p-2">
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span className="font-mono">{finding.code}</span>
@@ -2146,11 +2146,11 @@ export default function GrowthAutomationPanel() {
                 {riskBadge(releaseEval.risk_level)}
               </div>
               <p className="text-xs text-slate-500">暂停：{pauseText(releaseEval.pause)}</p>
-              {releaseEval.blocking.length === 0 ? (
+              {(releaseEval.blocking ?? []).length === 0 ? (
                 <p className="text-xs text-emerald-700">无阻塞原因。</p>
               ) : (
                 <ul className="space-y-1">
-                  {releaseEval.blocking.map((item, index) => (
+                  {(releaseEval.blocking ?? []).map((item, index) => (
                     <li key={`${item.code}-${index}`} className="text-xs text-slate-600">
                       · [{item.code}] {item.reason} — {item.suggestion}
                     </li>
