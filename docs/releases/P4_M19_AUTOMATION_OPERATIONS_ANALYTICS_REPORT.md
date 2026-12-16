@@ -242,6 +242,10 @@ CI Run ID：`49836501038`（head SHA `6c28d5a11aebed898c053d7a20344a758d3a7f05`�
 
 该 Run 整体 `conclusion = success`，三个 Job 均为 `success`。
 
+**最终 HEAD 复核**：文档提交 HEAD `49b197ce1f972d20831a31c63b702cb5be02e016` 对应 CI Run `49839585260`，整体 `conclusion = success`，三个 Job（Backend Tests / Database Migrations / Frontend Checks）均为 `success`。
+
+> 本报告在该 CI Run 通过后追加本行，提交为纯文档变更（不涉及代码、测试、迁移），因此以 Run `49839585260` 作为最终 HEAD 的 CI 证据。
+
 过程记录（真实执行，含失败与修复）：
 
 1. Run `49831763135`（head `0d7fcd26`）：Backend Tests success、Database Migrations success、Frontend Checks **failure**（tsc 通过，Vitest `Test Files 1 failed | 21 passed (22)`）。失败原因为运营分析用例自身的断言与等待方式问题，不是功能缺陷。
