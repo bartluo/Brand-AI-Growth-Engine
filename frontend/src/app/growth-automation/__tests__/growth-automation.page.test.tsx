@@ -1131,7 +1131,7 @@ describe("P4-M21 规则效果诊断与优化建议", () => {
     await waitFor(() => expect(screen.getByText(/诊断结果详情：规则 A/)).toBeTruthy());
     expect(screen.getByText(/历史诊断按快照保留，不会被新诊断覆盖/)).toBeTruthy();
     expect(screen.getByText("证据摘要与关联记录")).toBeTruthy();
-    expect(screen.getByText("检查失败原因")).toBeTruthy();
+    expect(screen.getAllByText("检查失败原因").length).toBeGreaterThan(0);
   });
 
   it("优化建议列表展示问题与状态，并可查看证据详情", async () => {
@@ -1163,7 +1163,9 @@ describe("P4-M21 规则效果诊断与优化建议", () => {
     expect(call?.body).toEqual({ note: "确认需要检查" });
     expect(screen.getByText(/建议审核已记录；规则配置未被修改/)).toBeTruthy();
     expect(screen.getByText("建议历史记录")).toBeTruthy();
-    expect(screen.getByText(/pending_review → 已接受/)).toBeTruthy();
+    expect(
+      screen.getAllByText((_, node) => node?.textContent === "pending_review → 已接受").length,
+    ).toBeGreaterThan(0);
   });
 
   it("立即诊断调用显式 POST 端点并提示幂等结果", async () => {
@@ -1197,7 +1199,7 @@ describe("P4-M21 规则效果诊断与优化建议", () => {
     state.failDiagnostics = false;
     state.forbidDiagnostics = true;
     render(<GrowthAutomationPanel />);
-    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    fireEvent.click((await screen.findAllByText("规则诊断与优化建议"))[0]);
     await waitFor(() =>
       expect(screen.getAllByText("无权限访问该品牌的诊断数据").length).toBeGreaterThan(0),
     );
