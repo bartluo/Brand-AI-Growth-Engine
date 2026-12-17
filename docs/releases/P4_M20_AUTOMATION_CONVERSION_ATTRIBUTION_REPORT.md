@@ -6,9 +6,9 @@
 | --- | --- |
 | 授权基线 SHA | `81b87ba7fccad81ff261135cffb02afa263b2146`（已核对 origin/master 与本地一致，工作区干净） |
 | 功能提交 SHA | `a26b7cdd546f4021852db1b73286815b13f56875`（feat(P4-M20): 建立自动化运行与业务转化的显式证据关联闭环） |
-| CI 状态 | **三 Job 全部 success（Run `50036481429`，sha `343006e`）**：Database Migrations ✓、Backend Tests ✓、Frontend Checks ✓，详见「九、CI 状态」 |
+| CI 状态 | **三 Job 全部 success（Run `50062206022`，sha `3e59f98`）**：Backend Tests ✓、Frontend Checks ✓、Database Migrations ✓，详见「九、CI 状态」与「十五、R1 修复记录」 |
 | 分支 | `master` |
-| 已完成阶段（未回退） | P4-M07 ~ M16、M17、M18、M19（含 R1） |
+| 已完成阶段（未回退） | P4-M07 ~ M16、M17、M18、M19、M20（含 R1） |
 
 本阶段新增数据库迁移，Alembic 单 head 由 `0026` → `0027`（`0027_automation_conversion_link.py`）。
 
@@ -220,7 +220,66 @@
 
 ## 十四、交接说明
 
-- **功能提交**：`a26b7cdd546f4021852db1b73286815b13f56875`（feat(P4-M20)），后续 3 个修复提交（`aee6a5b` tsc、`ad1f6cf` time_axes+桩、`343006e` M19 断言适配）累计至最终 HEAD。
-- **数据库迁移**：`0027`，单 head。
-- **本地验证**：M20 专项 23 项通过；后端全量 999 passed + 3 skipped；迁移 up/down/up + 单 head 通过。
-- **CI 状态**：**三 Job 全部 success（Run `50036481429`，sha `343006e`）**。前期三 Job 曾因 GitHub Actions 账号计费问题失败（官方注解 "recent account payments have failed or your spending limit needs to be increased"，非代码问题），由账号所有者修复计费后重跑并通过；期间修复 3 处前端问题（详见「九、CI 状态」）。前端验证已从 NOT_VERIFIED 转为已验证。
+- **功能提交**：`a26b7cdd546f4021852db1b73286815b13f56875`（feat(P4-M20)），后续 3 个修复提交（`aee6a5b` tsc、`ad1f6cf` time_axes+桩、`343006e` M19 断言适配）与 R1 修复提交（`3e59f98`）累计至最终 HEAD `3e59f98`。
+- **数据库迁移**：`0027`，单 head（R1 无新增迁移）。
+- **本地验证**：M20 专项 32 项（含 R1 新增 9 项）通过；后端全量 1008 passed + 3 skipped；M19/M14/M16/M17/M18 回归通过；迁移 up/down/up + 单 head 通过。
+- **CI 状态**：**三 Job 全部 success（Run `50062206022`，sha `3e59f98`）**：Backend Tests（pytest）✓、Frontend Checks（tsc + Vitest + Next build）✓、Database Migrations（Alembic + pgvector）✓。前期 M20 三 Job 曾因 GitHub Actions 账号计费问题失败（官方注解 "recent account payments have failed or your spending limit needs to be increased"，非代码问题），由账号所有者修复计费后重跑并通过；期间修复 3 处前端问题（详见「九、CI 状态」）。R1 修复详见「十五、R1 修复记录」。
+
+## 十五、R1 修复记录（2026-12-17，P4-M20-R1 授权）
+
+**授权**：仅修复 M20 关联覆盖率统计口径，不重新实施 M20、不重构已有模型/迁移/API/前端工作台。修复基线 `f046822`（工作区干净，已核对 origin/master 与本地一致）。
+
+### 1. 原问题（时间窗口径错配）
+
+文件：`backend/app/automation_conversion/analytics.py` 的 `overview()` 与 `rules()`。
+
+- **分母**按 `GrowthAutomationRun.created_at` 统计窗口内运行数量（正确）。
+- **分子**却通过 `_model_links()` 按 `TrackingEvent.event_time` 过滤关联记录后再统计运行数量（错误）。
+
+两条时间轴错配导致关联覆盖率不可靠：
+- 运行在窗口内、但转化事件时间在窗口外的关联被 **event_time 过滤错误排除** → 分子漏计；
+- 运行在窗口外、但转化事件时间在窗口内的运行被 **错误计入** → 分子多计。
+
+### 2. 修复后的统计口径（统一运行 cohort）
+
+新增运行侧辅助查询（按 `run.created_at` 确定 cohort，与分母同轴）：
+
+- `_linked_run_ids_in_window(db, brand_id, start, end, attribution_model, rule_ids)`：返回窗口内（按 `run.created_at`）存在当前归因模型有效关联的运行 id 集合（去重）。
+- `_linked_run_counts_by_rule(db, brand_id, start, end, attribution_model, rule_ids)`：按规则分组的窗口内关联运行数。
+
+关键设计：
+- **分子严格是分母子集**：只统计 `created_at` 位于窗口内的运行，不按转化事件时间过滤；
+- **转化侧时间轴保留**：总转化数 / 可归因转化数 / 不可归因转化数 / 转化趋势 / 不可归因原因分布仍按 `TrackingEvent.event_time` 统计（`_model_links` 不变）；
+- **归因模型隔离**：join `ConversionAttribution` 仅取当前 `attribution_model`；
+- **品牌隔离 + 规则筛选**：`AutomationConversionLink.brand_id` 与 `GrowthAutomationRun.brand_id` 双重过滤；`rule_ids` 过滤保持；
+- **分母为零返回 null**、**同一转化按 `conversion_event_id` 去重**、**关联覆盖率 ≠ 转化率** 均保持；
+- `time_axes` 与 `metric_notes` 增强：明确"运行关联覆盖率以运行创建时间确定 cohort；转化指标以转化事件时间确定统计窗口"，前端既有渲染逻辑自动展示（无前端改动）。
+
+### 3. 新增真实数据库测试（9 项，`backend/tests/test_p4_m20_automation_conversion_attribution.py::TestAnalyticsR1`）
+
+| 编号 | 场景 | 验证点 |
+| --- | --- | --- |
+| test_r1_01 | 运行与转化都在窗口内 | 关联运行计入分子，覆盖率=1 |
+| test_r1_02 | 运行在窗口内、转化事件在窗口外 | 运行仍按 cohort 计入分子；转化侧（event_time）不计（total_conversions=0） |
+| test_r1_03 | 运行在窗口外、转化事件在窗口内 | 运行不计入当前窗口分子（分母=0 → 覆盖率 null）；转化侧正常计入 |
+| test_r1_04 | 同一运行关联多个转化 | 运行分子只计一次；转化数按事件去重 |
+| test_r1_05 | 同一转化关联多个运行 | 每个符合条件运行分别计分子；转化数去重 |
+| test_r1_06 | 多规则 | 各规则分子/分母互不串扰 |
+| test_r1_07 | 规则筛选（rule_ids） | 其他规则运行不计入 |
+| test_r1_08 | 有转化但无运行 | 运行分母为零 → 覆盖率 null（非虚假 0%） |
+| test_r1_09 | 综合场景 | 任何情况下 runs_with_links ≤ automation_runs_total |
+
+全部使用真实数据库（PostgreSQL + Alembic `0027` 表结构），非 Mock。
+
+### 4. 本地测试结果
+
+- M20 专项测试文件：**32 项全部通过**（23 项原有 + 9 项 R1 新增）。
+- M19 运营分析回归 + M14 / M16 / M17 / M18 关键回归：**全部通过**（180 项）。
+- 后端全量：**1008 passed + 3 skipped，0 failed**。
+- Alembic：单 head `0027`（R1 无新增迁移，无需升级/降级验证）。
+
+### 5. 最终提交与 CI
+
+- **R1 修复提交**：`3e59f98647d2e4e1ddf6355a6d30f701c556b523`（`fix(P4-M20-R1): 关联覆盖率分子统一按运行创建时间确定 cohort，与分母同轴，修复时间窗口径错配`），推送后远程 HEAD 与之一致。
+- **改动文件**：`backend/app/automation_conversion/analytics.py`（+运行侧查询，修正分子口径）、`backend/tests/test_p4_m20_automation_conversion_attribution.py`（+TestAnalyticsR1 9 项）。前端零改动（响应字段兼容，`time_axes`/`metric_notes` 增强向后兼容）。
+- **CI**：Run `50062206022`（sha `3e59f98`）—— **Backend Tests ✓（4m48s）**、**Frontend Checks ✓（53s）**、**Database Migrations ✓（1m2s）**，三 Job 全部 success。
