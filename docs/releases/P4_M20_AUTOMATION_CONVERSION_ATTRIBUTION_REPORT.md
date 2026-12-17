@@ -173,9 +173,17 @@
 | Database Migrations (Alembic + pgvector) | failure |
 | Frontend Checks (tsc + Vitest + Next build) | failure |
 
-**关键诊断**：三个 Job 的 `steps` 数组均为**空**（连 `Set up job` 步骤都不存在），对比先前成功 run `50000848471` 每个 Job 有 10~16 个 steps 且 `Set up job` success。这属于 **GitHub Actions runner 初始化阶段失败**，发生在任何仓库代码执行之前，**不是本阶段代码可引发的**（本阶段改动仅涉及后端源码/迁移/前端组件/测试，不影响工作流定义或 runner 分配）。
+**确诊根因（GitHub 官方注解）**：对重跑后的 run `50022058735` 执行 `gh run view`，三个 Job 均返回 **ANNOTATIONS**：
 
-`gh run rerun --failed` 重跑 2 次（attempt 递增至 3）仍为 `completed/failure`，且 GitHub 日志 blob 已过期无法下载（HTTP 404），无法进一步获取 runner 侧错误细节。
+> **"The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings"**
+
+即 **GitHub Actions 账号因近期支付失败或支出上限超限，导致 GitHub-hosted runner（ubuntu-latest）无法分配**。这不是代码问题，也不是工作流定义问题，而是**账号所有者的计费/支付状态问题**，须由账号所有者在 GitHub `Settings → Billing & plans` 处理（修复支付或提高支出上限）后，runner 才会恢复分配。
+
+**确诊证据链**：
+1. 三个 Job 的 `steps` 数组均为空（连 `Set up job` 都不存在），`runner_name` 为空，启动后 3~4 秒内立即失败。
+2. 对比先前成功 run `50000848471`（基线 `81b87ba`）每个 Job 有 10~16 个 steps 且 `Set up job` success；而所有 `07:27` 之后的 run（含**纯文档提交** `7c20396`，零代码改动）全部同式失败。
+3. 纯文档提交失败 + `runner_name` 空 + 3 秒失败 + 官方 ANNOTATIONS 计费提示 → 确认为账号计费问题，**与 M20 代码无关**。
+4. 重跑 2 次（attempt 递增至 3）仍失败，且 GitHub 日志 blob 已过期无法下载（HTTP 404）。
 
 ## 十、授权合规性自检
 
@@ -208,8 +216,8 @@
 
 ## 十三、已知未验证事项（NOT_VERIFIED）
 
-1. **CI 三 Job 失败（Run `50019119941`）**：失败于 runner 初始化阶段（steps 为空），非本阶段代码引发；重跑 2 次仍失败，GitHub 日志已过期无法获取 runner 错误细节。**待后续新 push 运行确认是否基础设施瞬态故障**。
-2. **前端类型检查/构建**：本机无 Node.js，`tsc --noEmit` / Vitest / Next build 未能本地执行，需由 CI Frontend Checks Job 验证（当前因 runner 故障未得到结果）。
+1. **CI 三 Job 失败（Run `50019119941`，重跑后 `50022058735`）**：**确诊为 GitHub Actions 账号计费问题**——官方注解明示"recent account payments have failed or your spending limit needs to be increased"，导致 runner 无法分配。**须由账号所有者在 GitHub `Settings → Billing & plans` 修复支付/提高支出上限**后重跑 CI；非本阶段代码引发，代码与本地验证均已通过。当前状态记录为 NOT_VERIFIED（待计费修复后 CI 复核）。
+2. **前端类型检查/构建**：本机无 Node.js，`tsc --noEmit` / Vitest / Next build 未能本地执行，需由 CI Frontend Checks Job 验证（当前因账号计费问题未得到结果）。
 3. **大数据量性能**：仅以"SELECT 次数为常数"验证查询结构；生产数据量级实际耗时未做压测（本地与 CI 均为测试数据集）。
 4. **E1/E2 证据路径在真实数据中的覆盖率**：取决于 M17 任务是否携带 `content_asset_id`/`campaign_id`；当前 `_create_task` 不透传，故 E1/E2 在真实数据中覆盖有限（已在「十二」说明）。
 
@@ -218,4 +226,4 @@
 - **功能提交**：`a26b7cdd546f4021852db1b73286815b13f56875`。
 - **数据库迁移**：`0027`，单 head。
 - **本地验证**：M20 专项 23 项通过；后端全量 999 passed + 3 skipped；迁移 up/down/up + 单 head 通过。
-- **CI 状态**：三 Job 失败（runner 基础设施级，非代码问题），已如实记录为 NOT_VERIFIED，待新 push 运行复核。
+- **CI 状态**：三 Job 失败，**确诊为 GitHub Actions 账号计费问题**（官方注解："recent account payments have failed or your spending limit needs to be increased"），非代码问题；须由账号所有者修复计费后重跑 CI。已记录为 NOT_VERIFIED。
