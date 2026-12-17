@@ -1439,3 +1439,347 @@ class TestBuildEndpoint:
             headers=auth,
         )
         assert_status(resp, 422)
+
+
+# ============================================================
+# R1 修复：关联覆盖率时间窗口径错配回归（真实数据库）
+# ============================================================
+#
+# 修复前：运行关联覆盖率分子按 tracking_events.event_time 过滤关联，
+# 分母却按 growth_automation_runs.created_at 过滤运行，两者不同轴导致：
+#   - 运行在窗口内、转化事件在窗口外的关联被错误排除（分子漏计）；
+#   - 运行在窗口外、转化事件在窗口内的运行被错误计入（分子多计）。
+# 修复后：分子严格是运行 cohort（run.created_at 窗口）的子集，与分母同轴；
+# 转化侧指标（总转化/可归因/不可归因/趋势/原因分布）保留按 event_time。
+
+
+class TestAnalyticsR1:
+    def test_r1_01_both_in_window(self, client, env, admin):
+        """运行与转化都在窗口内：关联运行计入分子，覆盖率=1。"""
+        auth, _ = admin
+        brand = create_brand(env, auth, "R1-01 双双在窗")
+        with SessionLocal() as db:
+            prop = make_property(db, brand)
+            asset = make_asset(db, brand)
+            rule = make_rule(db, brand)
+            event = make_asset_event(db, brand, asset.id, created_at=DAY)
+            run = make_run(db, brand, rule, event=event, created_at=DAY)
+            conv_event = make_conversion_event(
+                db, brand, prop, event_time=DAY + timedelta(hours=1),
+                content_asset_id=asset.id,
+            )
+            attribution = make_attribution(
+                db, brand, conv_event, attribution_model="first_touch", content_asset_id=asset.id
+            )
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run.id, attribution.id)
+            db.commit()
+        resp = client.get(
+            f"{API}/conversions/overview",
+            params={"brand_id": str(brand), "attribution_model": "first_touch", **window_params()},
+            headers=auth,
+        )
+        assert_status(resp, 200)
+        body = resp.json()
+        assert body["automation_runs_total"] == 1
+        assert body["runs_with_links"] == 1
+        assert body["linkage_coverage"] == 1.0
+        assert body["total_conversions"] == 1
+        assert body["attributable_conversions"] == 1
+
+    def test_r1_02_run_in_conversion_outside(self, client, env, admin):
+        """运行在窗口内、转化事件在窗口外：该运行仍按运行 cohort 计入分子。
+
+        修复前该关联被 event_time 过滤排除 → 分子漏计；修复后正确计入。
+        转化侧指标（按 event_time）不受影响（total_conversions=0）。
+        """
+        auth, _ = admin
+        brand = create_brand(env, auth, "R1-02 运行在窗转化外")
+        with SessionLocal() as db:
+            prop = make_property(db, brand)
+            asset = make_asset(db, brand)
+            rule = make_rule(db, brand)
+            event = make_asset_event(db, brand, asset.id, created_at=DAY)
+            run = make_run(db, brand, rule, event=event, created_at=DAY)
+            # 转化事件在窗口外（DAY+3d > date_to=DAY+2），但晚于运行（时间顺序成立）
+            conv_event = make_conversion_event(
+                db, brand, prop, event_time=DAY + timedelta(days=3),
+                content_asset_id=asset.id,
+            )
+            attribution = make_attribution(
+                db, brand, conv_event, attribution_model="first_touch", content_asset_id=asset.id
+            )
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run.id, attribution.id)
+            db.commit()
+        resp = client.get(
+            f"{API}/conversions/overview",
+            params={"brand_id": str(brand), "attribution_model": "first_touch", **window_params()},
+            headers=auth,
+        )
+        assert_status(resp, 200)
+        body = resp.json()
+        # 运行 cohort：该运行 created_at=DAY 在窗口内 → 计入分子
+        assert body["automation_runs_total"] == 1
+        assert body["runs_with_links"] == 1
+        assert body["linkage_coverage"] == 1.0
+        # 转化侧：转化事件时间在窗口外 → 不计
+        assert body["total_conversions"] == 0
+        assert body["total_links"] == 0
+
+    def test_r1_03_run_outside_conversion_in(self, client, env, admin):
+        """运行在窗口外、转化事件在窗口内：该运行不得计入当前窗口分子。
+
+        修复前该运行被 event_time 过滤错误计入 → 分子多计；修复后排除。
+        转化侧指标（按 event_time）正常计入。
+        """
+        auth, _ = admin
+        brand = create_brand(env, auth, "R1-03 运行窗外转化内")
+        with SessionLocal() as db:
+            prop = make_property(db, brand)
+            asset = make_asset(db, brand)
+            rule = make_rule(db, brand)
+            # 运行在窗口外（DAY-2d < date_from=DAY-1）
+            event = make_asset_event(db, brand, asset.id, created_at=DAY - timedelta(days=2))
+            run = make_run(db, brand, rule, event=event, created_at=DAY - timedelta(days=2))
+            # 转化在窗口内，且晚于运行（时间顺序成立）
+            conv_event = make_conversion_event(
+                db, brand, prop, event_time=DAY + timedelta(hours=1),
+                content_asset_id=asset.id,
+            )
+            attribution = make_attribution(
+                db, brand, conv_event, attribution_model="first_touch", content_asset_id=asset.id
+            )
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run.id, attribution.id)
+            db.commit()
+        resp = client.get(
+            f"{API}/conversions/overview",
+            params={"brand_id": str(brand), "attribution_model": "first_touch", **window_params()},
+            headers=auth,
+        )
+        assert_status(resp, 200)
+        body = resp.json()
+        # 运行 cohort：该运行 created_at 在窗口外 → 不计分母、不计分子
+        assert body["automation_runs_total"] == 0
+        assert body["runs_with_links"] == 0
+        assert body["linkage_coverage"] is None  # 分母零 → null
+        # 转化侧：转化事件在窗口内 → 计（按 event_time）
+        assert body["total_conversions"] == 1
+        assert body["total_links"] == 1
+
+    def test_r1_04_one_run_many_conversions_once(self, client, env, admin):
+        """同一运行关联多个转化：运行分子只计一次，转化数按事件去重。"""
+        auth, _ = admin
+        brand = create_brand(env, auth, "R1-04 一运行多转化")
+        with SessionLocal() as db:
+            prop = make_property(db, brand)
+            asset = make_asset(db, brand)
+            rule = make_rule(db, brand)
+            event = make_asset_event(db, brand, asset.id, created_at=DAY)
+            run = make_run(db, brand, rule, event=event, created_at=DAY)
+            conv_a = make_conversion_event(
+                db, brand, prop, event_time=DAY + timedelta(hours=1),
+                content_asset_id=asset.id, event_name="signup",
+            )
+            attr_a = make_attribution(
+                db, brand, conv_a, attribution_model="first_touch", content_asset_id=asset.id
+            )
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run.id, attr_a.id)
+            conv_b = make_conversion_event(
+                db, brand, prop, event_time=DAY + timedelta(hours=2),
+                content_asset_id=asset.id, event_name="purchase",
+            )
+            attr_b = make_attribution(
+                db, brand, conv_b, attribution_model="first_touch", content_asset_id=asset.id
+            )
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run.id, attr_b.id)
+            db.commit()
+        resp = client.get(
+            f"{API}/conversions/overview",
+            params={"brand_id": str(brand), "attribution_model": "first_touch", **window_params()},
+            headers=auth,
+        )
+        assert_status(resp, 200)
+        body = resp.json()
+        assert body["automation_runs_total"] == 1
+        assert body["runs_with_links"] == 1  # 分子只计一次
+        assert body["linkage_coverage"] == 1.0
+        assert body["total_links"] == 2
+        assert body["attributable_conversions"] == 2  # 两个不同转化事件
+
+    def test_r1_05_one_conversion_many_runs(self, client, env, admin):
+        """同一转化关联多个运行：每个符合条件运行分别计分子，转化数去重。"""
+        auth, _ = admin
+        brand = create_brand(env, auth, "R1-05 一转化多运行")
+        with SessionLocal() as db:
+            prop = make_property(db, brand)
+            asset = make_asset(db, brand)
+            rule = make_rule(db, brand)
+            event = make_asset_event(db, brand, asset.id, created_at=DAY)
+            run_a = make_run(db, brand, rule, event=event, created_at=DAY)
+            run_b = make_run(db, brand, rule, event=event, created_at=DAY + timedelta(minutes=5))
+            conv_event = make_conversion_event(
+                db, brand, prop, event_time=DAY + timedelta(hours=1),
+                content_asset_id=asset.id,
+            )
+            attribution = make_attribution(
+                db, brand, conv_event, attribution_model="first_touch", content_asset_id=asset.id
+            )
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run_a.id, attribution.id)
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run_b.id, attribution.id)
+            db.commit()
+        resp = client.get(
+            f"{API}/conversions/overview",
+            params={"brand_id": str(brand), "attribution_model": "first_touch", **window_params()},
+            headers=auth,
+        )
+        assert_status(resp, 200)
+        body = resp.json()
+        assert body["automation_runs_total"] == 2
+        assert body["runs_with_links"] == 2  # 两个运行都计入
+        assert body["linkage_coverage"] == 1.0
+        assert body["attributable_conversions"] == 1  # 转化去重
+        assert body["total_links"] == 2
+
+    def test_r1_06_multi_rule_no_cross_talk(self, client, env, admin):
+        """多规则：各规则分子/分母互不串扰。"""
+        auth, _ = admin
+        brand = create_brand(env, auth, "R1-06 多规则无串扰")
+        with SessionLocal() as db:
+            prop = make_property(db, brand)
+            asset = make_asset(db, brand)
+            rule_a = make_rule(db, brand, name="R1规则A")
+            rule_b = make_rule(db, brand, name="R1规则B")
+            event_a = make_asset_event(db, brand, asset.id, created_at=DAY)
+            run_a = make_run(db, brand, rule_a, event=event_a, created_at=DAY)
+            # 规则B 运行：触发事件指向另一资产 → 无关联
+            other_asset = make_asset(db, brand, title="R1 无关联资产")
+            event_b = make_asset_event(db, brand, other_asset.id, created_at=DAY)
+            make_run(db, brand, rule_b, event=event_b, created_at=DAY)
+            conv_event = make_conversion_event(
+                db, brand, prop, event_time=DAY + timedelta(hours=1),
+                content_asset_id=asset.id,
+            )
+            attribution = make_attribution(
+                db, brand, conv_event, attribution_model="first_touch", content_asset_id=asset.id
+            )
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run_a.id, attribution.id)
+            db.commit()
+        resp = client.get(
+            f"{API}/conversions/rules",
+            params={"brand_id": str(brand), "attribution_model": "first_touch", **window_params()},
+            headers=auth,
+        )
+        assert_status(resp, 200)
+        items = {item["rule_name"]: item for item in resp.json()["items"]}
+        assert items["R1规则A"]["automation_runs_total"] == 1
+        assert items["R1规则A"]["runs_with_links"] == 1
+        assert items["R1规则A"]["linkage_coverage"] == 1.0
+        assert items["R1规则B"]["automation_runs_total"] == 1
+        assert items["R1规则B"]["runs_with_links"] == 0
+        assert items["R1规则B"]["linkage_coverage"] == 0.0
+
+    def test_r1_07_rule_filter_excludes_other(self, client, env, admin):
+        """规则筛选：只查规则A 时，规则B 的运行不计入规则A 分子/分母。"""
+        auth, _ = admin
+        brand = create_brand(env, auth, "R1-07 规则筛选")
+        with SessionLocal() as db:
+            prop = make_property(db, brand)
+            asset = make_asset(db, brand)
+            rule_a = make_rule(db, brand, name="R1筛选A")
+            rule_b = make_rule(db, brand, name="R1筛选B")
+            event_a = make_asset_event(db, brand, asset.id, created_at=DAY)
+            run_a = make_run(db, brand, rule_a, event=event_a, created_at=DAY)
+            # 规则B 也有关联（同一转化），但查询限定规则A → 不应串扰
+            event_b = make_asset_event(db, brand, asset.id, created_at=DAY)
+            make_run(db, brand, rule_b, event=event_b, created_at=DAY)
+            conv_event = make_conversion_event(
+                db, brand, prop, event_time=DAY + timedelta(hours=1),
+                content_asset_id=asset.id,
+            )
+            attribution = make_attribution(
+                db, brand, conv_event, attribution_model="first_touch", content_asset_id=asset.id
+            )
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run_a.id, attribution.id)
+            db.commit()
+        resp = client.get(
+            f"{API}/conversions/rules",
+            params={
+                "brand_id": str(brand),
+                "attribution_model": "first_touch",
+                "rule_ids": str(rule_a.id),
+                **window_params(),
+            },
+            headers=auth,
+        )
+        assert_status(resp, 200)
+        items = {item["rule_name"]: item for item in resp.json()["items"]}
+        # 只返回规则A；规则B 的运行不串扰
+        assert set(items.keys()) == {"R1筛选A"}
+        assert items["R1筛选A"]["automation_runs_total"] == 1
+        assert items["R1筛选A"]["runs_with_links"] == 1
+
+    def test_r1_08_denominator_zero_null(self, client, env, admin):
+        """有转化但无运行：运行分母为零 → 覆盖率 null（不是虚假 0%）。"""
+        auth, _ = admin
+        brand = create_brand(env, auth, "R1-08 分母零")
+        with SessionLocal() as db:
+            prop = make_property(db, brand)
+            asset = make_asset(db, brand)
+            conv_event = make_conversion_event(
+                db, brand, prop, event_time=DAY + timedelta(hours=1),
+                content_asset_id=asset.id,
+            )
+            make_attribution(
+                db, brand, conv_event, attribution_model="first_touch", content_asset_id=asset.id
+            )
+            db.commit()
+        resp = client.get(
+            f"{API}/conversions/overview",
+            params={"brand_id": str(brand), "attribution_model": "first_touch", **window_params()},
+            headers=auth,
+        )
+        assert_status(resp, 200)
+        body = resp.json()
+        assert body["automation_runs_total"] == 0
+        assert body["runs_with_links"] == 0
+        assert body["linkage_coverage"] is None
+
+    def test_r1_09_runs_with_links_never_exceeds_total(self, client, env, admin):
+        """任何场景下 runs_with_links ≤ automation_runs_total。"""
+        auth, _ = admin
+        brand = create_brand(env, auth, "R1-09 分子小于等于分母")
+        with SessionLocal() as db:
+            prop = make_property(db, brand)
+            asset = make_asset(db, brand)
+            other_asset = make_asset(db, brand, title="R1-09 无关资产")
+            rule = make_rule(db, brand)
+            event = make_asset_event(db, brand, asset.id, created_at=DAY)
+            run_linked_1 = make_run(db, brand, rule, event=event, created_at=DAY)
+            run_linked_2 = make_run(db, brand, rule, event=event, created_at=DAY + timedelta(minutes=1))
+            # 窗口内无关运行
+            other_event = make_asset_event(db, brand, other_asset.id, created_at=DAY)
+            make_run(db, brand, rule, event=other_event, created_at=DAY)
+            # 窗口外运行（有关联）→ 不计入分母
+            outside_event = make_asset_event(db, brand, asset.id, created_at=DAY - timedelta(days=2))
+            make_run(db, brand, rule, event=outside_event, created_at=DAY - timedelta(days=2))
+            # 转化（窗口内）
+            conv_event = make_conversion_event(
+                db, brand, prop, event_time=DAY + timedelta(hours=1),
+                content_asset_id=asset.id,
+            )
+            attribution = make_attribution(
+                db, brand, conv_event, attribution_model="first_touch", content_asset_id=asset.id
+            )
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run_linked_1.id, attribution.id)
+            link_service.link_run_to_conversion(db, _fake_auth(brand), brand, run_linked_2.id, attribution.id)
+            db.commit()
+        resp = client.get(
+            f"{API}/conversions/overview",
+            params={"brand_id": str(brand), "attribution_model": "first_touch", **window_params()},
+            headers=auth,
+        )
+        assert_status(resp, 200)
+        body = resp.json()
+        assert body["automation_runs_total"] == 3  # 3 个窗口内运行
+        assert body["runs_with_links"] == 2
+        assert body["runs_with_links"] <= body["automation_runs_total"]
+        assert body["linkage_coverage"] == round(2 / 3, 4)

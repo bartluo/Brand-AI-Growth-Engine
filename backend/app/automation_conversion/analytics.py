@@ -192,6 +192,97 @@ def _window_conversion_event_ids(
 
 
 # ============================================================
+# 运行侧关联覆盖分子（按 run.created_at 确定 cohort，与分母同轴）
+# ============================================================
+#
+# R1 修复：关联覆盖率的分子与分母必须统一为"自动化运行 cohort"（按
+# `growth_automation_runs.created_at` 确定窗口范围），不能按转化事件时间
+# （`tracking_events.event_time`）过滤关联后再统计运行。
+# 否则会：
+#   - 将"运行在窗口外、但转化事件在窗口内"的运行误计入分子；
+#   - 将"运行在窗口内、但转化事件在窗口外"的关联错误排除。
+# 下列两个查询只按运行创建时间确定 cohort，join 归因仅用于取当前模型，
+# **不按转化事件时间过滤**，保证分子严格是运行 cohort 的子集。
+
+
+def _linked_run_ids_in_window(
+    db: Session,
+    brand_id: uuid.UUID,
+    start: datetime,
+    end: datetime,
+    attribution_model: str,
+    rule_ids: list[uuid.UUID] | None = None,
+) -> set[uuid.UUID]:
+    """窗口内（按 run.created_at）存在当前模型有效关联的运行 id 集合。
+
+    分子：上述运行 cohort 中至少存在一条指定归因模型有效显式关联的运行实例
+    （去重）。严格是分母（窗口内全部运行）的子集：只统计 created_at 位于
+    窗口内的运行，不因转化事件时间在窗口外而排除。
+    """
+    stmt = (
+        select(AutomationConversionLink.automation_run_id)
+        .join(
+            ConversionAttribution,
+            ConversionAttribution.id == AutomationConversionLink.conversion_attribution_id,
+        )
+        .join(
+            GrowthAutomationRun,
+            GrowthAutomationRun.id == AutomationConversionLink.automation_run_id,
+        )
+        .where(
+            AutomationConversionLink.brand_id == brand_id,
+            ConversionAttribution.attribution_model == attribution_model,
+            GrowthAutomationRun.brand_id == brand_id,
+            GrowthAutomationRun.created_at >= start,
+            GrowthAutomationRun.created_at < end,
+        )
+    )
+    if rule_ids:
+        stmt = stmt.where(GrowthAutomationRun.rule_id.in_(rule_ids))
+    return set(db.execute(stmt.distinct()).scalars().all())
+
+
+def _linked_run_counts_by_rule(
+    db: Session,
+    brand_id: uuid.UUID,
+    start: datetime,
+    end: datetime,
+    attribution_model: str,
+    rule_ids: list[uuid.UUID] | None = None,
+) -> dict[str, int]:
+    """按规则分组的窗口内（按 run.created_at）存在当前模型关联的运行数。
+
+    分子严格是各规则分母（窗口内该规则运行数）的子集；按 run.rule_id 分组，
+    不将其他规则的运行计入，不按转化事件时间过滤。
+    """
+    stmt = (
+        select(
+            GrowthAutomationRun.rule_id,
+            func.count(func.distinct(GrowthAutomationRun.id)),
+        )
+        .join(
+            AutomationConversionLink,
+            AutomationConversionLink.automation_run_id == GrowthAutomationRun.id,
+        )
+        .join(
+            ConversionAttribution,
+            ConversionAttribution.id == AutomationConversionLink.conversion_attribution_id,
+        )
+        .where(
+            GrowthAutomationRun.brand_id == brand_id,
+            GrowthAutomationRun.created_at >= start,
+            GrowthAutomationRun.created_at < end,
+            AutomationConversionLink.brand_id == brand_id,
+            ConversionAttribution.attribution_model == attribution_model,
+        )
+    )
+    if rule_ids:
+        stmt = stmt.where(GrowthAutomationRun.rule_id.in_(rule_ids))
+    rows = db.execute(stmt.group_by(GrowthAutomationRun.rule_id)).all()
+    return {str(rule_id): int(count) for rule_id, count in rows}
+
+
+# ============================================================
 # M20-03 分析 API：转化关联总览
 # ============================================================
 
@@ -229,13 +320,10 @@ def overview(
     # ---- 转化侧（按 event_time 时间轴，单一归因模型）----
     links_stmt = _model_links(brand_id, start, end, attribution_model, rule_ids)
 
-    # 可可靠关联的运行实例数（窗口内 link 涉及的运行去重）
-    linked_run_ids = set(
-        db.execute(
-            links_stmt.with_only_columns(
-                AutomationConversionLink.automation_run_id
-            ).distinct()
-        ).scalars().all()
+    # 可可靠关联的运行实例数（运行侧：按 run.created_at 确定 cohort，与分母同轴；
+    # 严格是分母子集，不因转化事件时间在窗口外而排除、不把窗口外运行计入）
+    linked_run_ids = _linked_run_ids_in_window(
+        db, brand_id, start, end, attribution_model, rule_ids
     )
     runs_with_links = len(linked_run_ids)
 
@@ -311,8 +399,8 @@ def overview(
         "attribution_model": attribution_model,
         "window": {"start": _iso(start), "end": _iso(end), "timezone_offset_minutes": offset},
         "time_axes": {
-            "runs": "growth_automation_runs.created_at",
-            "conversions": "tracking_events.event_time",
+            "runs": "growth_automation_runs.created_at（运行关联覆盖率以运行创建时间确定 cohort）",
+            "conversions": "tracking_events.event_time（转化指标以转化事件时间确定统计窗口）",
         },
         "automation_runs_total": automation_runs_total,
         "runs_with_links": runs_with_links,
@@ -330,6 +418,7 @@ def overview(
         "unavailable_reasons": unavailable_reasons,
         "metric_notes": [
             "linkage_coverage 是自动化运行实例的关联覆盖率（有可证明转化关联的运行 / 窗口内运行总数），不是转化率",
+            "运行关联覆盖率按运行创建时间（growth_automation_runs.created_at）确定运行 cohort，分子严格是分母子集；转化指标按转化事件时间（tracking_events.event_time）确定统计窗口，两者时间轴不同，不得混算",
             "关联存在不代表因果关系：自动化运行与转化存在可证明关联，不代表自动化造成了转化",
             "所有转化计数按 conversion_event_id 去重，同一转化只计一次",
             f"统计只在单一归因模型 {attribution_model} 内进行，不同模型结果禁止混合累加",
@@ -377,7 +466,7 @@ def rules(
     ).all()
     run_counts = {str(r.rule_id): int(r.run_count) for r in runs}
 
-    # 该模型下、窗口内（event_time）的 link 按规则分组（转化按 conversion_event_id 去重）
+    # 该模型下、窗口内（event_time）的 link 按规则分组（转化侧：linked_conversions 按 event_time 去重）
     links_stmt = (
         _model_links(brand_id, start, end, attribution_model, rule_ids)
         .join(
@@ -386,7 +475,7 @@ def rules(
         )
     )
 
-    # 规则 → 去重转化数
+    # 规则 → 去重转化数（转化侧，按 event_time 去重）
     distinct_conversions = db.execute(
         links_stmt.with_only_columns(
             GrowthAutomationRun.rule_id,
@@ -396,17 +485,20 @@ def rules(
     ).all()
     rule_conversions = {str(r.rule_id): int(r.conv) for r in distinct_conversions}
 
-    # 规则 → link 数（不去重）与可关联运行数
+    # 规则 → link 数（转化侧，不去重；按 event_time）
     link_rows = db.execute(
         links_stmt.with_only_columns(
             GrowthAutomationRun.rule_id,
             func.count().label("links"),
-            func.count(func.distinct(AutomationConversionLink.automation_run_id)).label("runs"),
         )
         .group_by(GrowthAutomationRun.rule_id)
     ).all()
     rule_links = {str(r.rule_id): int(r.links) for r in link_rows}
-    rule_linked_runs = {str(r.rule_id): int(r.runs) for r in link_rows}
+
+    # 规则 → 可关联运行数（运行侧：按 run.created_at 确定 cohort，严格是各规则分母子集）
+    rule_linked_runs = _linked_run_counts_by_rule(
+        db, brand_id, start, end, attribution_model, rule_ids
+    )
 
     # 规则名称
     from app.models.growth_automation import GrowthAutomationRule
@@ -441,6 +533,7 @@ def rules(
         "page": page,
         "page_size": page_size,
         "metric_notes": [
+            "runs_with_links 与 automation_runs_total 均按运行创建时间（growth_automation_runs.created_at）确定运行 cohort，分子严格是分母子集；linked_conversions / total_links 按转化事件时间（tracking_events.event_time）统计，两条时间轴不同，不得混算",
             "linked_conversions 按转化事件去重，同一转化在同一规则下只计一次",
             "同一转化可能同时出现在多个规则的统计中（跨规则不去重），各规则行只反映该规则自身的关联规模",
         ],
