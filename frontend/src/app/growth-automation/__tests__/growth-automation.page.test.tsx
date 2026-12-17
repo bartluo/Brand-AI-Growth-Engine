@@ -64,7 +64,7 @@ vi.mock("@/lib/api", () => ({
       if (/\/diagnostics\/rules\/rule-1\/diagnose/.test(url)) {
         return { diagnostics_created: 0, diagnostics_skipped_idempotent: 4, recommendations_created: 0 };
       }
-      if (/\/diagnostics\/rules\/rule-1$/.test(url)) return diagnosticsRuleDetailPayload();
+      if (/\/diagnostics\/rules\/rule-1(\?|$)/.test(url)) return diagnosticsRuleDetailPayload();
       if (/\/diagnostics\/rules(\?|$)/.test(url)) return diagnosticsRulesPayload();
     }
     if (/\/api\/v1\/growth-automation\/analytics\//.test(url)) {
