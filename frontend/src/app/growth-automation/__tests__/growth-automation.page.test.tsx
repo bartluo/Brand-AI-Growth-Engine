@@ -28,6 +28,11 @@ vi.mock("@/lib/api", () => ({
       return { items: state.brands, total: state.brands.length };
     }
     if (state.forbidden) throw new Error("403: 无权限访问该品牌");
+    if (url.includes("/api/v1/growth-automation/diagnostics/overview")) {
+      if (state.forbidDiagnostics) throw new Error("403: 无权访问该品牌");
+      if (state.failDiagnostics) throw new Error("500: 诊断服务异常");
+      return diagnosticsOverviewPayload();
+    }
     if (url.includes("/api/v1/growth-automation/overview")) {
       if (state.failOverview) throw new Error("500: 自动化服务异常");
       return overviewPayload();
