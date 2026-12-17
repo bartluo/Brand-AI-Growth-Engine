@@ -1109,7 +1109,7 @@ describe("P4-M21 规则效果诊断与优化建议", () => {
     await waitFor(() => expect(screen.getByText("规则效果总览")).toBeTruthy());
     expect(urlCalls("/api/v1/growth-automation/diagnostics/overview?brand_id=brand-1").length).toBe(1);
     expect(screen.getByText("诊断记录数")).toBeTruthy();
-    expect(screen.getAllByText(/执行可靠性：/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/需关注：/).length).toBeGreaterThan(0);
     expect(screen.getByText(/诊断结论只描述统计关联/)).toBeTruthy();
   });
 
@@ -1126,6 +1126,7 @@ describe("P4-M21 规则效果诊断与优化建议", () => {
   it("诊断详情展示统计窗口、证据快照与建议", async () => {
     render(<GrowthAutomationPanel />);
     fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    await waitFor(() => expect(screen.getByText("执行可靠性 / 任务表现 / 业务关联 / 数据质量")).toBeTruthy());
     fireEvent.click(await screen.findByText("查看历史"));
     await waitFor(() => expect(screen.getByText(/诊断结果详情：规则 A/)).toBeTruthy());
     expect(screen.getByText(/历史诊断按快照保留，不会被新诊断覆盖/)).toBeTruthy();
@@ -1139,8 +1140,8 @@ describe("P4-M21 规则效果诊断与优化建议", () => {
     await waitFor(() => expect(screen.getByText("优化建议列表")).toBeTruthy());
     fireEvent.click(screen.getAllByText("查看证据")[0]);
     await waitFor(() => expect(screen.getByText("建议证据详情")).toBeTruthy());
-    expect(screen.getByText(/窗口内失败率 0.6 高于阈值 0.3/)).toBeTruthy();
-    expect(screen.getByText(/接受建议不会改变规则配置/)).toBeTruthy();
+    expect(screen.getAllByText(/窗口内失败率 0.6 高于阈值 0.3/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/本建议只描述统计关联/)).toBeTruthy();
     expect(screen.getByText(/真实证据/)).toBeTruthy();
   });
 
@@ -1168,6 +1169,7 @@ describe("P4-M21 规则效果诊断与优化建议", () => {
   it("立即诊断调用显式 POST 端点并提示幂等结果", async () => {
     render(<GrowthAutomationPanel />);
     fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    await waitFor(() => expect(screen.getByText("优化建议列表")).toBeTruthy());
     fireEvent.click(await screen.findByText("立即诊断"));
     await waitFor(() => expect(urlCalls("/diagnostics/rules/rule-1/diagnose").length).toBe(1));
     expect(

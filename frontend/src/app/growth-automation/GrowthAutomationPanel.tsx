@@ -4082,8 +4082,8 @@ export default function GrowthAutomationPanel() {
                 {diagnostics.detail.current_version}）
               </h3>
               <p className="text-[11px] text-slate-500">
-                统计窗口：{formatDate(diagnostics.detail.window.start)} ~{" "}
-                {formatDate(diagnostics.detail.window.end)}；历史诊断按快照保留，不会被新诊断覆盖。
+                统计窗口：{formatDate(diagnostics.detail.window?.start)} ~{" "}
+                {formatDate(diagnostics.detail.window?.end)}；历史诊断按快照保留，不会被新诊断覆盖。
               </p>
               {diagnostics.detail.items.length === 0 ? (
                 <EmptyState label="该规则在当前窗口内没有诊断记录" />
