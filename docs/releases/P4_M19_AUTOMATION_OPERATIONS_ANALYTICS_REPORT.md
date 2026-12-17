@@ -273,3 +273,73 @@ CI Run ID：`49836501038`（head SHA `6c28d5a11aebed898c053d7a20344a758d3a7f05`�
 4. 异常识别只输出建议，**不自动暂停规则**；运营人员需按建议手动在既有规则管理 / 暂停控制中处理，权限由后端 `content.edit` / `content.publish` 强制校验。
 5. 任务归因依赖 M17 `actions.py` 写入的 `auto:<run_id>:*` 格式与 `execution_task_id` 外键；若后续新增动作类型绕过该格式，任务会被计入「无法归因」，需同步扩展归因规则。
 6. 历史任务中 `external_reference` 非 `auto:` 前缀的记录一律不参与自动化任务统计，首次上线时「无法归因任务数」可能偏高，属预期行为。
+
+## 十五、P4-M19-R1 失败分析规则筛选准确性修复
+
+### 修复背景与范围
+
+M19 主轮交付后，运营分析 `/analytics/failures` 在传入 `rule_ids` 时存在筛选准确性问题：
+
+1. **动作回执未按规则过滤**：失败动作回执聚合只按品牌 + 时间过滤，未关联到具体规则，导致其他规则的失败回执混入指定规则的统计。
+2. **事件级失败归属不可靠**：`EVENT_SKIPPED` / `EVENT_DELIVERY_FAILED` 属于品牌级事件（事件实体无规则归属字段），规则筛选下无法可靠归因到指定规则。
+
+本 R1 仅修复失败分析的筛选准确性，**不扩大范围、不新增迁移、不重构统计服务**，其余五个 M19 分析功能（总览 / 规则效果 / 任务转化 / 趋势 / 异常）行为保持不变。
+
+### 修复内容
+
+**后端 [analytics.py](file:///d:/Brand%20AI%20Growth%20Engine/backend/app/growth_automation/analytics.py) `failures()`**：
+
+1. **动作回执按规则过滤**：当 `rule_ids` 非空时，新增过滤条件
+   ```sql
+   growth_automation_action_receipt.run_id IN (
+       SELECT growth_automation_runs.id
+       FROM growth_automation_runs
+       WHERE <run_filters>  -- 含 brand_id、created_at 区间、rule_id IN (rule_ids)
+   )
+   ```
+   即通过 `receipt.run_id → run.id` 关联运行实例，同时复用 `run_filters` 中的品牌 / 时间 / 规则约束，保证**只统计属于指定规则的失败回执**。不使用错误信息 / 动作类型 / 时间接近度做任何归属猜测。`rule_ids` 为空时保持原有品牌 + 时间口径不变。
+2. **事件级失败诚实处理**：当 `rule_ids` 非空时，`EVENT_SKIPPED` / `EVENT_DELIVERY_FAILED` 不再聚合进结果，而是在响应 `unavailable_reasons` 中写入 `metric: "event_level_failures"` 与明确说明，**不将品牌级事件数量伪装成指定规则的失败数量**。`rule_ids` 为空时保留原有事件级统计。
+3. 响应 `failures()` 增加 `unavailable_reasons` 字段（位于 `filters` 与 `notes` 之间），`notes` 追加规则筛选下动作回执按规则过滤、事件级失败排除的说明。
+
+**前端 [GrowthAutomationPanel.tsx](file:///d:/Brand%20AI%20Growth%20Engine/frontend/src/app/growth-automation/GrowthAutomationPanel.tsx)**：
+
+- `FailurePayload` 类型增加 `unavailable_reasons: Array<{ metric: string; reason: string }>`。
+- 「3. 失败原因分析」卡片在 `unavailable_reasons` 非空时渲染琥珀色「不可计算」提示块，向运营人员明确事件级指标无法可靠归因。
+
+### 测试结果（真实数据库，非 Mock）
+
+新增 `backend/tests/test_p4_m19_automation_analytics.py::TestFailureRuleFilter` 共 7 项用例，全部通过：
+
+| 用例 | 验证点 |
+| --- | --- |
+| `test_r1_01_no_rule_filter_aggregates_all_receipts` | 不传规则筛选时，多个规则的失败回执正常汇总（品牌 + 时间口径） |
+| `test_r1_02_rule_filter_returns_only_rule_a_receipts` | 指定规则 A 只返回规则 A 的失败回执 |
+| `test_r1_03_rule_filter_excludes_rule_b_receipts` | 指定规则 A 时规则 B 的失败回执不得混入 |
+| `test_r1_04_rule_filter_does_not_own_brand_level_events` | 指定规则 A 时品牌级事件失败不得错误归属为规则 A |
+| `test_r1_05_rule_filter_reports_unavailable_reasons` | 规则筛选下响应明确说明事件级指标无法可靠归因 |
+| `test_r1_06_cross_brand_no_leakage` | 跨品牌回执和运行实例不得泄漏 |
+| `test_r1_07_rule_filter_keeps_run_level_failures` | 规则筛选仍保留属于该规则的运行实例级失败（failure_class / 前置等待） |
+
+验证汇总：
+
+| 验证项 | 结果 |
+| --- | --- |
+| M19 专项测试（`test_p4_m19_automation_analytics.py`） | **30 passed**（含新增 7 项 R1 用例与原有 23 项） |
+| M16 / M17 / M18 回归 | **全部通过**（0 失败） |
+| 后端全量测试 | **全部通过**（0 失败） |
+| Alembic 单 head | 仍为 `0026 (head)`，未新增迁移 |
+| 前端 tsc / Vitest / Next build | 由 CI 验证（见下方 CI 结果） |
+
+### 提交与 CI
+
+- R1 修复提交 SHA：`2daf572`（`fix(m19): 修复失败分析规则筛选准确性`），分支 `master`。
+- R1 代码提交对应 CI Run `49999895433`，整体 `conclusion = success`，三个 Job 均为 `success`：
+
+| Job | 结果 | 关键日志 |
+| --- | --- | --- |
+| Backend Tests (pytest) | success | `976 passed, 3 skipped, 61 warnings in 264.82s`（较主轮 969 新增 7 项 R1 用例） |
+| Database Migrations (Alembic + pgvector) | success | 单 head `0026`，全新库升级 / 幂等 / 降级 / 再升级全部通过 |
+| Frontend Checks (tsc + Vitest + Next build) | success | tsc 通过；`Test Files 22 passed (22)`、`Tests 503 passed (503)`（较主轮 502 新增 1 项 R1 用例）；Next.js production build 通过 |
+
+- 本报告为 `2daf572` 之后的纯文档提交，不涉及代码 / 测试 / 迁移，故以 Run `49999895433` 作为 R1 代码提交的 CI 证据。
+
