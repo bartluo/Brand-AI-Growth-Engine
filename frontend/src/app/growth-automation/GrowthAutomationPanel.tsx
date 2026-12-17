@@ -3464,7 +3464,7 @@ export default function GrowthAutomationPanel() {
               </table>
               {(conversion.unattributed?.metric_notes ?? []).length > 0 && (
                 <ul className="mt-1 list-disc pl-5 text-[11px] text-slate-500">
-                  {conversion.unattributed.metric_notes.map((note) => (
+                  {conversion.unattributed?.metric_notes.map((note) => (
                     <li key={note}>{note}</li>
                   ))}
                 </ul>
