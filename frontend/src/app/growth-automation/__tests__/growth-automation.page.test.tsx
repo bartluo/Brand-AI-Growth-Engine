@@ -70,6 +70,12 @@ vi.mock("@/lib/api", () => ({
         return analyticsFailuresPayload();
       }
       if (/\/analytics\/task-conversion/.test(url)) return analyticsConversionPayload();
+      if (/\/analytics\/conversions\/overview/.test(url)) return conversionOverviewPayload();
+      if (/\/analytics\/conversions\/rules/.test(url)) return conversionRulesPayload();
+      if (/\/analytics\/conversions\/trends/.test(url)) return conversionTrendsPayload("day");
+      if (/\/analytics\/conversions\/evidence/.test(url)) return conversionEvidencePayload();
+      if (/\/analytics\/conversions\/unattributed/.test(url)) return conversionUnattributedPayload();
+      if (/\/analytics\/conversions\/links\/build/.test(url)) return { results: [] };
       if (/\/analytics\/trends/.test(url)) {
         const granularity = /granularity=month/.test(url) ? "month" : /granularity=week/.test(url) ? "week" : "day";
         return analyticsTrendsPayload(granularity);
@@ -733,6 +739,117 @@ function analyticsAnomaliesPayload() {
     window: ANALYTICS_WINDOW,
     baseline_window: { from: "2026-11-02T16:00:00+00:00", to: "2026-11-16T16:00:00+00:00" },
     notes: [],
+  };
+}
+
+// ---- P4-M20 转化关联闭环桩数据（字段与后端 analytics.conversions 响应严格一致）----
+function conversionOverviewPayload() {
+  return {
+    brand_id: "brand-1",
+    attribution_model: "first_touch",
+    automation_runs_total: 5,
+    runs_with_links: 2,
+    linked_tracking_events: 2,
+    attributable_conversions: 2,
+    total_conversions: 8,
+    unattributed_conversions: 6,
+    total_links: 3,
+    linkage_coverage: 0.4,
+    evidence_completeness: 1.0,
+    task_output: { runs_with_task_output: 3 },
+    unavailable_reasons: [],
+    metric_notes: [
+      "关联覆盖率 = 有关联运行 / 全部运行（≠ 转化率）",
+      "不可归因转化 = 总转化数 − 可归因转化",
+    ],
+    time_axes: {
+      automation_run: "运行创建时间（run.created_at）",
+      conversion: "转化事件时间（event_time）",
+    },
+  };
+}
+
+function conversionRulesPayload() {
+  return {
+    items: [
+      {
+        rule_id: "rule-1",
+        rule_name: "决策通过→创建任务",
+        automation_runs_total: 3,
+        runs_with_links: 1,
+        linked_conversions: 1,
+        linkage_coverage: 1 / 3,
+      },
+      {
+        rule_id: "rule-2",
+        rule_name: "内容发布→创建任务",
+        automation_runs_total: 2,
+        runs_with_links: 0,
+        linked_conversions: 0,
+        linkage_coverage: 0,
+      },
+    ],
+    total: 2,
+    attribution_model: "first_touch",
+  };
+}
+
+function conversionTrendsPayload(granularity: string) {
+  return {
+    granularity,
+    series: [
+      { bucket: "2026-12-15", attributable_conversions: 1, total_conversions: 5, unattributed_conversions: 4 },
+      { bucket: "2026-12-16", attributable_conversions: 1, total_conversions: 3, unattributed_conversions: 2 },
+    ],
+    attribution_model: "first_touch",
+  };
+}
+
+function conversionEvidencePayload() {
+  return {
+    items: [
+      {
+        link_id: "link-1",
+        automation_run_id: "run-1",
+        rule_id: "rule-1",
+        rule_name: "决策通过→创建任务",
+        run_status: "succeeded",
+        conversion_attribution_id: "attr-1",
+        conversion_event_id: "event-1",
+        conversion_definition_id: "def-1",
+        conversion_definition_name: "注册转化",
+        link_type: "trigger_asset_shared",
+        link_type_label: "触发资产共享",
+        evidence: { trigger_asset_id: "asset-1", conversion_asset_id: "asset-1" },
+        evidence_source: "automation_event.object_id;conversion.content_asset_id",
+        created_by: "system",
+        created_at: "2026-12-16T03:00:00+00:00",
+        created_at_local: "2026-12-16 11:00:00",
+      },
+    ],
+    total: 1,
+    attribution_model: "first_touch",
+  };
+}
+
+function conversionUnattributedPayload() {
+  return {
+    items: [
+      {
+        conversion_event_id: "event-2",
+        event_time: "2026-12-15T03:00:00+00:00",
+        event_time_local: "2026-12-15 11:00:00",
+        content_asset_id: null,
+        campaign_id: null,
+        reason: "no_object_reference",
+        reason_label: "无对象引用",
+        note: "该转化无内容资产/活动引用，无法归因到任何自动化运行",
+      },
+    ],
+    total: 1,
+    reasons: [{ reason: "no_object_reference", label: "无对象引用", count: 1 }],
+    attribution_model: "first_touch",
+    metric_notes: ["不可归因转化已按原因分类，不猜测具体归因"],
   };
 }
 

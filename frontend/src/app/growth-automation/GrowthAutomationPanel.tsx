@@ -3281,8 +3281,8 @@ export default function GrowthAutomationPanel() {
                   ))}
                 </div>
                 <p className="text-[11px] text-slate-400">
-                  两条时间轴口径：运行轴={conversion.overview.time_axes.automation_run}；转化轴=
-                  {conversion.overview.time_axes.conversion}。关联覆盖率 = 有关联运行 / 全部运行（≠ 转化率）；
+                  两条时间轴口径：运行轴={conversion.overview.time_axes?.automation_run ?? "—"}；转化轴=
+                  {conversion.overview.time_axes?.conversion ?? "—"}。关联覆盖率 = 有关联运行 / 全部运行（≠ 转化率）；
                   可归因转化按转化事件去重，仅统计当前归因模型。
                 </p>
                 {(conversion.overview.unavailable_reasons ?? []).length > 0 && (
