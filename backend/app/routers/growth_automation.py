@@ -734,3 +734,165 @@ def analytics_anomalies(
     return analytics.anomalies(
         db, auth, brand_id, date_from, date_to, timezone_offset_minutes, rule_ids
     )
+
+
+# ============================================================
+# P4-M20 自动化转化关联分析（只读统计）
+# ============================================================
+
+
+@router.get("/analytics/conversions/overview", dependencies=VIEW)
+def conversion_analytics_overview(
+    brand_id: uuid.UUID = Query(...),
+    attribution_model: str = Query(..., description="M14 归因模型（必填，不同模型结果禁止混合）"),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    timezone_offset_minutes: int = Query(480),
+    rule_ids: str | None = Query(None),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """自动化转化关联总览（只读；关联覆盖率 ≠ 转化率，关联 ≠ 因果）。"""
+    from app.automation_conversion import analytics as conv_analytics
+
+    return conv_analytics.overview(
+        db, auth, brand_id, attribution_model, date_from, date_to,
+        timezone_offset_minutes, rule_ids,
+    )
+
+
+@router.get("/analytics/conversions/rules", dependencies=VIEW)
+def conversion_analytics_rules(
+    brand_id: uuid.UUID = Query(...),
+    attribution_model: str = Query(...),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    timezone_offset_minutes: int = Query(480),
+    rule_ids: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """规则维度的转化关联表现（只读，分页）。"""
+    from app.automation_conversion import analytics as conv_analytics
+
+    return conv_analytics.rules(
+        db, auth, brand_id, attribution_model, date_from, date_to,
+        timezone_offset_minutes, rule_ids, page, page_size,
+    )
+
+
+@router.get("/analytics/conversions/trends", dependencies=VIEW)
+def conversion_analytics_trends(
+    brand_id: uuid.UUID = Query(...),
+    attribution_model: str = Query(...),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    timezone_offset_minutes: int = Query(480),
+    granularity: str = Query("day", description="day / week / month"),
+    rule_ids: str | None = Query(None),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """转化关联趋势（只读，按转化事件时间分桶）。"""
+    from app.automation_conversion import analytics as conv_analytics
+
+    return conv_analytics.trends(
+        db, auth, brand_id, attribution_model, date_from, date_to,
+        timezone_offset_minutes, granularity, rule_ids,
+    )
+
+
+@router.get("/analytics/conversions/evidence", dependencies=VIEW)
+def conversion_analytics_evidence(
+    brand_id: uuid.UUID = Query(...),
+    attribution_model: str = Query(...),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    timezone_offset_minutes: int = Query(480),
+    rule_ids: str | None = Query(None),
+    definition_ids: str | None = Query(None, description="逗号分隔的转化定义 ID 过滤"),
+    link_type: str | None = Query(None, description="关联类型过滤"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """关联证据明细（只读，分页；每条含完整证据链与来源）。"""
+    from app.automation_conversion import analytics as conv_analytics
+
+    return conv_analytics.evidence(
+        db, auth, brand_id, attribution_model, date_from, date_to,
+        timezone_offset_minutes, rule_ids, definition_ids, link_type, page, page_size,
+    )
+
+
+@router.get("/analytics/conversions/unattributed", dependencies=VIEW)
+def conversion_analytics_unattributed(
+    brand_id: uuid.UUID = Query(...),
+    attribution_model: str = Query(...),
+    date_from: datetime | None = Query(None),
+    date_to: datetime | None = Query(None),
+    timezone_offset_minutes: int = Query(480),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """不可归因转化记录与原因分布（只读，分页；不猜测归属）。"""
+    from app.automation_conversion import analytics as conv_analytics
+
+    return conv_analytics.unattributed(
+        db, auth, brand_id, attribution_model, date_from, date_to,
+        timezone_offset_minutes, page, page_size,
+    )
+
+
+@router.post("/analytics/conversions/links/build", dependencies=EDIT)
+def conversion_links_build(
+    brand_id: uuid.UUID = Query(...),
+    attribution_model: str | None = Query(
+        None, description="可选：限定单一归因模型构建；缺省为所有模型逐个构建"
+    ),
+    date_from: datetime | None = Query(None, description="运行实例扫描起始时间"),
+    date_to: datetime | None = Query(None, description="运行实例扫描结束时间"),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """维护操作（非分析）：服务端校验证据链后幂等构建自动化-转化关联。
+
+    边界：
+    - 只有可证明的关联才会写入（证据链不成立一律拒绝，绝不弱关联猜测）；
+    - 重复调用幂等（唯一约束 + 存在即跳过）；
+    - 跨品牌一律拒绝；
+    - 不修改任何自动化运行状态、任务状态或转化记录。
+    """
+    from app.automation_conversion import service as link_service
+    from app.models.tracking import ATTRIBUTION_MODELS
+
+    if attribution_model is not None and attribution_model not in ATTRIBUTION_MODELS:
+        _raise(422, "INVALID_ATTRIBUTION_MODEL", f"归因模型非法：{attribution_model}")
+
+    models = [attribution_model] if attribution_model else list(ATTRIBUTION_MODELS)
+    results = []
+    for model in models:
+        result = link_service.build_links_for_brand(
+            db, auth, brand_id,
+            attribution_model=model,
+            date_from=date_from,
+            date_to=date_to,
+            created_by=_actor(auth),
+        )
+        results.append({"attribution_model": model, **result})
+    db.commit()
+    return {
+        "brand_id": str(brand_id),
+        "models_built": [m for m in models],
+        "results": results,
+        "notes": [
+            "本接口是维护操作：只在证据链成立时建立关联，证据不足一律跳过",
+            "幂等：重复调用不会产生重复关联",
+            "不修改自动化运行、执行任务或转化记录的任何状态",
+        ],
+    }

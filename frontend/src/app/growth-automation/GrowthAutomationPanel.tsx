@@ -505,6 +505,117 @@ type AnomalyPayload = {
   notes: string[];
 };
 
+// ---- P4-M20 自动化×转化关联闭环类型（仅来自真实统计接口）----
+type ConversionOverview = {
+  brand_id: string;
+  attribution_model: string;
+  automation_runs_total: number;
+  runs_with_links: number;
+  linked_tracking_events: number;
+  attributable_conversions: number;
+  total_conversions: number;
+  unattributed_conversions: number;
+  total_links: number;
+  linkage_coverage: number | null;
+  evidence_completeness: number | null;
+  task_output: { runs_with_task_output: number };
+  unavailable_reasons: { metric: string; reason: string }[];
+  metric_notes: string[];
+  time_axes: { automation_run: string; conversion: string };
+};
+
+type ConversionRuleRow = {
+  rule_id: string;
+  rule_name: string;
+  automation_runs_total: number;
+  runs_with_links: number;
+  linked_conversions: number;
+  linkage_coverage: number | null;
+};
+
+type ConversionRulesPayload = {
+  items: ConversionRuleRow[];
+  total: number;
+  attribution_model: string;
+};
+
+type ConversionTrendPoint = {
+  bucket: string;
+  attributable_conversions: number;
+  total_conversions: number;
+  unattributed_conversions: number;
+};
+
+type ConversionTrendsPayload = {
+  granularity: string;
+  series: ConversionTrendPoint[];
+  attribution_model: string;
+};
+
+type ConversionEvidenceItem = {
+  link_id: string;
+  automation_run_id: string;
+  rule_id: string;
+  rule_name: string;
+  run_status: string;
+  conversion_attribution_id: string;
+  conversion_event_id: string;
+  conversion_definition_id: string | null;
+  conversion_definition_name: string | null;
+  link_type: string;
+  link_type_label: string;
+  evidence: Record<string, unknown>;
+  evidence_source: string;
+  created_by: string;
+  created_at: string;
+  created_at_local: string;
+};
+
+type ConversionEvidencePayload = {
+  items: ConversionEvidenceItem[];
+  total: number;
+  attribution_model: string;
+};
+
+type ConversionUnattributedItem = {
+  conversion_event_id: string;
+  event_time: string;
+  event_time_local: string;
+  content_asset_id: string | null;
+  campaign_id: string | null;
+  reason: string;
+  reason_label: string;
+  note: string;
+};
+
+type ConversionUnattributedPayload = {
+  items: ConversionUnattributedItem[];
+  total: number;
+  reasons: { reason: string; label: string; count: number }[];
+  attribution_model: string;
+  metric_notes: string[];
+};
+
+const ATTRIBUTION_MODELS = [
+  { key: "first_touch", label: "首次触达" },
+  { key: "last_non_direct", label: "最后非直接" },
+  { key: "last_touch", label: "最后触达" },
+  { key: "direct", label: "直接访问" },
+];
+
+const LINK_TYPE_LABELS: Record<string, string> = {
+  trigger_asset_shared: "触发事件共享内容资产",
+  task_asset_shared: "执行任务共享内容资产",
+  task_campaign_shared: "执行任务共享活动",
+};
+
+const UNATTRIBUTED_REASON_LABELS: Record<string, string> = {
+  no_object_reference: "转化无对象引用",
+  no_matching_automation_run: "无匹配自动化运行",
+  time_order_insufficient: "时间顺序不成立",
+  unknown: "对象级候选但证据不足",
+};
+
 type TabKey =
   | "overview"
   | "rules"
@@ -809,6 +920,19 @@ export default function GrowthAutomationPanel() {
   const [analyticsError, setAnalyticsError] = useState("");
   const [analyticsForbidden, setAnalyticsForbidden] = useState(false);
 
+  // ---- P4-M20 转化关联分析：归因模型选择与独立载荷 ----
+  const [attributionModel, setAttributionModel] = useState("first_touch");
+  const [conversion, setConversion] = useState<{
+    overview: ConversionOverview | null;
+    rules: ConversionRulesPayload | null;
+    trends: ConversionTrendsPayload | null;
+    evidence: ConversionEvidencePayload | null;
+    unattributed: ConversionUnattributedPayload | null;
+  }>({ overview: null, rules: null, trends: null, evidence: null, unattributed: null });
+  const [conversionBusy, setConversionBusy] = useState(false);
+  const [conversionMessage, setConversionMessage] = useState("");
+  const [conversionError, setConversionError] = useState("");
+
   const resetFeedback = useCallback(() => {
     setMessage("");
     setError("");
@@ -961,6 +1085,68 @@ export default function GrowthAutomationPanel() {
     if (tab !== "analytics") return;
     void loadAnalytics();
   }, [tab, loadAnalytics]);
+
+  // ---- P4-M20 转化关联分析加载（模型切换时重新加载全部 5 个只读端点）----
+  const loadConversion = useCallback(async () => {
+    if (!brandId) return;
+    setConversionBusy(true);
+    setConversionError("");
+    try {
+      const q = (extra: Record<string, string> = {}) =>
+        analyticsQuery({ attribution_model: attributionModel, page: "1", page_size: "50", ...extra });
+      const [ov, rl, tr, ev, un] = await Promise.all([
+        apiFetch<ConversionOverview>(`/api/v1/growth-automation/analytics/conversions/overview?${q()}`),
+        apiFetch<ConversionRulesPayload>(`/api/v1/growth-automation/analytics/conversions/rules?${q()}`),
+        apiFetch<ConversionTrendsPayload>(
+          `/api/v1/growth-automation/analytics/conversions/trends?${q({ granularity: analyticsGranularity })}`,
+        ),
+        apiFetch<ConversionEvidencePayload>(
+          `/api/v1/growth-automation/analytics/conversions/evidence?${q()}`,
+        ),
+        apiFetch<ConversionUnattributedPayload>(
+          `/api/v1/growth-automation/analytics/conversions/unattributed?${q()}`,
+        ),
+      ]);
+      setConversion({ overview: ov, rules: rl, trends: tr, evidence: ev, unattributed: un });
+    } catch (err) {
+      if (isForbidden(err)) setAnalyticsForbidden(true);
+      else setConversionError(errorMessage(err));
+    } finally {
+      setConversionBusy(false);
+    }
+  }, [brandId, analyticsQuery, attributionModel, analyticsGranularity]);
+
+  useEffect(() => {
+    if (tab !== "analytics") return;
+    void loadConversion();
+  }, [tab, loadConversion]);
+
+  // ---- P4-M20 维护端点：只在证据链成立时建立关联（分析 GET 不写库）----
+  async function buildConversionLinks() {
+    if (!brandId) return;
+    setConversionBusy(true);
+    setConversionMessage("");
+    setConversionError("");
+    try {
+      const result = await apiFetch<{ results: { attribution_model: string; total_runs_scanned: number; runs_with_links: number; total_links_created: number }[] }>(
+        `/api/v1/growth-automation/analytics/conversions/links/build?${analyticsQuery({ attribution_model: attributionModel })}`,
+        { method: "POST" },
+      );
+      const summary = result.results
+        .map(
+          (r) =>
+            `${r.attribution_model}：扫描 ${r.total_runs_scanned} 运行，建立 ${r.total_links_created} 条关联`,
+        )
+        .join("；");
+      setConversionMessage(`关联构建完成：${summary}`);
+      await loadConversion();
+    } catch (err) {
+      if (isForbidden(err)) setAnalyticsForbidden(true);
+      else setConversionError(errorMessage(err));
+    } finally {
+      setConversionBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (tab !== "failures") return;
@@ -3034,6 +3220,257 @@ export default function GrowthAutomationPanel() {
           {!analyticsForbidden && !analyticsError && !analyticsLoading && !analytics.overview && (
             <EmptyState label="暂无运营分析数据" hint="选择时间范围后点击「应用筛选」加载真实统计" />
           )}
+
+          {/* ================= P4-M20 自动化×转化关联闭环 ================= */}
+          <div className="card space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold">7. 自动化规则 × 真实业务转化关联</h2>
+                <p className="text-[11px] text-slate-500">
+                  仅统计「显式证据链成立」的关联；同一转化在多模型下独立统计，不混合累加。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  className="input w-auto"
+                  aria-label="选择归因模型"
+                  value={attributionModel}
+                  onChange={(event) => setAttributionModel(event.target.value)}
+                >
+                  {ATTRIBUTION_MODELS.map((item) => (
+                    <option key={item.key} value={item.key}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  className="btn-ghost"
+                  onClick={() => void buildConversionLinks()}
+                  disabled={conversionBusy}
+                  title="只在证据链成立时建立关联（写操作，幂等）"
+                >
+                  重建转化关联
+                </button>
+              </div>
+            </div>
+
+            {conversionMessage && (
+              <p className="text-xs text-emerald-600 break-all">{conversionMessage}</p>
+            )}
+            {conversionError && <p className="text-xs text-red-600 break-all">{conversionError}</p>}
+            {conversionBusy && <LoadingState label="转化关联数据加载中…" />}
+
+            {!conversionBusy && conversion.overview && (
+              <>
+                {/* 7.1 总览：运行覆盖 vs 转化归因（严格区分两种口径） */}
+                <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+                  {[
+                    { label: "自动化运行", value: conversion.overview.automation_runs_total },
+                    { label: "有关联的运行", value: conversion.overview.runs_with_links },
+                    { label: "关联覆盖率", value: rateText(conversion.overview.linkage_coverage) },
+                    { label: "证据完整度", value: rateText(conversion.overview.evidence_completeness) },
+                    { label: "关联记录数", value: conversion.overview.total_links },
+                    { label: "可归因转化", value: conversion.overview.attributable_conversions },
+                    { label: "总转化数", value: conversion.overview.total_conversions },
+                    { label: "不可归因转化", value: conversion.overview.unattributed_conversions },
+                  ].map((item) => (
+                    <div key={item.label} className="rounded-lg border border-slate-100 p-2">
+                      <div className="text-[11px] text-slate-500">{item.label}</div>
+                      <div className="text-lg font-semibold">{item.value}</div>
+                    </div>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  两条时间轴口径：运行轴={conversion.overview.time_axes.automation_run}；转化轴=
+                  {conversion.overview.time_axes.conversion}。关联覆盖率 = 有关联运行 / 全部运行（≠ 转化率）；
+                  可归因转化按转化事件去重，仅统计当前归因模型。
+                </p>
+                {(conversion.overview.unavailable_reasons ?? []).length > 0 && (
+                  <ul className="list-disc pl-5 text-[11px] text-amber-600">
+                    {conversion.overview.unavailable_reasons.map((item) => (
+                      <li key={item.metric}>
+                        暂不可用：{item.reason}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {(conversion.overview.metric_notes ?? []).length > 0 && (
+                  <ul className="list-disc pl-5 text-[11px] text-slate-500">
+                    {conversion.overview.metric_notes.map((note) => (
+                      <li key={note}>{note}</li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            )}
+
+            {/* 7.2 规则维度 */}
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600">规则维度</h3>
+              <table className="mt-1 w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-500">
+                    <th className="py-1">规则</th>
+                    <th>运行</th>
+                    <th>有关联运行</th>
+                    <th>关联覆盖率</th>
+                    <th>可归因转化</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(conversion.rules?.items ?? []).map((row) => (
+                    <tr key={row.rule_id} className="border-t border-slate-100">
+                      <td className="py-1">{row.rule_name}</td>
+                      <td>{row.automation_runs_total}</td>
+                      <td>{row.runs_with_links}</td>
+                      <td>{rateText(row.linkage_coverage)}</td>
+                      <td>{row.linked_conversions}</td>
+                    </tr>
+                  ))}
+                  {(conversion.rules?.items ?? []).length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="py-2 text-slate-400">
+                        当前模型下统计区间内无规则运行数据
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* 7.3 趋势：转化归因随时间 */}
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600">转化归因趋势（{analyticsGranularity === "day" ? "按日" : analyticsGranularity === "week" ? "按周" : "按月"}）</h3>
+              <table className="mt-1 w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-500">
+                    <th className="py-1">区间</th>
+                    <th>总转化</th>
+                    <th>可归因</th>
+                    <th>不可归因</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(conversion.trends?.series ?? []).map((point) => (
+                    <tr key={point.bucket} className="border-t border-slate-100">
+                      <td className="py-1">{point.bucket}</td>
+                      <td>{point.total_conversions}</td>
+                      <td>{point.attributable_conversions}</td>
+                      <td>{point.unattributed_conversions}</td>
+                    </tr>
+                  ))}
+                  {(conversion.trends?.series ?? []).length === 0 && (
+                    <tr>
+                      <td colSpan={4} className="py-2 text-slate-400">
+                        当前模型下统计区间内无转化数据
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* 7.4 证据明细 */}
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600">证据明细（可回溯）</h3>
+              <table className="mt-1 w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-500">
+                    <th className="py-1">规则</th>
+                    <th>运行</th>
+                    <th>转化事件</th>
+                    <th>证据类型</th>
+                    <th>证据来源</th>
+                    <th>创建人</th>
+                    <th>创建时间</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(conversion.evidence?.items ?? []).map((item) => (
+                    <tr key={item.link_id} className="border-t border-slate-100">
+                      <td className="py-1">
+                        <button
+                          className="text-brand underline"
+                          onClick={() => void openRuleDetail(item.rule_id)}
+                          title="进入规则详情"
+                        >
+                          {item.rule_name}
+                        </button>
+                      </td>
+                      <td className="font-mono text-[10px]">{item.automation_run_id.slice(0, 8)}…</td>
+                      <td className="font-mono text-[10px]">{item.conversion_event_id.slice(0, 8)}…</td>
+                      <td>{item.link_type_label}</td>
+                      <td className="break-all text-slate-500">{item.evidence_source}</td>
+                      <td className="font-mono text-[10px]">{item.created_by}</td>
+                      <td>{formatDate(item.created_at_local ?? item.created_at)}</td>
+                    </tr>
+                  ))}
+                  {(conversion.evidence?.items ?? []).length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-2 text-slate-400">
+                        当前模型下无证据关联记录
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* 7.5 不可归因转化 */}
+            <div>
+              <h3 className="text-xs font-semibold text-slate-600">不可归因转化</h3>
+              <div className="mt-1 flex flex-wrap gap-2 text-[11px] text-slate-600">
+                {(conversion.unattributed?.reasons ?? []).map((reason) => (
+                  <span key={reason.reason} className="rounded bg-slate-100 px-2 py-0.5">
+                    {reason.label}：{reason.count}
+                  </span>
+                ))}
+              </div>
+              <table className="mt-1 w-full text-xs">
+                <thead>
+                  <tr className="text-left text-slate-500">
+                    <th className="py-1">转化事件</th>
+                    <th>转化时间</th>
+                    <th>内容资产</th>
+                    <th>活动</th>
+                    <th>分类原因</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(conversion.unattributed?.items ?? []).map((item) => (
+                    <tr key={item.conversion_event_id} className="border-t border-slate-100">
+                      <td className="py-1 font-mono text-[10px]">{item.conversion_event_id.slice(0, 8)}…</td>
+                      <td>{formatDate(item.event_time_local ?? item.event_time)}</td>
+                      <td className="font-mono text-[10px]">
+                        {item.content_asset_id ? `${item.content_asset_id.slice(0, 8)}…` : "无"}
+                      </td>
+                      <td className="font-mono text-[10px]">
+                        {item.campaign_id ? `${item.campaign_id.slice(0, 8)}…` : "无"}
+                      </td>
+                      <td>
+                        <span className="text-slate-600">{item.reason_label}</span>
+                        <span className="ml-1 text-slate-400">{item.note}</span>
+                      </td>
+                    </tr>
+                  ))}
+                  {(conversion.unattributed?.items ?? []).length === 0 && (
+                    <tr>
+                      <td colSpan={5} className="py-2 text-slate-400">
+                        当前模型下无不可归因转化
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+              {(conversion.unattributed?.metric_notes ?? []).length > 0 && (
+                <ul className="mt-1 list-disc pl-5 text-[11px] text-slate-500">
+                  {conversion.unattributed.metric_notes.map((note) => (
+                    <li key={note}>{note}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
         </section>
       )}
 

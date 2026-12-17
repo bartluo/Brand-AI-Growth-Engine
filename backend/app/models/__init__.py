@@ -102,6 +102,7 @@ from app.models.tracking import (
     TrackingSession,
     TrackingVisitor,
 )
+from app.models.automation_conversion import AutomationConversionLink
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -148,6 +149,8 @@ __all__ = [
     "GrowthAutomationPause",
     "GrowthAutomationSimulation", "GrowthAutomationSimulationResult",
     "GrowthAutomationRuleRelease",
+    # P4-M20 自动化运行与业务转化显式关联
+    "AutomationConversionLink",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",
