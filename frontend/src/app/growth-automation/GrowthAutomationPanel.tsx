@@ -627,6 +627,7 @@ type TabKey =
   | "risk"
   | "release"
   | "analytics"
+  | "diagnostics"
   | "security";
 
 const TABS: Array<{ key: TabKey; label: string }> = [
@@ -640,8 +641,225 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "risk", label: "风险检查" },
   { key: "release", label: "安全发布与历史" },
   { key: "analytics", label: "运营分析" },
+  { key: "diagnostics", label: "规则诊断与优化建议" },
   { key: "security", label: "安全控制" },
 ];
+
+// ---- P4-M21 规则效果诊断与优化建议 ----
+// 所有结论来自后端基于 M17-M20 真实记录生成并持久化的诊断快照；
+// 前端只展示与提交人工审核，绝不自动修改规则、触发条件、动作参数或规则状态。
+type DiagWindow = { start: string | null; end: string | null; timezone_offset_minutes?: number };
+
+type DiagnosticRow = {
+  id: string;
+  brand_id: string;
+  rule_id: string;
+  rule_version: number;
+  diagnosis_type: string;
+  diagnosis_type_label: string;
+  severity: string;
+  conclusion_status: string;
+  conclusion_status_label: string;
+  conclusion: string;
+  evidence_summary: Record<string, unknown>;
+  linked_record_ids: Record<string, unknown>;
+  data_sufficiency: string;
+  insufficiency_reason: string | null;
+  window: DiagWindow;
+  created_by: string;
+  created_at: string | null;
+  recommendations?: RecommendationRow[];
+};
+
+type RecommendationRow = {
+  id: string;
+  brand_id: string;
+  diagnostic_id: string;
+  rule_id: string;
+  rule_version: number;
+  recommendation_type: string;
+  title: string;
+  severity: string;
+  problem: string;
+  evidence: Record<string, unknown>;
+  impact: string;
+  action: string;
+  reason: string;
+  risk_note: string;
+  data_sufficiency: string;
+  status: string;
+  status_label: string;
+  created_by: string;
+  created_at: string | null;
+  updated_at: string | null;
+  rule_name?: string;
+};
+
+type ReviewRow = {
+  id: string;
+  from_status: string;
+  to_status: string;
+  to_status_label: string;
+  actor: string;
+  note: string;
+  payload: Record<string, unknown>;
+  created_at: string | null;
+};
+
+type RecommendationDetail = RecommendationRow & {
+  diagnostic: DiagnosticRow | null;
+  reviews: ReviewRow[];
+  action_labels: Record<string, string>;
+  status_labels: Record<string, string>;
+};
+
+type DiagnosticsOverview = {
+  brand_id: string;
+  window: DiagWindow;
+  diagnostics: {
+    total: number;
+    rules_diagnosed: number;
+    by_conclusion_status: Record<string, number>;
+    by_severity: Record<string, number>;
+    by_type: Record<string, number>;
+    conclusion_labels: Record<string, string>;
+    type_labels: Record<string, string>;
+  };
+  recommendations: {
+    total: number;
+    by_status: Record<string, number>;
+    status_labels: Record<string, string>;
+  };
+  recent_diagnostics: DiagnosticRow[];
+  notes: string[];
+};
+
+type DiagnosticsRuleRow = {
+  rule_id: string;
+  rule_name: string;
+  current_version: number;
+  status: string;
+  diagnostics_count: number;
+  latest_conclusion_status: string | null;
+  latest_conclusion_status_label: string | null;
+  latest_severity: string | null;
+  latest_diagnosed_at: string | null;
+  latest_by_type: Record<
+    string,
+    {
+      id: string;
+      conclusion_status: string;
+      conclusion_status_label: string | null;
+      severity: string;
+      conclusion: string;
+      data_sufficiency: string;
+      created_at: string | null;
+    }
+  >;
+  recommendations: { total: number; pending: number };
+};
+
+type DiagnosticsRulesPayload = {
+  items: DiagnosticsRuleRow[];
+  total: number;
+  page: number;
+  page_size: number;
+  window: DiagWindow;
+};
+
+type DiagnosticsRuleDetail = {
+  rule_id: string;
+  rule_name: string;
+  current_version: number;
+  status: string;
+  items: DiagnosticRow[];
+  total: number;
+  page: number;
+  page_size: number;
+  window: DiagWindow;
+};
+
+type DiagnosticsRecommendationsPayload = {
+  items: RecommendationRow[];
+  total: number;
+  page: number;
+  page_size: number;
+  window: DiagWindow;
+  status_labels: Record<string, string>;
+  action_labels: Record<string, string>;
+};
+
+type DiagnosticsState = {
+  overview: DiagnosticsOverview | null;
+  rules: DiagnosticsRulesPayload | null;
+  detail: DiagnosticsRuleDetail | null;
+  recommendations: DiagnosticsRecommendationsPayload | null;
+  recommendation: RecommendationDetail | null;
+};
+
+const DIAGNOSIS_TYPE_ORDER = [
+  "execution_reliability",
+  "task_performance",
+  "business_linkage",
+  "data_quality",
+];
+
+const DIAGNOSIS_TYPE_TITLES: Record<string, string> = {
+  execution_reliability: "执行可靠性",
+  task_performance: "任务执行表现",
+  business_linkage: "业务关联表现",
+  data_quality: "数据质量",
+};
+
+const REVIEW_ACTIONS: Array<{ key: string; label: string; hint: string }> = [
+  { key: "accept", label: "接受建议", hint: "仅记录人工结论，不会修改规则配置" },
+  { key: "reject", label: "拒绝建议", hint: "记录拒绝原因" },
+  { key: "dismiss", label: "忽略建议", hint: "暂时不处理" },
+  { key: "implement", label: "标记已实施", hint: "需记录实际操作人与对应规则版本" },
+  { key: "reopen", label: "恢复待审核", hint: "重新评估该建议" },
+];
+
+const RECOMMENDATION_STATUS_FILTERS = [
+  { key: "", label: "全部状态" },
+  { key: "pending_review", label: "待审核" },
+  { key: "accepted", label: "已接受" },
+  { key: "rejected", label: "已拒绝" },
+  { key: "implemented", label: "已实施" },
+  { key: "dismissed", label: "已忽略" },
+];
+
+// 诊断结论统一着色：正常 / 需关注 / 严重 / 数据不足 / 不可计算 必须可区分
+function conclusionBadge(status: string | null | undefined): string {
+  switch (status) {
+    case "normal":
+      return "bg-emerald-50 text-emerald-700 border-emerald-200";
+    case "attention":
+      return "bg-amber-50 text-amber-700 border-amber-200";
+    case "critical":
+      return "bg-red-50 text-red-700 border-red-200";
+    case "insufficient_data":
+      return "bg-slate-100 text-slate-600 border-slate-300";
+    case "not_computable":
+      return "bg-slate-100 text-slate-500 border-dashed border-slate-300";
+    default:
+      return "bg-slate-50 text-slate-500 border-slate-200";
+  }
+}
+
+function recommendationStatusBadge(status: string | null | undefined): string {
+  switch (status) {
+    case "pending_review":
+      return "bg-amber-50 text-amber-700 border-amber-200";
+    case "accepted":
+      return "bg-sky-50 text-sky-700 border-sky-200";
+    case "implemented":
+      return "bg-emerald-50 text-emerald-700 border-emerald-200";
+    case "rejected":
+      return "bg-red-50 text-red-700 border-red-200";
+    default:
+      return "bg-slate-100 text-slate-600 border-slate-300";
+  }
+}
 
 const TREND_GRANULARITIES = [
   { key: "day", label: "按日" },
@@ -1120,6 +1338,177 @@ export default function GrowthAutomationPanel() {
     if (tab !== "analytics") return;
     void loadConversion();
   }, [tab, loadConversion]);
+
+  // ---- P4-M21 诊断与建议：筛选条件、状态与加载（全部只读 GET）----
+  const [diagFrom, setDiagFrom] = useState("");
+  const [diagTo, setDiagTo] = useState("");
+  const [diagRuleId, setDiagRuleId] = useState("");
+  const [diagStatusFilter, setDiagStatusFilter] = useState("");
+  const [diagDetailRuleId, setDiagDetailRuleId] = useState("");
+  const [selectedRecommendationId, setSelectedRecommendationId] = useState("");
+  const [reviewNote, setReviewNote] = useState("");
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsState>({
+    overview: null,
+    rules: null,
+    detail: null,
+    recommendations: null,
+    recommendation: null,
+  });
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagMessage, setDiagMessage] = useState("");
+  const [diagError, setDiagError] = useState("");
+  const [diagForbidden, setDiagForbidden] = useState(false);
+
+  const diagQuery = useCallback(
+    (extra: Record<string, string> = {}) => {
+      const query = new URLSearchParams({ brand_id: brandId, timezone_offset_minutes: "480" });
+      if (diagFrom) query.set("date_from", new Date(diagFrom).toISOString());
+      if (diagTo) query.set("date_to", new Date(diagTo).toISOString());
+      if (diagRuleId) query.set("rule_ids", diagRuleId);
+      Object.entries(extra).forEach(([key, value]) => {
+        if (value) query.set(key, value);
+      });
+      return query.toString();
+    },
+    [brandId, diagFrom, diagTo, diagRuleId],
+  );
+
+  const loadDiagnostics = useCallback(async () => {
+    if (!brandId) return;
+    setDiagBusy(true);
+    setDiagError("");
+    setDiagForbidden(false);
+    try {
+      const [ov, rl, rc] = await Promise.all([
+        apiFetch<DiagnosticsOverview>(
+          `/api/v1/growth-automation/diagnostics/overview?${diagQuery()}`,
+        ),
+        apiFetch<DiagnosticsRulesPayload>(
+          `/api/v1/growth-automation/diagnostics/rules?${diagQuery({ page: "1", page_size: "50" })}`,
+        ),
+        apiFetch<DiagnosticsRecommendationsPayload>(
+          `/api/v1/growth-automation/diagnostics/recommendations?${diagQuery({
+            status: diagStatusFilter,
+            page: "1",
+            page_size: "50",
+          })}`,
+        ),
+      ]);
+      setDiagnostics((prev) => ({ ...prev, overview: ov, rules: rl, recommendations: rc }));
+    } catch (err) {
+      if (isForbidden(err)) setDiagForbidden(true);
+      else setDiagError(errorMessage(err));
+    } finally {
+      setDiagBusy(false);
+    }
+  }, [brandId, diagQuery, diagStatusFilter]);
+
+  useEffect(() => {
+    if (tab !== "diagnostics") return;
+    void loadDiagnostics();
+  }, [tab, loadDiagnostics]);
+
+  const loadDiagnosticsDetail = useCallback(async () => {
+    if (!brandId || !diagDetailRuleId) {
+      setDiagnostics((prev) => ({ ...prev, detail: null }));
+      return;
+    }
+    setDiagBusy(true);
+    setDiagError("");
+    try {
+      const detail = await apiFetch<DiagnosticsRuleDetail>(
+        `/api/v1/growth-automation/diagnostics/rules/${diagDetailRuleId}?${diagQuery({
+          page: "1",
+          page_size: "20",
+        })}`,
+      );
+      setDiagnostics((prev) => ({ ...prev, detail }));
+    } catch (err) {
+      if (isForbidden(err)) setDiagForbidden(true);
+      else setDiagError(errorMessage(err));
+    } finally {
+      setDiagBusy(false);
+    }
+  }, [brandId, diagDetailRuleId, diagQuery]);
+
+  useEffect(() => {
+    if (tab !== "diagnostics") return;
+    void loadDiagnosticsDetail();
+  }, [tab, loadDiagnosticsDetail]);
+
+  const loadRecommendationDetail = useCallback(async () => {
+    if (!selectedRecommendationId) {
+      setDiagnostics((prev) => ({ ...prev, recommendation: null }));
+      return;
+    }
+    setDiagBusy(true);
+    setDiagError("");
+    try {
+      const item = await apiFetch<RecommendationDetail>(
+        `/api/v1/growth-automation/diagnostics/recommendations/${selectedRecommendationId}`,
+      );
+      setDiagnostics((prev) => ({ ...prev, recommendation: item }));
+    } catch (err) {
+      if (isForbidden(err)) setDiagForbidden(true);
+      else setDiagError(errorMessage(err));
+    } finally {
+      setDiagBusy(false);
+    }
+  }, [selectedRecommendationId]);
+
+  useEffect(() => {
+    if (tab !== "diagnostics") return;
+    void loadRecommendationDetail();
+  }, [tab, loadRecommendationDetail]);
+
+  // 人工审核：只写入建议状态与审核历史，绝不修改规则配置（后端同样禁止）
+  async function submitRecommendationReview(action: string) {
+    if (!selectedRecommendationId) return;
+    setDiagBusy(true);
+    setDiagMessage("");
+    setDiagError("");
+    try {
+      await apiFetch<RecommendationDetail>(
+        `/api/v1/growth-automation/diagnostics/recommendations/${selectedRecommendationId}/review?action=${action}`,
+        { method: "POST", body: JSON.stringify({ note: reviewNote }) },
+      );
+      setDiagMessage("建议审核已记录；规则配置未被修改，如需调整请走 M18 仿真与安全发布流程。");
+      setReviewNote("");
+      await Promise.all([loadRecommendationDetail(), loadDiagnostics(), loadDiagnosticsDetail()]);
+    } catch (err) {
+      if (isForbidden(err)) setDiagForbidden(true);
+      else setDiagError(errorMessage(err));
+    } finally {
+      setDiagBusy(false);
+    }
+  }
+
+  // 触发诊断：调用显式 POST 端点，GET 查询不会产生任何写入
+  async function triggerDiagnosis(ruleId: string) {
+    if (!brandId || !ruleId) return;
+    setDiagBusy(true);
+    setDiagMessage("");
+    setDiagError("");
+    try {
+      const result = await apiFetch<{
+        diagnostics_created: number;
+        diagnostics_skipped_idempotent: number;
+        recommendations_created: number;
+      }>(`/api/v1/growth-automation/diagnostics/rules/${ruleId}/diagnose?${diagQuery()}`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      setDiagMessage(
+        `诊断完成：新增 ${result.diagnostics_created} 条，幂等跳过 ${result.diagnostics_skipped_idempotent} 条，新增建议 ${result.recommendations_created} 条。`,
+      );
+      await Promise.all([loadDiagnostics(), loadDiagnosticsDetail()]);
+    } catch (err) {
+      if (isForbidden(err)) setDiagForbidden(true);
+      else setDiagError(errorMessage(err));
+    } finally {
+      setDiagBusy(false);
+    }
+  }
 
   // ---- P4-M20 维护端点：只在证据链成立时建立关联（分析 GET 不写库）----
   async function buildConversionLinks() {
@@ -3474,7 +3863,460 @@ export default function GrowthAutomationPanel() {
         </section>
       )}
 
-      {/* 11. 安全控制 */}
+      {/* 11. P4-M21 规则效果诊断与优化建议 */}
+      {!loading && tab === "diagnostics" && (
+        <section className="space-y-3">
+          <div className="card space-y-2">
+            <h2 className="text-sm font-semibold">诊断与优化建议（只读证据 + 人工控制）</h2>
+            <p className="text-xs text-slate-500">
+              诊断结论全部来自 M17-M20 真实记录。系统只做诊断与提出建议，绝不自动修改规则、触发条件、动作参数，
+              也不会自动启用、暂停、发布规则或批准任何增长决策；如需调整规则，请走「规则仿真」与「安全发布」流程。
+            </p>
+            <div className="flex flex-wrap items-end gap-2 text-xs">
+              <label className="flex flex-col gap-1">
+                开始日期
+                <input
+                  type="date"
+                  className="rounded border border-slate-300 px-2 py-1"
+                  value={diagFrom}
+                  onChange={(e) => setDiagFrom(e.target.value)}
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                结束日期
+                <input
+                  type="date"
+                  className="rounded border border-slate-300 px-2 py-1"
+                  value={diagTo}
+                  onChange={(e) => setDiagTo(e.target.value)}
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                规则
+                <select
+                  className="rounded border border-slate-300 px-2 py-1"
+                  value={diagRuleId}
+                  onChange={(e) => setDiagRuleId(e.target.value)}
+                >
+                  <option value="">全部规则</option>
+                  {rules.map((rule) => (
+                    <option key={rule.id} value={rule.id}>
+                      {rule.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex flex-col gap-1">
+                建议状态
+                <select
+                  className="rounded border border-slate-300 px-2 py-1"
+                  value={diagStatusFilter}
+                  onChange={(e) => setDiagStatusFilter(e.target.value)}
+                >
+                  {RECOMMENDATION_STATUS_FILTERS.map((item) => (
+                    <option key={item.key} value={item.key}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                className="btn-ghost"
+                onClick={() => void loadDiagnostics()}
+                disabled={diagBusy}
+              >
+                刷新诊断数据
+              </button>
+            </div>
+            {diagMessage && <p className="text-xs text-brand break-all">{diagMessage}</p>}
+            {diagError && <p className="text-xs text-red-600 break-all">{diagError}</p>}
+            {diagForbidden && <p className="text-xs text-amber-700">无权限访问该品牌的诊断数据</p>}
+          </div>
+
+          {/* 规则效果总览 */}
+          <div className="card space-y-2">
+            <h3 className="text-sm font-semibold">规则效果总览</h3>
+            {!diagnostics.overview || diagnostics.overview.diagnostics.total === 0 ? (
+              <EmptyState
+                label="暂无诊断记录"
+                hint="选择规则并点击「立即诊断」后，这里会显示基于真实运行记录生成的结论"
+              />
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+                  {[
+                    { label: "诊断记录数", value: diagnostics.overview.diagnostics.total },
+                    { label: "已诊断规则数", value: diagnostics.overview.diagnostics.rules_diagnosed },
+                    { label: "优化建议数", value: diagnostics.overview.recommendations.total },
+                    {
+                      label: "待审核建议",
+                      value: diagnostics.overview.recommendations.by_status.pending_review ?? 0,
+                    },
+                  ].map((item) => (
+                    <div key={item.label} className="rounded-lg border border-slate-200 p-3">
+                      <p className="text-xs text-slate-500">{item.label}</p>
+                      <p className="text-lg font-semibold">{item.value}</p>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex flex-wrap gap-2 text-[11px]">
+                  {Object.entries(diagnostics.overview.diagnostics.by_conclusion_status).map(
+                    ([status, count]) => (
+                      <span
+                        key={status}
+                        className={`rounded border px-2 py-0.5 ${conclusionBadge(status)}`}
+                      >
+                        {diagnostics.overview?.diagnostics.conclusion_labels[status] ?? status}：{count}
+                      </span>
+                    ),
+                  )}
+                </div>
+                <ul className="list-disc pl-5 text-[11px] text-slate-500">
+                  {diagnostics.overview.notes.map((note) => (
+                    <li key={note}>{note}</li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </div>
+
+          {/* 规则维度：各诊断维度结论 + 触发诊断 */}
+          <div className="card space-y-2">
+            <h3 className="text-sm font-semibold">执行可靠性 / 任务表现 / 业务关联 / 数据质量</h3>
+            {!diagnostics.rules || diagnostics.rules.items.length === 0 ? (
+              <EmptyState label="暂无规则诊断数据" hint="规则创建后即可发起诊断" />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="min-w-full text-xs">
+                  <thead className="text-left text-slate-500">
+                    <tr>
+                      <th className="py-1 pr-3">规则</th>
+                      <th className="py-1 pr-3">版本</th>
+                      {DIAGNOSIS_TYPE_ORDER.map((t) => (
+                        <th key={t} className="py-1 pr-3">
+                          {DIAGNOSIS_TYPE_TITLES[t]}
+                        </th>
+                      ))}
+                      <th className="py-1 pr-3">建议（待审/总）</th>
+                      <th className="py-1 pr-3">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {diagnostics.rules.items.map((row) => (
+                      <tr key={row.rule_id} className="border-t border-slate-100 align-top">
+                        <td className="py-1.5 pr-3">
+                          <button
+                            className="text-brand underline"
+                            onClick={() => setDiagDetailRuleId(row.rule_id)}
+                          >
+                            {row.rule_name}
+                          </button>
+                          <p className="text-[11px] text-slate-400">状态：{row.status}</p>
+                        </td>
+                        <td className="py-1.5 pr-3">v{row.current_version}</td>
+                        {DIAGNOSIS_TYPE_ORDER.map((t) => {
+                          const cell = row.latest_by_type[t];
+                          if (!cell) {
+                            return (
+                              <td key={t} className="py-1.5 pr-3 text-slate-400">
+                                未诊断
+                              </td>
+                            );
+                          }
+                          return (
+                            <td key={t} className="py-1.5 pr-3">
+                              <span
+                                className={`rounded border px-1.5 py-0.5 ${conclusionBadge(
+                                  cell.conclusion_status,
+                                )}`}
+                              >
+                                {cell.conclusion_status_label ?? cell.conclusion_status}
+                              </span>
+                              <p className="mt-1 max-w-[16rem] text-[11px] text-slate-600">
+                                {cell.conclusion}
+                              </p>
+                              {cell.data_sufficiency !== "sufficient" && (
+                                <p className="text-[11px] text-slate-400">
+                                  数据充分性：{cell.data_sufficiency}
+                                </p>
+                              )}
+                            </td>
+                          );
+                        })}
+                        <td className="py-1.5 pr-3">
+                          {row.recommendations.pending} / {row.recommendations.total}
+                        </td>
+                        <td className="py-1.5 pr-3">
+                          <div className="flex flex-col gap-1">
+                            <button
+                              className="btn-ghost"
+                              disabled={diagBusy || !canEdit}
+                              onClick={() => void triggerDiagnosis(row.rule_id)}
+                            >
+                              立即诊断
+                            </button>
+                            <button
+                              className="btn-ghost"
+                              onClick={() => {
+                                setDiagDetailRuleId(row.rule_id);
+                                setTab("diagnostics");
+                              }}
+                            >
+                              查看历史
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* 诊断结果详情（含证据快照与建议） */}
+          {diagnostics.detail && (
+            <div className="card space-y-2">
+              <h3 className="text-sm font-semibold">
+                诊断结果详情：{diagnostics.detail.rule_name}（当前版本 v
+                {diagnostics.detail.current_version}）
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                统计窗口：{formatDate(diagnostics.detail.window.start)} ~{" "}
+                {formatDate(diagnostics.detail.window.end)}；历史诊断按快照保留，不会被新诊断覆盖。
+              </p>
+              {diagnostics.detail.items.length === 0 ? (
+                <EmptyState label="该规则在当前窗口内没有诊断记录" />
+              ) : (
+                diagnostics.detail.items.map((item) => (
+                  <div key={item.id} className="rounded-lg border border-slate-200 p-3 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span
+                        className={`rounded border px-1.5 py-0.5 ${conclusionBadge(
+                          item.conclusion_status,
+                        )}`}
+                      >
+                        {item.conclusion_status_label}
+                      </span>
+                      <span className="font-medium">{item.diagnosis_type_label}</span>
+                      <span className="text-slate-500">规则版本 v{item.rule_version}</span>
+                      <span className="text-slate-400">诊断时间 {formatDate(item.created_at)}</span>
+                      <span className="text-slate-400">严重程度 {item.severity}</span>
+                      <span className="text-slate-400">数据充分性 {item.data_sufficiency}</span>
+                    </div>
+                    <p className="text-xs text-slate-700">{item.conclusion}</p>
+                    {item.insufficiency_reason && (
+                      <p className="text-[11px] text-amber-700">
+                        数据不足原因：{item.insufficiency_reason}
+                      </p>
+                    )}
+                    <details className="text-[11px] text-slate-600">
+                      <summary className="cursor-pointer text-brand">证据摘要与关联记录</summary>
+                      <pre className="mt-1 max-h-60 overflow-auto rounded bg-slate-50 p-2">
+                        {jsonText(item.evidence_summary)}
+                      </pre>
+                      <pre className="mt-1 max-h-40 overflow-auto rounded bg-slate-50 p-2">
+                        {jsonText(item.linked_record_ids)}
+                      </pre>
+                    </details>
+                    {(item.recommendations ?? []).length > 0 && (
+                      <div className="space-y-1">
+                        {(item.recommendations ?? []).map((reco) => (
+                          <button
+                            key={reco.id}
+                            className="block w-full rounded border border-slate-200 p-2 text-left text-xs hover:bg-slate-50"
+                            onClick={() => {
+                              setSelectedRecommendationId(reco.id);
+                              setReviewNote("");
+                            }}
+                          >
+                            <span
+                              className={`mr-2 rounded border px-1.5 py-0.5 ${recommendationStatusBadge(
+                                reco.status,
+                              )}`}
+                            >
+                              {reco.status_label}
+                            </span>
+                            <span className="font-medium">{reco.title}</span>
+                            <span className="ml-2 text-slate-500">{reco.action}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {/* 优化建议列表 */}
+          <div className="card space-y-2">
+            <h3 className="text-sm font-semibold">优化建议列表</h3>
+            {!diagnostics.recommendations || diagnostics.recommendations.items.length === 0 ? (
+              <EmptyState
+                label="当前筛选条件下没有优化建议"
+                hint="数据不足时系统不会输出结论式建议"
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="min-w-full text-xs">
+                  <thead className="text-left text-slate-500">
+                    <tr>
+                      <th className="py-1 pr-3">建议</th>
+                      <th className="py-1 pr-3">规则 / 版本</th>
+                      <th className="py-1 pr-3">严重程度</th>
+                      <th className="py-1 pr-3">状态</th>
+                      <th className="py-1 pr-3">创建时间</th>
+                      <th className="py-1 pr-3">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {diagnostics.recommendations.items.map((reco) => (
+                      <tr key={reco.id} className="border-t border-slate-100">
+                        <td className="py-1.5 pr-3">
+                          <p className="font-medium">{reco.title}</p>
+                          <p className="text-[11px] text-slate-500">{reco.problem}</p>
+                        </td>
+                        <td className="py-1.5 pr-3">
+                          {reco.rule_name ?? reco.rule_id}
+                          <br />
+                          <span className="text-slate-400">v{reco.rule_version}</span>
+                        </td>
+                        <td className="py-1.5 pr-3">{reco.severity}</td>
+                        <td className="py-1.5 pr-3">
+                          <span
+                            className={`rounded border px-1.5 py-0.5 ${recommendationStatusBadge(
+                              reco.status,
+                            )}`}
+                          >
+                            {reco.status_label}
+                          </span>
+                        </td>
+                        <td className="py-1.5 pr-3">{formatDate(reco.created_at)}</td>
+                        <td className="py-1.5 pr-3">
+                          <button
+                            className="btn-ghost"
+                            onClick={() => {
+                              setSelectedRecommendationId(reco.id);
+                              setReviewNote("");
+                            }}
+                          >
+                            查看证据
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* 建议证据详情 + 人工审核 + 审核历史 */}
+          {diagnostics.recommendation && (
+            <div className="card space-y-2">
+              <h3 className="text-sm font-semibold">建议证据详情</h3>
+              <div className="rounded-lg border border-slate-200 p-3 text-xs space-y-1">
+                <p className="font-medium">{diagnostics.recommendation.title}</p>
+                <p>
+                  <span className="text-slate-500">发现的问题：</span>
+                  {diagnostics.recommendation.problem}
+                </p>
+                <p>
+                  <span className="text-slate-500">影响范围：</span>
+                  {diagnostics.recommendation.impact}
+                </p>
+                <p>
+                  <span className="text-slate-500">建议措施：</span>
+                  {diagnostics.recommendation.action}
+                </p>
+                <p>
+                  <span className="text-slate-500">建议原因：</span>
+                  {diagnostics.recommendation.reason}
+                </p>
+                <p className="text-amber-700">
+                  <span className="text-slate-500">风险提示：</span>
+                  {diagnostics.recommendation.risk_note}
+                </p>
+                <p className="text-slate-500">
+                  对应规则 {diagnostics.recommendation.rule_name ?? diagnostics.recommendation.rule_id}
+                  （v{diagnostics.recommendation.rule_version}） · 数据充分性{" "}
+                  {diagnostics.recommendation.data_sufficiency}
+                </p>
+                <details>
+                  <summary className="cursor-pointer text-brand">真实证据</summary>
+                  <pre className="mt-1 max-h-60 overflow-auto rounded bg-slate-50 p-2">
+                    {jsonText(diagnostics.recommendation.evidence)}
+                  </pre>
+                </details>
+                {diagnostics.recommendation.diagnostic && (
+                  <details>
+                    <summary className="cursor-pointer text-brand">诊断证据快照</summary>
+                    <pre className="mt-1 max-h-60 overflow-auto rounded bg-slate-50 p-2">
+                      {jsonText(diagnostics.recommendation.diagnostic.evidence_summary)}
+                    </pre>
+                  </details>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <h4 className="text-xs font-semibold">人工审核（不会自动修改规则）</h4>
+                <textarea
+                  className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                  rows={2}
+                  placeholder="填写审核说明（实施建议需说明实际操作人与方式）"
+                  value={reviewNote}
+                  onChange={(e) => setReviewNote(e.target.value)}
+                />
+                <div className="flex flex-wrap gap-2">
+                  {REVIEW_ACTIONS.map((item) => (
+                    <button
+                      key={item.key}
+                      className="btn-ghost"
+                      title={item.hint}
+                      disabled={
+                        diagBusy ||
+                        (item.key === "implement" ? !canAdmin : !canEdit)
+                      }
+                      onClick={() => void submitRecommendationReview(item.key)}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  接受建议仅记录人工结论；如需调整规则，请到「规则仿真」重新仿真后走安全发布流程。
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <h4 className="text-xs font-semibold">建议历史记录</h4>
+                {diagnostics.recommendation.reviews.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">暂无审核历史</p>
+                ) : (
+                  <ul className="space-y-1 text-[11px] text-slate-600">
+                    {diagnostics.recommendation.reviews.map((review) => (
+                      <li key={review.id} className="rounded border border-slate-100 p-2">
+                        <span className="font-medium">
+                          {review.from_status} → {review.to_status_label}
+                        </span>
+                        <span className="ml-2 text-slate-400">{review.actor}</span>
+                        <span className="ml-2 text-slate-400">{formatDate(review.created_at)}</span>
+                        {review.note && <p>说明：{review.note}</p>}
+                        {Object.keys(review.payload ?? {}).length > 0 && (
+                          <p className="text-slate-400 break-all">{jsonText(review.payload)}</p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* 12. 安全控制 */}
       {!loading && tab === "security" && (
         <section className="space-y-3">
           <div className="card space-y-2">

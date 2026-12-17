@@ -14,6 +14,8 @@ const state = vi.hoisted(() => ({
   failOverview: false,
   failAnalytics: false,
   forbidAnalytics: false,
+  failDiagnostics: false,
+  forbidDiagnostics: false,
   brands: [{ id: "brand-1", name: "测试品牌" }],
   simulations: null as Array<Record<string, unknown>> | null,
 }));
@@ -44,6 +46,21 @@ vi.mock("@/lib/api", () => ({
     }
     if (/\/api\/v1\/growth-automation\/rules\/rule-1\/release-history/.test(url)) {
       return { items: [releaseRow()], total: 1 };
+    }
+    if (/\/api\/v1\/growth-automation\/diagnostics\//.test(url)) {
+      if (state.forbidDiagnostics) throw new Error("403: 无权访问该品牌");
+      if (state.failDiagnostics) throw new Error("500: 诊断服务异常");
+      if (/\/diagnostics\/overview/.test(url)) return diagnosticsOverviewPayload();
+      if (/\/diagnostics\/recommendations\/reco-1\/review/.test(url)) {
+        return recommendationDetailPayload({ status: "accepted", status_label: "已接受" });
+      }
+      if (/\/diagnostics\/recommendations\/reco-1$/.test(url)) return recommendationDetailPayload();
+      if (/\/diagnostics\/recommendations/.test(url)) return diagnosticsRecommendationsPayload();
+      if (/\/diagnostics\/rules\/rule-1\/diagnose/.test(url)) {
+        return { diagnostics_created: 0, diagnostics_skipped_idempotent: 4, recommendations_created: 0 };
+      }
+      if (/\/diagnostics\/rules\/rule-1$/.test(url)) return diagnosticsRuleDetailPayload();
+      if (/\/diagnostics\/rules(\?|$)/.test(url)) return diagnosticsRulesPayload();
     }
     if (/\/api\/v1\/growth-automation\/analytics\//.test(url)) {
       if (state.failAnalytics) throw new Error("500: 统计服务异常");
@@ -868,6 +885,8 @@ beforeEach(() => {
   state.failOverview = false;
   state.failAnalytics = false;
   state.forbidAnalytics = false;
+  state.failDiagnostics = false;
+  state.forbidDiagnostics = false;
   state.simulations = null;
   vi.stubGlobal("fetch", vi.fn(async () => makeResponse(200, {})));
   loginAs("brand_manager");
@@ -882,6 +901,301 @@ afterEach(() => {
 function urlCalls(pattern: string): string[] {
   return state.calls.filter((call) => call.url.includes(pattern)).map((call) => call.url);
 }
+
+function diagnosticsWindow() {
+  return {
+    start: "2026-12-01T16:00:00+00:00",
+    end: "2026-12-16T15:59:59+00:00",
+    timezone_offset_minutes: 480,
+  };
+}
+
+function diagnosticRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "diag-1",
+    brand_id: "brand-1",
+    rule_id: "rule-1",
+    rule_version: 1,
+    diagnosis_type: "execution_reliability",
+    diagnosis_type_label: "执行可靠性",
+    severity: "warning",
+    conclusion_status: "attention",
+    conclusion_status_label: "需关注",
+    conclusion: "窗口内失败率 60% 高于阈值 30%，失败原因集中于 transient。",
+    evidence_summary: { run_total: 10, completed: 10, failure_rate: 0.6 },
+    linked_record_ids: { failed_run_ids: ["run-9"] },
+    data_sufficiency: "sufficient",
+    insufficiency_reason: null,
+    window: diagnosticsWindow(),
+    created_by: "user:1",
+    created_at: "2026-12-16T01:00:00+00:00",
+    recommendations: [recommendationRow()],
+    ...overrides,
+  };
+}
+
+function recommendationRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "reco-1",
+    brand_id: "brand-1",
+    diagnostic_id: "diag-1",
+    rule_id: "rule-1",
+    rule_version: 1,
+    recommendation_type: "check_failure_reasons",
+    title: "检查失败原因",
+    severity: "warning",
+    problem: "窗口内失败率 0.6 高于阈值 0.3。",
+    evidence: { failed_run_ids: ["run-9"], failure_classes: { transient: 6 } },
+    impact: "影响 6 次运行。",
+    action: "人工核对失败动作回执。",
+    reason: "失败集中可先人工排查。",
+    risk_note: "本建议只描述统计关联，不代表已证明因果关系。",
+    data_sufficiency: "sufficient",
+    status: "pending_review",
+    status_label: "待审核",
+    created_by: "user:1",
+    created_at: "2026-12-16T01:00:00+00:00",
+    updated_at: null,
+    rule_name: "规则 A",
+    ...overrides,
+  };
+}
+
+function recommendationDetailPayload(overrides: Record<string, unknown> = {}) {
+  const status = (overrides.status as string) ?? "pending_review";
+  return {
+    ...recommendationRow(overrides),
+    diagnostic: diagnosticRow(),
+    reviews: [
+      {
+        id: "review-1",
+        from_status: "pending_review",
+        to_status: status,
+        to_status_label: (overrides.status_label as string) ?? "待审核",
+        actor: "user:1",
+        note: "确认需要检查",
+        payload: {},
+        created_at: "2026-12-16T02:00:00+00:00",
+      },
+    ],
+    action_labels: { accept: "接受", reject: "拒绝" },
+    status_labels: { pending_review: "待审核", accepted: "已接受" },
+  };
+}
+
+function diagnosticsOverviewPayload() {
+  return {
+    brand_id: "brand-1",
+    window: diagnosticsWindow(),
+    diagnostics: {
+      total: 4,
+      rules_diagnosed: 1,
+      by_conclusion_status: { attention: 2, normal: 1, insufficient_data: 1 },
+      by_severity: { warning: 2, info: 1 },
+      by_type: { execution_reliability: 1 },
+      conclusion_labels: {
+        attention: "需关注",
+        normal: "正常",
+        insufficient_data: "样本不足",
+      },
+      type_labels: { execution_reliability: "执行可靠性" },
+    },
+    recommendations: {
+      total: 1,
+      by_status: { pending_review: 1 },
+      status_labels: { pending_review: "待审核" },
+    },
+    recent_diagnostics: [diagnosticRow()],
+    notes: ["诊断结论只描述统计关联，不构成因果结论；数据不足时不输出好坏判断。"],
+  };
+}
+
+function diagnosticsRulesPayload() {
+  return {
+    items: [
+      {
+        rule_id: "rule-1",
+        rule_name: "规则 A",
+        current_version: 1,
+        status: "active",
+        diagnostics_count: 4,
+        latest_conclusion_status: "attention",
+        latest_conclusion_status_label: "需关注",
+        latest_severity: "warning",
+        latest_diagnosed_at: "2026-12-16T01:00:00+00:00",
+        latest_by_type: {
+          execution_reliability: {
+            id: "diag-1",
+            conclusion_status: "attention",
+            conclusion_status_label: "需关注",
+            severity: "warning",
+            conclusion: "窗口内失败率 60% 高于阈值 30%。",
+            data_sufficiency: "sufficient",
+            created_at: "2026-12-16T01:00:00+00:00",
+          },
+          task_performance: {
+            id: "diag-2",
+            conclusion_status: "normal",
+            conclusion_status_label: "正常",
+            severity: "info",
+            conclusion: "任务创建与完成情况正常。",
+            data_sufficiency: "sufficient",
+            created_at: "2026-12-16T01:00:00+00:00",
+          },
+          business_linkage: {
+            id: "diag-3",
+            conclusion_status: "normal",
+            conclusion_status_label: "正常",
+            severity: "info",
+            conclusion: "关联覆盖率 80%。",
+            data_sufficiency: "sufficient",
+            created_at: "2026-12-16T01:00:00+00:00",
+          },
+          data_quality: {
+            id: "diag-4",
+            conclusion_status: "insufficient_data",
+            conclusion_status_label: "样本不足",
+            severity: "info",
+            conclusion: "转化样本 2 < 3，不做转化结论。",
+            data_sufficiency: "insufficient",
+            created_at: "2026-12-16T01:00:00+00:00",
+          },
+        },
+        recommendations: { total: 1, pending: 1 },
+      },
+    ],
+    total: 1,
+    page: 1,
+    page_size: 50,
+    window: diagnosticsWindow(),
+  };
+}
+
+function diagnosticsRuleDetailPayload() {
+  return {
+    rule_id: "rule-1",
+    rule_name: "规则 A",
+    current_version: 1,
+    status: "active",
+    items: [diagnosticRow()],
+    total: 1,
+    page: 1,
+    page_size: 20,
+    window: diagnosticsWindow(),
+  };
+}
+
+function diagnosticsRecommendationsPayload() {
+  return {
+    items: [recommendationRow()],
+    total: 1,
+    page: 1,
+    page_size: 50,
+    window: diagnosticsWindow(),
+    status_labels: { pending_review: "待审核" },
+    action_labels: { accept: "接受" },
+  };
+}
+
+describe("P4-M21 规则效果诊断与优化建议", () => {
+  it("诊断总览展示真实统计与结论分布", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    await waitFor(() => expect(screen.getByText("规则效果总览")).toBeTruthy());
+    expect(urlCalls("/api/v1/growth-automation/diagnostics/overview?brand_id=brand-1").length).toBe(1);
+    expect(screen.getByText("诊断记录数")).toBeTruthy();
+    expect(screen.getAllByText(/执行可靠性：/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/诊断结论只描述统计关联/)).toBeTruthy();
+  });
+
+  it("规则维度展示四类诊断结论并区分数据不足", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    await waitFor(() => expect(screen.getByText("执行可靠性 / 任务表现 / 业务关联 / 数据质量")).toBeTruthy());
+    expect(screen.getByText("需关注")).toBeTruthy();
+    expect(screen.getAllByText("正常").length).toBeGreaterThan(0);
+    expect(screen.getByText("样本不足")).toBeTruthy();
+    expect(screen.getByText(/数据充分性：insufficient/)).toBeTruthy();
+  });
+
+  it("诊断详情展示统计窗口、证据快照与建议", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    fireEvent.click(await screen.findByText("查看历史"));
+    await waitFor(() => expect(screen.getByText(/诊断结果详情：规则 A/)).toBeTruthy());
+    expect(screen.getByText(/历史诊断按快照保留，不会被新诊断覆盖/)).toBeTruthy();
+    expect(screen.getByText("证据摘要与关联记录")).toBeTruthy();
+    expect(screen.getByText("检查失败原因")).toBeTruthy();
+  });
+
+  it("优化建议列表展示问题与状态，并可查看证据详情", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    await waitFor(() => expect(screen.getByText("优化建议列表")).toBeTruthy());
+    fireEvent.click(screen.getAllByText("查看证据")[0]);
+    await waitFor(() => expect(screen.getByText("建议证据详情")).toBeTruthy());
+    expect(screen.getByText(/窗口内失败率 0.6 高于阈值 0.3/)).toBeTruthy();
+    expect(screen.getByText(/接受建议不会改变规则配置/)).toBeTruthy();
+    expect(screen.getByText(/真实证据/)).toBeTruthy();
+  });
+
+  it("人工审核提交真实接口并展示审核历史", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    await waitFor(() => expect(screen.getByText("优化建议列表")).toBeTruthy());
+    fireEvent.click(screen.getAllByText("查看证据")[0]);
+    await waitFor(() => expect(screen.getByText("人工审核（不会自动修改规则）")).toBeTruthy());
+    fireEvent.change(screen.getByPlaceholderText(/填写审核说明/), { target: { value: "确认需要检查" } });
+    fireEvent.click(screen.getByText("接受建议"));
+    await waitFor(() =>
+      expect(
+        urlCalls("/diagnostics/recommendations/reco-1/review?action=accept").length,
+      ).toBe(1),
+    );
+    const call = state.calls.find((item) => item.url.includes("/review?action=accept"));
+    expect(call?.method).toBe("POST");
+    expect(call?.body).toEqual({ note: "确认需要检查" });
+    expect(screen.getByText(/建议审核已记录；规则配置未被修改/)).toBeTruthy();
+    expect(screen.getByText("建议历史记录")).toBeTruthy();
+    expect(screen.getByText(/pending_review → 已接受/)).toBeTruthy();
+  });
+
+  it("立即诊断调用显式 POST 端点并提示幂等结果", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    fireEvent.click(await screen.findByText("立即诊断"));
+    await waitFor(() => expect(urlCalls("/diagnostics/rules/rule-1/diagnose").length).toBe(1));
+    expect(
+      state.calls.find((item) => item.url.includes("/diagnose"))?.method,
+    ).toBe("POST");
+    expect(screen.getByText(/幂等跳过 4 条/)).toBeTruthy();
+  });
+
+  it("建议状态筛选提交到真实接口", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    await waitFor(() => expect(screen.getByText("优化建议列表")).toBeTruthy());
+    fireEvent.change(screen.getByLabelText("建议状态"), { target: { value: "pending_review" } });
+    await waitFor(() =>
+      expect(urlCalls("/diagnostics/recommendations?brand_id=brand-1").some((u) => u.includes("status=pending_review"))).toBe(true),
+    );
+  });
+
+  it("诊断接口异常与无权限分别展示真实错误与无权限提示", async () => {
+    state.failDiagnostics = true;
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    await waitFor(() => expect(screen.getByText("500: 诊断服务异常")).toBeTruthy());
+
+    state.failDiagnostics = false;
+    state.forbidDiagnostics = true;
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    await waitFor(() =>
+      expect(screen.getAllByText("无权限访问该品牌的诊断数据").length).toBeGreaterThan(0),
+    );
+  });
+});
 
 describe("P4-M17 增长执行自动化工作台", () => {
   it("总览使用真实 overview 接口并展示全局暂停提示", async () => {

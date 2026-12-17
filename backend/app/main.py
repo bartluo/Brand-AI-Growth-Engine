@@ -32,6 +32,7 @@ from app.routers import (
     growth_execution,
     growth_m13,
     growth_automation,
+    growth_automation_diagnostics,
     growth_performance,
     health,
     knowledge,
@@ -117,6 +118,7 @@ def create_app() -> FastAPI:
     app.include_router(growth_performance.router)  # P4-M15 增长表现分析与投入决策
     app.include_router(growth_execution.router)    # P4-M16 增长执行编排与任务闭环
     app.include_router(growth_automation.router)   # P4-M17 增长执行自动化与触发编排
+    app.include_router(growth_automation_diagnostics.router)  # P4-M21 自动化规则效果诊断与优化建议
     app.include_router(products.router)
     app.include_router(facts.router)
     app.include_router(knowledge.router)
