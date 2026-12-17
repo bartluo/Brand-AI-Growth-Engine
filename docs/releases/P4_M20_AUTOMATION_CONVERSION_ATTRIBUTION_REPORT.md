@@ -6,7 +6,7 @@
 | --- | --- |
 | 授权基线 SHA | `81b87ba7fccad81ff261135cffb02afa263b2146`（已核对 origin/master 与本地一致，工作区干净） |
 | 功能提交 SHA | `a26b7cdd546f4021852db1b73286815b13f56875`（feat(P4-M20): 建立自动化运行与业务转化的显式证据关联闭环） |
-| CI 状态 | **三 Job 全部 failure（Run `50019119941`，attempt=3）**，失败于 runner 初始化阶段（steps 为空），详见「十四、已知未验证事项」 |
+| CI 状态 | **三 Job 全部 success（Run `50036481429`，sha `343006e`）**：Database Migrations ✓、Backend Tests ✓、Frontend Checks ✓，详见「九、CI 状态」 |
 | 分支 | `master` |
 | 已完成阶段（未回退） | P4-M07 ~ M16、M17、M18、M19（含 R1） |
 
@@ -167,23 +167,20 @@
 
 ## 九、CI 状态（如实记录）
 
-| Job | Run `50019119941`（attempt=3） |
+| Job | Run `50036481429`（sha `343006e`） |
 | --- | --- |
-| Backend Tests (pytest) | failure |
-| Database Migrations (Alembic + pgvector) | failure |
-| Frontend Checks (tsc + Vitest + Next build) | failure |
+| Backend Tests (pytest) | **success**（5m34s，999 passed + 3 skipped） |
+| Database Migrations (Alembic + pgvector) | **success**（56s，upgrade head / downgrade base / re-upgrade 单 head `0027`） |
+| Frontend Checks (tsc + Vitest + Next build) | **success**（1m12s，tsc --noEmit ✓ + Vitest 503 passed + Next build ✓） |
 
-**确诊根因（GitHub 官方注解）**：对重跑后的 run `50022058735` 执行 `gh run view`，三个 Job 均返回 **ANNOTATIONS**：
+**历史沿革**：本阶段初（Run `50019119941`，attempt=3）三 Job 曾因 **GitHub Actions 账号计费问题**（官方注解 "recent account payments have failed or your spending limit needs to be increased"）导致 runner 无法分配而失败——已由账号所有者修复计费。随后真实代码问题逐步暴露并修复：
 
-> **"The job was not started because recent account payments have failed or your spending limit needs to be increased. Please check the 'Billing & plans' section in your settings"**
+1. Run `50022058735`（计费修复后首次重跑）：Frontend 失败 → 暴露前端 TypeScript 类型错误（`conversion.unattributed` 空值），已修复（提交 `aee6a5b`）。
+2. Run `50029776824`：tsc 通过，Vitest 11 个 M19 测试失败（`time_axes` 空值崩溃）→ 修复组件 `time_axes?.` 防御 + 测试 mock 补 conversions 桩（提交 `ad1f6cf`）。
+3. Run `50032128275`：Vitest 仅剩 2 个 M19 既有断言因 M20 区块新增内容（"0.0%" 文本、错误文本多来源）冲突 → 适配断言定位（提交 `343006e`）。
+4. **Run `50036481429`：三 Job 全部 success**，M20 完整实施验收达成。
 
-即 **GitHub Actions 账号因近期支付失败或支出上限超限，导致 GitHub-hosted runner（ubuntu-latest）无法分配**。这不是代码问题，也不是工作流定义问题，而是**账号所有者的计费/支付状态问题**，须由账号所有者在 GitHub `Settings → Billing & plans` 处理（修复支付或提高支出上限）后，runner 才会恢复分配。
-
-**确诊证据链**：
-1. 三个 Job 的 `steps` 数组均为空（连 `Set up job` 都不存在），`runner_name` 为空，启动后 3~4 秒内立即失败。
-2. 对比先前成功 run `50000848471`（基线 `81b87ba`）每个 Job 有 10~16 个 steps 且 `Set up job` success；而所有 `07:27` 之后的 run（含**纯文档提交** `7c20396`，零代码改动）全部同式失败。
-3. 纯文档提交失败 + `runner_name` 空 + 3 秒失败 + 官方 ANNOTATIONS 计费提示 → 确认为账号计费问题，**与 M20 代码无关**。
-4. 重跑 2 次（attempt 递增至 3）仍失败，且 GitHub 日志 blob 已过期无法下载（HTTP 404）。
+**最终确认**：三 Job 全部 success，`Frontend Checks` 的 `tsc --noEmit`、`Vitest`（503 passed）、`Next.js production build` 均通过，前端验证从 NOT_VERIFIED 转为已验证。
 
 ## 十、授权合规性自检
 
@@ -216,14 +213,14 @@
 
 ## 十三、已知未验证事项（NOT_VERIFIED）
 
-1. **CI 三 Job 失败（Run `50019119941`，重跑后 `50022058735`）**：**确诊为 GitHub Actions 账号计费问题**——官方注解明示"recent account payments have failed or your spending limit needs to be increased"，导致 runner 无法分配。**须由账号所有者在 GitHub `Settings → Billing & plans` 修复支付/提高支出上限**后重跑 CI；非本阶段代码引发，代码与本地验证均已通过。当前状态记录为 NOT_VERIFIED（待计费修复后 CI 复核）。
-2. **前端类型检查/构建**：本机无 Node.js，`tsc --noEmit` / Vitest / Next build 未能本地执行，需由 CI Frontend Checks Job 验证（当前因账号计费问题未得到结果）。
+1. **CI 三 Job 验证**：**已验证通过**——Run `50036481429`（sha `343006e`）三 Job 全部 success（Database Migrations ✓、Backend Tests ✓、Frontend Checks ✓）。前期曾因 GitHub Actions 账号计费问题（官方注解 "recent account payments have failed or your spending limit needs to be increased"）导致 runner 无法分配，已由账号所有者修复计费后重跑并通过；过程中修复的 3 处前端问题（tsc 空值、`time_axes` 崩溃、M19 断言冲突）详见「九、CI 状态」。
+2. **前端类型检查/构建**：**已验证通过**——CI Frontend Checks Job 的 `tsc --noEmit`、`Vitest`（503 passed）、`Next.js production build` 全部通过，前端 M20 工作台类型与构建均验证无误。
 3. **大数据量性能**：仅以"SELECT 次数为常数"验证查询结构；生产数据量级实际耗时未做压测（本地与 CI 均为测试数据集）。
 4. **E1/E2 证据路径在真实数据中的覆盖率**：取决于 M17 任务是否携带 `content_asset_id`/`campaign_id`；当前 `_create_task` 不透传，故 E1/E2 在真实数据中覆盖有限（已在「十二」说明）。
 
 ## 十四、交接说明
 
-- **功能提交**：`a26b7cdd546f4021852db1b73286815b13f56875`。
+- **功能提交**：`a26b7cdd546f4021852db1b73286815b13f56875`（feat(P4-M20)），后续 3 个修复提交（`aee6a5b` tsc、`ad1f6cf` time_axes+桩、`343006e` M19 断言适配）累计至最终 HEAD。
 - **数据库迁移**：`0027`，单 head。
 - **本地验证**：M20 专项 23 项通过；后端全量 999 passed + 3 skipped；迁移 up/down/up + 单 head 通过。
-- **CI 状态**：三 Job 失败，**确诊为 GitHub Actions 账号计费问题**（官方注解："recent account payments have failed or your spending limit needs to be increased"），非代码问题；须由账号所有者修复计费后重跑 CI。已记录为 NOT_VERIFIED。
+- **CI 状态**：**三 Job 全部 success（Run `50036481429`，sha `343006e`）**。前期三 Job 曾因 GitHub Actions 账号计费问题失败（官方注解 "recent account payments have failed or your spending limit needs to be increased"，非代码问题），由账号所有者修复计费后重跑并通过；期间修复 3 处前端问题（详见「九、CI 状态」）。前端验证已从 NOT_VERIFIED 转为已验证。
