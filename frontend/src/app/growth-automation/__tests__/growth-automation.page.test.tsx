@@ -786,7 +786,7 @@ function conversionRulesPayload() {
         automation_runs_total: 2,
         runs_with_links: 0,
         linked_conversions: 0,
-        linkage_coverage: 0,
+        linkage_coverage: null,
       },
     ],
     total: 2,
@@ -1373,12 +1373,18 @@ describe("P4-M19 自动化运营分析工作台", () => {
     render(<GrowthAutomationPanel />);
     fireEvent.click(await screen.findByText("运营分析"));
 
-    await waitFor(() => expect(screen.getByText(/500: 统计服务异常/)).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getAllByText(/500: 统计服务异常/).length).toBeGreaterThan(0),
+    );
     expect(screen.queryByText("1. 运行总览（五类业务实体独立统计）")).toBeNull();
 
     state.failAnalytics = false;
-    const errorCard = screen.getByText(/500: 统计服务异常/).closest("div") as HTMLElement;
-    fireEvent.click(within(errorCard).getByText("重试"));
+    const errorCard = screen
+      .getAllByText(/500: 统计服务异常/)
+      .map((el) => el.closest("div") as HTMLElement)
+      .find((el) => within(el).queryByText("重试"));
+    expect(errorCard).toBeDefined();
+    fireEvent.click(within(errorCard as HTMLElement).getByText("重试"));
     await waitFor(() => expect(screen.getByText("1. 运行总览（五类业务实体独立统计）")).toBeTruthy());
   });
 
