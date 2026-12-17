@@ -784,6 +784,20 @@ def failures(
         )
 
     # ---- 动作回执失败（错误信息聚合）----
+    # 规则筛选时通过 receipt.run_id → run.id 关联，并复用 run_filters 中的品牌/时间/规则约束，
+    # 保证其他规则或跨品牌的失败回执不会混入；不通过错误信息/动作类型/时间接近度猜测归属。
+    receipt_filters: list[Any] = [
+        GrowthAutomationActionReceipt.brand_id == brand_id,
+        GrowthAutomationActionReceipt.created_at >= start,
+        GrowthAutomationActionReceipt.created_at < end,
+        GrowthAutomationActionReceipt.success.is_(False),
+    ]
+    if rule_ids:
+        receipt_filters.append(
+            GrowthAutomationActionReceipt.run_id.in_(
+                select(GrowthAutomationRun.id).where(*run_filters)
+            )
+        )
     receipt_rows = db.execute(
         select(
             GrowthAutomationActionReceipt.action_type,
@@ -792,12 +806,7 @@ def failures(
             func.count(func.distinct(GrowthAutomationActionReceipt.run_id)).label("run_distinct"),
             func.max(GrowthAutomationActionReceipt.created_at).label("last_at"),
         )
-        .where(
-            GrowthAutomationActionReceipt.brand_id == brand_id,
-            GrowthAutomationActionReceipt.created_at >= start,
-            GrowthAutomationActionReceipt.created_at < end,
-            GrowthAutomationActionReceipt.success.is_(False),
-        )
+        .where(*receipt_filters)
         .group_by(
             GrowthAutomationActionReceipt.action_type,
             GrowthAutomationActionReceipt.error_message,
@@ -821,33 +830,48 @@ def failures(
         )
 
     # ---- 业务条件不匹配：事件未命中任何规则 ----
+    # 事件本身没有规则归属，规则筛选下不能把品牌级事件数量伪装成指定规则的失败数量，
+    # 因此从结果中剔除并写入 unavailable_reasons，不做任何归属猜测。
     event_filters = _base_event_filters(brand_id, start, end)
-    skipped_events = _count(
-        db,
-        select(func.count())
-        .select_from(GrowthAutomationEvent)
-        .where(*event_filters, GrowthAutomationEvent.status == "skipped"),
-    )
-    skipped_last = db.scalar(
-        select(func.max(GrowthAutomationEvent.processed_at)).where(
-            *event_filters, GrowthAutomationEvent.status == "skipped"
+    unavailable: list[dict[str, str]] = []
+    if rule_ids:
+        unavailable.append(
+            {
+                "metric": "event_level_failures",
+                "reason": (
+                    "规则筛选下无法计算事件级失败：EVENT_SKIPPED / EVENT_DELIVERY_FAILED 属于品牌级事件，"
+                    "现有数据模型没有事件到规则的可靠归属字段（运行实例 idempotent_key 只覆盖已匹配事件），"
+                    "因此已从规则筛选结果中排除。"
+                ),
+            }
         )
-    )
-    items.append(
-        {
-            "failure_code": "EVENT_SKIPPED",
-            "failure_class": None,
-            "failure_kind": "business_mismatch",
-            "reason": FAILURE_KINDS["business_mismatch"],
-            "rule_count": None,
-            "run_count": 0,
-            "event_count": skipped_events,
-            "retry_total": 0,
-            "manual_review_count": 0,
-            "manual_review": False,
-            "last_occurred_at": _local(skipped_last, offset),
-        }
-    )
+    else:
+        skipped_events = _count(
+            db,
+            select(func.count())
+            .select_from(GrowthAutomationEvent)
+            .where(*event_filters, GrowthAutomationEvent.status == "skipped"),
+        )
+        skipped_last = db.scalar(
+            select(func.max(GrowthAutomationEvent.processed_at)).where(
+                *event_filters, GrowthAutomationEvent.status == "skipped"
+            )
+        )
+        items.append(
+            {
+                "failure_code": "EVENT_SKIPPED",
+                "failure_class": None,
+                "failure_kind": "business_mismatch",
+                "reason": FAILURE_KINDS["business_mismatch"],
+                "rule_count": None,
+                "run_count": 0,
+                "event_count": skipped_events,
+                "retry_total": 0,
+                "manual_review_count": 0,
+                "manual_review": False,
+                "last_occurred_at": _local(skipped_last, offset),
+            }
+        )
 
     # ---- 前置条件不满足：运行实例停在等待前置 ----
     waiting_rows = db.execute(
@@ -874,32 +898,34 @@ def failures(
     )
 
     # ---- 事件投递失败（Worker/Outbox 异常）----
-    event_failed = _count(
-        db,
-        select(func.count())
-        .select_from(GrowthAutomationEvent)
-        .where(*event_filters, GrowthAutomationEvent.status == "failed"),
-    )
-    event_failed_last = db.scalar(
-        select(func.max(GrowthAutomationEvent.updated_at)).where(
-            *event_filters, GrowthAutomationEvent.status == "failed"
+    # 同事件级失败：规则筛选下无法可靠归因，从结果剔除并说明。
+    if not rule_ids:
+        event_failed = _count(
+            db,
+            select(func.count())
+            .select_from(GrowthAutomationEvent)
+            .where(*event_filters, GrowthAutomationEvent.status == "failed"),
         )
-    )
-    items.append(
-        {
-            "failure_code": "EVENT_DELIVERY_FAILED",
-            "failure_class": None,
-            "failure_kind": "worker_error",
-            "reason": "事件投递处理失败（Outbox 处理异常）",
-            "rule_count": None,
-            "run_count": 0,
-            "event_count": event_failed,
-            "retry_total": 0,
-            "manual_review_count": 0,
-            "manual_review": False,
-            "last_occurred_at": _local(event_failed_last, offset),
-        }
-    )
+        event_failed_last = db.scalar(
+            select(func.max(GrowthAutomationEvent.updated_at)).where(
+                *event_filters, GrowthAutomationEvent.status == "failed"
+            )
+        )
+        items.append(
+            {
+                "failure_code": "EVENT_DELIVERY_FAILED",
+                "failure_class": None,
+                "failure_kind": "worker_error",
+                "reason": "事件投递处理失败（Outbox 处理异常）",
+                "rule_count": None,
+                "run_count": 0,
+                "event_count": event_failed,
+                "retry_total": 0,
+                "manual_review_count": 0,
+                "manual_review": False,
+                "last_occurred_at": _local(event_failed_last, offset),
+            }
+        )
 
     if failure_kind:
         items = [row for row in items if row["failure_kind"] == failure_kind]
@@ -921,11 +947,14 @@ def failures(
             "timezone_offset_minutes": offset,
         },
         "filters": {"rule_ids": [str(r) for r in rule_ids] if rule_ids else [], "failure_kind": failure_kind},
+        "unavailable_reasons": unavailable,
         "notes": [
             "失败类型只依据现有 failure_class、事件状态与回执结果推导，未新增运行状态。",
             "「业务条件不匹配」以事件 skipped 计数（未命中任何规则），不产生运行实例。",
             "「前置条件不满足」以运行实例停在 waiting 计数。",
             "rule_count 为 null 表示该失败来源不归属具体规则（事件级/回执级）。",
+            "传入 rule_ids 时，动作回执按 receipt.run_id → run.rule_id 关联并按规则过滤；"
+            "事件级失败（EVENT_SKIPPED / EVENT_DELIVERY_FAILED）因无事件到规则的可靠归属字段，已从规则筛选结果中排除，详见 unavailable_reasons。",
         ],
     }
 

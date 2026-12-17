@@ -368,6 +368,7 @@ type FailurePayload = {
   failure_kind_labels: Record<string, string>;
   window: AnalyticsWindow;
   filters: { rule_ids: string[]; failure_kind: string | null };
+  unavailable_reasons: Array<{ metric: string; reason: string }>;
   notes: string[];
 };
 
@@ -2824,6 +2825,16 @@ export default function GrowthAutomationPanel() {
                     )}
                   </tbody>
                 </table>
+                {(analytics.failures?.unavailable_reasons ?? []).length > 0 && (
+                  <div className="mt-2 rounded bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                    {(analytics.failures?.unavailable_reasons ?? []).map((item) => (
+                      <p key={item.metric}>
+                        <span className="font-semibold">不可计算：</span>
+                        {item.reason}
+                      </p>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* M19-04 任务转化 */}

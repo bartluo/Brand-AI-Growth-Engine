@@ -304,6 +304,37 @@ def make_task(
     return task
 
 
+def make_receipt(
+    db,
+    brand_id: uuid.UUID,
+    run_id: uuid.UUID,
+    *,
+    success: bool = False,
+    action_type: str = "create_task",
+    error_message: str | None = "动作执行被拒绝",
+    created_at: datetime | None = None,
+) -> GrowthAutomationActionReceipt:
+    """落库真实动作回执（失败回执，error_message 非空）。"""
+    receipt = GrowthAutomationActionReceipt(
+        run_id=run_id,
+        brand_id=brand_id,
+        action_type=action_type,
+        action_params={},
+        result={},
+        success=success,
+        error_message=error_message if not success else None,
+        idempotent_key=f"r:{uuid.uuid4().hex}",
+        created_at=created_at or NOW,
+    )
+    db.add(receipt)
+    db.commit()
+    db.refresh(receipt)
+    receipt_id = receipt.id
+    db.expunge(receipt)
+    receipt.id = receipt_id
+    return receipt
+
+
 def window_params(**overrides) -> dict:
     params = {
         "date_from": (DAY - timedelta(days=1)).isoformat(),
@@ -731,6 +762,133 @@ class TestFailures:
         assert body["manual_review"]["manual_review_runs"] == 1
         assert body["manual_review"]["manual_review_events"] == 1
         assert body["manual_review"]["manual_review_total"] == 1
+
+
+# ============================================================
+# P4-M19-R1 失败分析规则筛选准确性
+# ============================================================
+
+
+class TestFailureRuleFilter:
+    def _failures(self, client, brand_id, admin, **params):
+        resp = client.get(
+            f"{API}/failures",
+            params={"brand_id": str(brand_id), **window_params(), **params},
+            headers=admin[0],
+        )
+        assert_status(resp, 200)
+        return resp.json()
+
+    def test_r1_01_no_rule_filter_aggregates_all_receipts(self, client, env, admin):
+        """不传规则筛选时，多个规则的失败回执正常汇总（动作回执按品牌+时间聚合）。"""
+        brand_id = create_brand(env, admin[0], "R1-无规则品牌")
+        with SessionLocal() as db:
+            rule_a = make_rule(db, brand_id)
+            rule_b = make_rule(db, brand_id)
+            run_a = make_run(db, brand_id, rule_a, status="failed", failure_class="business")
+            run_b = make_run(db, brand_id, rule_b, status="failed", failure_class="business")
+            make_receipt(db, brand_id, run_a.id)
+            make_receipt(db, brand_id, run_b.id)
+        body = self._failures(client, brand_id, admin)
+        action_rows = [row for row in body["items"] if row["failure_code"].startswith("ACTION:")]
+        assert len(action_rows) == 1, action_rows
+        assert action_rows[0]["run_count"] == 2
+        assert action_rows[0]["receipt_count"] == 2
+        assert body["unavailable_reasons"] == []
+
+    def test_r1_02_rule_filter_returns_only_rule_a_receipts(self, client, env, admin):
+        """指定规则 A 时，只返回规则 A 的失败回执。"""
+        brand_id = create_brand(env, admin[0], "R1-规则A品牌")
+        with SessionLocal() as db:
+            rule_a = make_rule(db, brand_id)
+            rule_b = make_rule(db, brand_id)
+            run_a = make_run(db, brand_id, rule_a, status="failed", failure_class="business")
+            run_b = make_run(db, brand_id, rule_b, status="failed", failure_class="business")
+            make_receipt(db, brand_id, run_a.id)
+            make_receipt(db, brand_id, run_b.id)
+        body = self._failures(client, brand_id, admin, rule_ids=str(rule_a.id))
+        action_rows = [row for row in body["items"] if row["failure_code"].startswith("ACTION:")]
+        assert len(action_rows) == 1, action_rows
+        assert action_rows[0]["run_count"] == 1
+        assert action_rows[0]["receipt_count"] == 1
+
+    def test_r1_03_rule_filter_excludes_rule_b_receipts(self, client, env, admin):
+        """指定规则 A 时，规则 B 的失败回执不得混入。"""
+        brand_id = create_brand(env, admin[0], "R1-排除B品牌")
+        with SessionLocal() as db:
+            rule_a = make_rule(db, brand_id)
+            rule_b = make_rule(db, brand_id)
+            run_a = make_run(db, brand_id, rule_a, status="failed", failure_class="business")
+            run_b = make_run(db, brand_id, rule_b, status="failed", failure_class="business")
+            make_receipt(db, brand_id, run_a.id)
+            # 规则 B 的失败回执，即使错误信息/动作类型与规则 A 相同也不得混入
+            make_receipt(db, brand_id, run_b.id, action_type="create_task", error_message="动作执行被拒绝")
+        body = self._failures(client, brand_id, admin, rule_ids=str(rule_a.id))
+        action_rows = [row for row in body["items"] if row["failure_code"].startswith("ACTION:")]
+        assert len(action_rows) == 1, action_rows
+        assert action_rows[0]["run_count"] == 1
+        assert action_rows[0]["receipt_count"] == 1
+
+    def test_r1_04_rule_filter_does_not_own_brand_level_events(self, client, env, admin):
+        """指定规则 A 时，品牌级事件失败不得被错误归属为规则 A。"""
+        brand_id = create_brand(env, admin[0], "R1-事件品牌")
+        with SessionLocal() as db:
+            rule_a = make_rule(db, brand_id)
+            make_event(db, brand_id, status="skipped")
+            make_event(db, brand_id, status="failed")
+        body = self._failures(client, brand_id, admin, rule_ids=str(rule_a.id))
+        codes = {row["failure_code"] for row in body["items"]}
+        assert "EVENT_SKIPPED" not in codes
+        assert "EVENT_DELIVERY_FAILED" not in codes
+        # 事件级失败不得以运行实例形式出现在规则 A 名下
+        assert all(row.get("event_count") is None for row in body["items"])
+
+    def test_r1_05_rule_filter_reports_unavailable_reasons(self, client, env, admin):
+        """指定规则筛选时，响应明确说明事件级指标无法可靠归因。"""
+        brand_id = create_brand(env, admin[0], "R1-说明品牌")
+        with SessionLocal() as db:
+            rule_a = make_rule(db, brand_id)
+            make_run(db, brand_id, rule_a, status="failed", failure_class="business")
+        body = self._failures(client, brand_id, admin, rule_ids=str(rule_a.id))
+        reasons = body["unavailable_reasons"]
+        assert reasons, "规则筛选下必须提供 unavailable_reasons"
+        assert any(item["metric"] == "event_level_failures" for item in reasons)
+        assert "规则筛选" in reasons[0]["reason"] or "无法归因" in reasons[0]["reason"]
+        # 过滤规则在响应中如实回显
+        assert body["filters"]["rule_ids"] == [str(rule_a.id)]
+
+    def test_r1_06_cross_brand_no_leakage(self, client, env, admin):
+        """跨品牌回执和运行实例不得泄漏（规则筛选 + 品牌校验）。"""
+        brand_id = create_brand(env, admin[0], "R1-本品牌")
+        other_id = create_brand(env, admin[0], "R1-他品牌")
+        with SessionLocal() as db:
+            rule_a = make_rule(db, brand_id)
+            rule_other = make_rule(db, other_id)
+            run_a = make_run(db, brand_id, rule_a, status="failed", failure_class="business")
+            run_other = make_run(db, other_id, rule_other, status="failed", failure_class="business")
+            make_receipt(db, brand_id, run_a.id)
+            make_receipt(db, other_id, run_other.id)
+        body = self._failures(client, brand_id, admin, rule_ids=str(rule_a.id))
+        action_rows = [row for row in body["items"] if row["failure_code"].startswith("ACTION:")]
+        assert len(action_rows) == 1, action_rows
+        assert action_rows[0]["run_count"] == 1
+        assert action_rows[0]["receipt_count"] == 1
+        # 规则 A 不在其他品牌下，跨品牌运行实例不应计入任何规则
+        assert all(row["run_count"] == 1 for row in action_rows)
+
+    def test_r1_07_rule_filter_keeps_run_level_failures(self, client, env, admin):
+        """规则筛选仍保留属于该规则的运行实例级失败（failure_class / 前置等待）。"""
+        brand_id = create_brand(env, admin[0], "R1-运行级品牌")
+        with SessionLocal() as db:
+            rule_a = make_rule(db, brand_id)
+            make_run(db, brand_id, rule_a, status="failed", failure_class="exhausted")
+            make_run(db, brand_id, rule_a, status="waiting")
+        body = self._failures(client, brand_id, admin, rule_ids=str(rule_a.id))
+        by_code = {row["failure_code"]: row for row in body["items"]}
+        assert by_code["exhausted"]["run_count"] == 1
+        assert by_code["exhausted"]["rule_count"] == 1
+        assert by_code["PRECONDITION_UNSATISFIED"]["run_count"] == 1
+        assert by_code["PRECONDITION_UNSATISFIED"]["rule_count"] == 1
 
 
 # ============================================================

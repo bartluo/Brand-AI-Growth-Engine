@@ -54,6 +54,19 @@ vi.mock("@/lib/api", () => ({
         if (url.includes("failure_kind=action_failed")) {
           return analyticsFailuresPayload({ items: [] });
         }
+        if (url.includes("rule_ids=rule-1")) {
+          return analyticsFailuresPayload({
+            items: [],
+            filters: { rule_ids: ["rule-1"], failure_kind: null },
+            unavailable_reasons: [
+              {
+                metric: "event_level_failures",
+                reason:
+                  "规则筛选下无法计算事件级失败：EVENT_SKIPPED / EVENT_DELIVERY_FAILED 属于品牌级事件，现有数据模型没有事件到规则的可靠归属字段，因此已从规则筛选结果中排除。",
+              },
+            ],
+          });
+        }
         return analyticsFailuresPayload();
       }
       if (/\/analytics\/task-conversion/.test(url)) return analyticsConversionPayload();
@@ -557,6 +570,7 @@ function analyticsFailuresPayload(overrides: Record<string, unknown> = {}) {
     },
     window: ANALYTICS_WINDOW,
     filters: { rule_ids: [], failure_kind: null },
+    unavailable_reasons: [],
     notes: [],
     ...overrides,
   };
@@ -1144,6 +1158,25 @@ describe("P4-M19 自动化运营分析工作台", () => {
       ).toBe(true),
     );
     await waitFor(() => expect(screen.getByText("当前筛选条件下没有可识别的失败记录")).toBeTruthy());
+  });
+
+  it("规则筛选下失败分析明确说明事件级失败无法可靠归因", async () => {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("运营分析"));
+
+    await waitFor(() => expect(screen.getByText("3. 失败原因分析")).toBeTruthy(), { timeout: 3000 });
+    expect(screen.getByRole("button", { name: "应用筛选" })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("分析规则筛选"), { target: { value: "rule-1" } });
+
+    await waitFor(() =>
+      expect(
+        urlCalls("/api/v1/growth-automation/analytics/failures?").some((url) =>
+          url.includes("rule_ids=rule-1"),
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() => expect(screen.getByText(/无法计算事件级失败/)).toBeTruthy());
+    expect(screen.queryByText("EVENT_SKIPPED")).toBeNull();
   });
 
   it("任务转化展示完成率与无法归因任务", async () => {
