@@ -193,14 +193,14 @@ CI Run `50313151148` 实测：`1170 passed, 3 skipped, 61 warnings in 206.96s`�
 | `50311047947` | `c377f11` | ✅ | ✅ | ❌ Vitest 1 failed（SLA 策略标签） |
 | `50313151148` | `2f6cd5e` | ✅ | ✅ | ✅ |
 
-报告提交本身只改文档，其 CI 结果以推送后运行结论为准，不计入功能验证。
+报告提交 `ca7891b7dd46023973d61df3a46ffc3aa9f9cbff` 对应 CI Run **`50315497460`**，三个 Job 同样全部 success（Backend Tests ✅ / Database Migrations ✅ / Frontend Checks ✅）。
 
 ## 13. 未验证事项
 
 - 前端 TypeScript、Vitest、Next.js production build 仅在 CI 验证，本机无 Node/npm 环境，未在本机执行 `npx tsc --noEmit`、Vitest、`npm run build`。
 - 真实环境长期运行（跨天多轮巡检、真实通知投递量）未做压测。
 - 邮件 / Webhook 等外部通道投递未接入，仅站内通知。
-- 报告提交仅文档变更，其对应 CI 运行结论不改变功能验证结论（功能验证以 Run `50313151148` 为准）。
+- 报告提交仅文档变更，其对应 CI Run `50315497460` 三 Job 均 success；功能验证结论以 Run `50313151148` 为准。
 
 ## 14. 阻断问题
 
