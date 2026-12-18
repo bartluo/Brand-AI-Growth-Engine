@@ -824,7 +824,7 @@ describe("P4-M24 治理巡检与预警运营", () => {
     await waitFor(() => expect(screen.getAllByTestId("sla-item").length).toBe(2));
     const sla = screen.getByTestId("alerting-sla");
     expect(within(sla).getAllByText("已超期").length).toBeGreaterThan(0);
-    expect(within(sla).getByText(/剩余 30 分/)).toBeTruthy();
+    expect(within(sla).getByText(/已超期 30 分/)).toBeTruthy();
     expect(within(sla).getByText(/critical=4h/)).toBeTruthy();
   });
 
