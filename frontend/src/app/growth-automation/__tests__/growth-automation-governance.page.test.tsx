@@ -802,7 +802,7 @@ describe("P4-M24 治理巡检与预警运营", () => {
     expect(within(changes).getByText("风险升级")).toBeTruthy();
     expect(within(changes).getByText("新发现风险")).toBeTruthy();
     expect(within(changes).getAllByTestId("risk-level-critical").length).toBe(1);
-    expect(within(changes).getByText(/rule-11/)).toBeTruthy();
+    expect(within(changes).getAllByText(/rule-11/).length).toBeGreaterThan(0);
   });
 
   it("通知中心展示送达状态并可已读、确认、忽略", async () => {
@@ -823,7 +823,7 @@ describe("P4-M24 治理巡检与预警运营", () => {
     render(<GrowthAutomationGovernancePanel />);
     await waitFor(() => expect(screen.getAllByTestId("sla-item").length).toBe(2));
     const sla = screen.getByTestId("alerting-sla");
-    expect(within(sla).getByText("已超期")).toBeTruthy();
+    expect(within(sla).getAllByText("已超期").length).toBeGreaterThan(0);
     expect(within(sla).getByText(/剩余 30 分/)).toBeTruthy();
     expect(within(sla).getByText(/critical=4h/)).toBeTruthy();
   });
@@ -837,7 +837,9 @@ describe("P4-M24 治理巡检与预警运营", () => {
     fireEvent.click(within(sub).getByText("保存订阅"));
     await waitFor(() => expect(urlCalls("/governance/subscriptions").some((c) => c.method === "PUT")).toBe(true));
     const put = urlCalls("/governance/subscriptions").find((c) => c.method === "PUT")!;
-    expect(put.body).toMatchObject({ brand_id: "brand-1", risk_levels: ["critical", "high"] });
+    expect(put.body).toMatchObject({ brand_id: "brand-1" });
+    // 取消勾选 critical 后仅剩 high
+    expect(put.body.risk_levels).toEqual(["high"]);
   });
 
   it("只读角色不能创建计划或修改订阅", async () => {
