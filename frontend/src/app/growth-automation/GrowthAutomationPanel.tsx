@@ -804,6 +804,258 @@ const DIAGNOSIS_TYPE_ORDER = [
   "data_quality",
 ];
 
+// ---- P4-M22 优化建议实施验证与效果复盘 ----
+// 边界：前端只展示后端基于 M17-M20 真实记录计算的复盘快照，并在浏览器里做原始 JSON
+// 展示；不伪造统计结果、不做相关性→因果推断、不提供任何自动修改规则或自动回退入口。
+type OptWindow = {
+  start: string;
+  end: string;
+  timezone_offset_minutes?: number;
+  days?: number;
+};
+
+type ImplementationRow = {
+  id: string;
+  brand_id: string;
+  recommendation_id: string;
+  diagnostic_id: string;
+  rule_id: string;
+  rule_name: string | null;
+  diagnosis_type: string;
+  recommendation_type: string;
+  original_rule_version: number;
+  implemented_rule_version: number;
+  version_changed: boolean;
+  version_evidence: Record<string, unknown>;
+  implementation_status: string;
+  implementation_status_label: string;
+  implemented_by: string;
+  implemented_at: string | null;
+  implementation_note: string;
+  measures: string;
+  implementation_evidence: Record<string, unknown>;
+  review_plan: Record<string, unknown>;
+  observation_days: number;
+  baseline_window: OptWindow;
+  after_window: OptWindow;
+  created_at: string | null;
+  updated_at: string | null;
+};
+
+type ImplementationListPayload = {
+  items: ImplementationRow[];
+  total: number;
+  page: number;
+  page_size: number;
+  status_labels: Record<string, string>;
+  decision_labels: Record<string, string>;
+  comparison_status_labels: Record<string, string>;
+};
+
+type MetricCompare = {
+  before: number | null;
+  after: number | null;
+  delta?: number;
+  direction?: string;
+};
+
+type ComparisonRow = {
+  id: string;
+  brand_id: string;
+  implementation_id: string;
+  recommendation_id: string;
+  diagnostic_id: string;
+  rule_id: string;
+  diagnosis_type: string;
+  original_rule_version: number;
+  implemented_rule_version: number;
+  baseline_window: OptWindow;
+  after_window: OptWindow;
+  metric_definitions: Record<string, Record<string, { unit: string; denominator: string }>>;
+  metrics: Record<string, Record<string, unknown>>;
+  sample_sizes: Record<string, unknown>;
+  data_sufficiency: string;
+  insufficiency_reason: string | null;
+  linked_record_ids: Record<string, unknown>;
+  not_computable_reasons: Record<string, unknown>;
+  comparison_status: string;
+  comparison_status_label: string;
+  conclusion: string;
+  thresholds: Record<string, unknown>;
+  created_by: string;
+  created_at: string | null;
+};
+
+type DecisionRow = {
+  id: string;
+  implementation_id: string;
+  comparison_id: string | null;
+  brand_id: string;
+  from_status: string | null;
+  from_status_label: string | null;
+  to_status: string;
+  to_status_label: string;
+  decision: string;
+  decision_label: string;
+  actor: string;
+  note: string;
+  evidence: Record<string, unknown>;
+  created_at: string | null;
+};
+
+type ImplementationDetail = {
+  implementation: ImplementationRow;
+  recommendation: {
+    id: string;
+    title: string;
+    recommendation_type: string;
+    status: string;
+    problem: string;
+    evidence: Record<string, unknown>;
+    action: string;
+    risk_note: string;
+    rule_version: number;
+  } | null;
+  rule: { id: string; name: string; status: string; current_version: number } | null;
+  comparisons: ComparisonRow[];
+  latest_comparison: ComparisonRow | null;
+  decisions: DecisionRow[];
+  latest_decision: DecisionRow | null;
+  decision_labels: Record<string, string>;
+  status_labels: Record<string, string>;
+  comparison_status_labels: Record<string, string>;
+  allowed_decisions: string[];
+  comparison_statuses: string[];
+};
+
+type ImplementationHistoryPayload = {
+  items: Array<{
+    event_type: string;
+    occurred_at: string | null;
+    actor: string;
+    summary: string;
+    status: string;
+    id?: string;
+  }>;
+  total: number;
+};
+
+type OptimizationState = {
+  implementations: ImplementationListPayload | null;
+  detail: ImplementationDetail | null;
+  history: ImplementationHistoryPayload | null;
+};
+
+const IMPLEMENTATION_STATUS_FILTERS = [
+  { key: "", label: "全部实施状态" },
+  { key: "pending_verification", label: "待核实（缺少可信版本证据）" },
+  { key: "verified", label: "已核实" },
+  { key: "observing", label: "观察中" },
+  { key: "reviewed", label: "已复盘" },
+];
+
+const REVIEW_DECISION_OPTIONS = [
+  { key: "keep", label: "保留当前调整" },
+  { key: "observe", label: "继续观察" },
+  { key: "rollback", label: "人工决定回退（需人工走原流程）" },
+  { key: "reject", label: "不接受本次实施结果" },
+];
+
+const COMPARISON_STATUS_OPTIONS = [
+  { key: "pending_review", label: "等待人工复核" },
+  { key: "improved", label: "指标改善（客观观察）" },
+  { key: "unchanged", label: "无明显变化（客观观察）" },
+  { key: "degraded", label: "指标恶化（客观观察）" },
+  { key: "insufficient_data", label: "数据不足" },
+  { key: "not_computable", label: "不可计算" },
+];
+
+const METRIC_LABELS: Record<string, string> = {
+  run_total: "运行数量",
+  succeeded: "成功数量",
+  failed: "失败数量",
+  cancelled: "取消运行数",
+  completed: "已完成运行数",
+  success_rate: "成功率",
+  failure_rate: "失败率",
+  retry_total: "重试次数",
+  retried_runs: "发生重试的运行数",
+  retry_rate: "重试率",
+  task_total: "可归因任务数量",
+  open: "未完成任务数量",
+  completion_rate: "任务完成率",
+  long_unfinished_count: "长期未完成任务数量",
+  linkage_coverage: "运行关联覆盖率",
+  linked_runs: "有效关联运行数",
+  attributable_conversions: "可归因转化数量",
+  unattributed_conversions: "不可归因转化数量",
+  total_conversions: "转化总数",
+  total_links: "关联记录数",
+  evidence_completeness: "证据完整度",
+};
+
+const DIMENSION_TITLES: Record<string, string> = {
+  execution_reliability: "执行可靠性",
+  task_performance: "任务执行表现",
+  business_linkage: "业务关联表现",
+  data_quality: "数据质量",
+};
+
+function comparisonBadge(status: string | null | undefined): string {
+  switch (status) {
+    case "improved":
+      return "bg-emerald-50 text-emerald-700 border-emerald-200";
+    case "degraded":
+      return "bg-red-50 text-red-700 border-red-200";
+    case "unchanged":
+      return "bg-slate-50 text-slate-600 border-slate-200";
+    case "pending_review":
+      return "bg-amber-50 text-amber-700 border-amber-200";
+    case "insufficient_data":
+      return "bg-slate-100 text-slate-600 border-slate-300";
+    case "not_computable":
+      return "bg-slate-100 text-slate-500 border-dashed border-slate-300";
+    default:
+      return "bg-slate-50 text-slate-500 border-slate-200";
+  }
+}
+
+function implementationBadge(status: string | null | undefined): string {
+  switch (status) {
+    case "verified":
+      return "bg-sky-50 text-sky-700 border-sky-200";
+    case "observing":
+      return "bg-indigo-50 text-indigo-700 border-indigo-200";
+    case "reviewed":
+      return "bg-emerald-50 text-emerald-700 border-emerald-200";
+    case "pending_verification":
+      return "bg-amber-50 text-amber-700 border-amber-200";
+    default:
+      return "bg-slate-100 text-slate-600 border-slate-300";
+  }
+}
+
+function directionText(direction: string | null | undefined): string {
+  switch (direction) {
+    case "improved":
+      return "改善";
+    case "degraded":
+      return "恶化";
+    case "unchanged":
+      return "无明显变化";
+    case "not_computable":
+      return "不可计算";
+    default:
+      return "—";
+  }
+}
+
+function metricValueText(value: number | null | undefined, unit: string | undefined): string {
+  if (value === null || value === undefined) return "不可计算";
+  if (unit === "ratio") return `${(value * 100).toFixed(1)}%`;
+  return String(value);
+}
+
 const DIAGNOSIS_TYPE_TITLES: Record<string, string> = {
   execution_reliability: "执行可靠性",
   task_performance: "任务执行表现",
@@ -1480,6 +1732,254 @@ export default function GrowthAutomationPanel() {
       else setDiagError(errorMessage(err));
     } finally {
       setDiagBusy(false);
+    }
+  }
+
+  // ---- P4-M22 实施验证与效果复盘：只读 M21 建议、人工记录实施、人工复核复盘 ----
+  const [implStatusFilter, setImplStatusFilter] = useState("");
+  const [selectedImplementationId, setSelectedImplementationId] = useState("");
+  const [optimization, setOptimization] = useState<OptimizationState>({
+    implementations: null,
+    detail: null,
+    history: null,
+  });
+  const [optBusy, setOptBusy] = useState(false);
+  const [optMessage, setOptMessage] = useState("");
+  const [optError, setOptError] = useState("");
+  const [optForbidden, setOptForbidden] = useState(false);
+  const [implForm, setImplForm] = useState({
+    recommendation_id: "",
+    rule_id: "",
+    implemented_rule_version: "",
+    implemented_at: "",
+    implementation_note: "",
+    measures: "",
+    observation_days: "7",
+    evidence_text: "",
+  });
+  const [comparisonForm, setComparisonForm] = useState({
+    baseline_window_start: "",
+    baseline_window_end: "",
+    after_window_start: "",
+    after_window_end: "",
+  });
+  const [decisionForm, setDecisionForm] = useState({
+    decision: "keep",
+    target_status: "",
+    comparison_id: "",
+    note: "",
+    evidence_text: "",
+  });
+  const [reviewNoteInput, setReviewNoteInput] = useState("");
+
+  const optQuery = useCallback(
+    (extra: Record<string, string> = {}) => {
+      const query = new URLSearchParams({ brand_id: brandId });
+      Object.entries(extra).forEach(([key, value]) => {
+        if (value) query.set(key, value);
+      });
+      return query.toString();
+    },
+    [brandId],
+  );
+
+  const loadImplementations = useCallback(async () => {
+    if (!brandId) return;
+    setOptBusy(true);
+    setOptError("");
+    setOptForbidden(false);
+    try {
+      const payload = await apiFetch<ImplementationListPayload>(
+        `/api/v1/growth-automation/diagnostics/implementations?${optQuery({
+          status: implStatusFilter,
+          page: "1",
+          page_size: "50",
+        })}`,
+      );
+      setOptimization((prev) => ({ ...prev, implementations: payload }));
+    } catch (err) {
+      if (isForbidden(err)) setOptForbidden(true);
+      else setOptError(errorMessage(err));
+    } finally {
+      setOptBusy(false);
+    }
+  }, [brandId, optQuery, implStatusFilter]);
+
+  useEffect(() => {
+    if (tab !== "diagnostics") return;
+    void loadImplementations();
+  }, [tab, loadImplementations]);
+
+  const loadImplementationDetail = useCallback(async () => {
+    if (!selectedImplementationId) {
+      setOptimization((prev) => ({ ...prev, detail: null, history: null }));
+      return;
+    }
+    setOptBusy(true);
+    setOptError("");
+    try {
+      const [detail, history] = await Promise.all([
+        apiFetch<ImplementationDetail>(
+          `/api/v1/growth-automation/diagnostics/implementations/${selectedImplementationId}`,
+        ),
+        apiFetch<ImplementationHistoryPayload>(
+          `/api/v1/growth-automation/diagnostics/implementations/${selectedImplementationId}/history`,
+        ),
+      ]);
+      setOptimization((prev) => ({ ...prev, detail, history }));
+    } catch (err) {
+      if (isForbidden(err)) setOptForbidden(true);
+      else setOptError(errorMessage(err));
+    } finally {
+      setOptBusy(false);
+    }
+  }, [selectedImplementationId]);
+
+  useEffect(() => {
+    if (tab !== "diagnostics") return;
+    void loadImplementationDetail();
+  }, [tab, loadImplementationDetail]);
+
+  // 记录实施：只写入实施事实与可信版本证据，不修改规则（后端同样硬约束）
+  async function submitImplementation() {
+    const recommendationId = implForm.recommendation_id.trim();
+    if (!recommendationId) {
+      setOptError("请选择已接受建议");
+      return;
+    }
+    const versionText = implForm.implemented_rule_version.trim();
+    if (!/^\d+$/.test(versionText)) {
+      setOptError("实施后规则版本必须为正整数");
+      return;
+    }
+    let evidence: Record<string, unknown> = {};
+    try {
+      evidence = toJsonInput(implForm.evidence_text);
+    } catch (err) {
+      setOptError(errorMessage(err));
+      return;
+    }
+    setOptBusy(true);
+    setOptMessage("");
+    setOptError("");
+    try {
+      const body: Record<string, unknown> = {
+        implemented_rule_version: Number(versionText),
+        implementation_note: implForm.implementation_note.trim(),
+        measures: implForm.measures.trim(),
+        observation_days: Number(implForm.observation_days || "7"),
+        implementation_evidence: evidence,
+      };
+      if (implForm.rule_id.trim()) body.rule_id = implForm.rule_id.trim();
+      if (implForm.implemented_at.trim()) body.implemented_at = new Date(implForm.implemented_at).toISOString();
+      const result = await apiFetch<ImplementationDetail & { created: boolean }>(
+        `/api/v1/growth-automation/diagnostics/recommendations/${recommendationId}/implementations`,
+        { method: "POST", body: JSON.stringify(body) },
+      );
+      setOptMessage(
+        result.created
+          ? "实施记录已创建（系统未修改任何规则，如需调整请人工走规则管理与安全发布流程）。"
+          : "该建议已有实施记录，已返回既有记录（幂等）。",
+      );
+      setSelectedImplementationId(result.implementation.id);
+      await Promise.all([loadImplementations(), loadImplementationDetail()]);
+    } catch (err) {
+      if (isForbidden(err)) setOptForbidden(true);
+      else setOptError(errorMessage(err));
+    } finally {
+      setOptBusy(false);
+    }
+  }
+
+  // 开始观察：仅 verified → observing 的人工推进；待核实实施不允许进入观察
+  async function startReview() {
+    if (!selectedImplementationId) return;
+    setOptBusy(true);
+    setOptMessage("");
+    setOptError("");
+    try {
+      await apiFetch<ImplementationDetail>(
+        `/api/v1/growth-automation/diagnostics/implementations/${selectedImplementationId}/start-review`,
+        { method: "POST", body: JSON.stringify({ note: reviewNoteInput }) },
+      );
+      setOptMessage("已进入观察中；系统不会修改或暂停任何规则。");
+      setReviewNoteInput("");
+      await Promise.all([loadImplementationDetail(), loadImplementations()]);
+    } catch (err) {
+      if (isForbidden(err)) setOptForbidden(true);
+      else setOptError(errorMessage(err));
+    } finally {
+      setOptBusy(false);
+    }
+  }
+
+  // 生成复盘快照：后端只读 M17-M20 真实数据，样本不足返回 insufficient_data
+  async function createComparison() {
+    if (!selectedImplementationId) return;
+    setOptBusy(true);
+    setOptMessage("");
+    setOptError("");
+    try {
+      const body: Record<string, unknown> = {};
+      Object.entries(comparisonForm).forEach(([key, value]) => {
+        if (value) body[key] = new Date(value).toISOString();
+      });
+      const result = await apiFetch<{
+        created: boolean;
+        comparison: ComparisonRow;
+        implementation_status: string;
+        implementation_status_label: string | null;
+      }>(
+        `/api/v1/growth-automation/diagnostics/implementations/${selectedImplementationId}/comparisons`,
+        { method: "POST", body: JSON.stringify(body) },
+      );
+      setOptMessage(
+        result.created
+          ? `复盘快照已生成：${result.comparison.comparison_status_label}（客观观察，不代表因果结论）。`
+          : "该统计窗口已有复盘快照，已返回既有快照（幂等，不覆盖历史）。",
+      );
+      await Promise.all([loadImplementationDetail(), loadImplementations()]);
+    } catch (err) {
+      if (isForbidden(err)) setOptForbidden(true);
+      else setOptError(errorMessage(err));
+    } finally {
+      setOptBusy(false);
+    }
+  }
+
+  // 人工复盘决策：只记录人的决定，系统不执行回退，回退需人工走原流程
+  async function submitDecision() {
+    if (!selectedImplementationId) return;
+    let evidence: Record<string, unknown> = {};
+    try {
+      evidence = toJsonInput(decisionForm.evidence_text);
+    } catch (err) {
+      setOptError(errorMessage(err));
+      return;
+    }
+    setOptBusy(true);
+    setOptMessage("");
+    setOptError("");
+    try {
+      const body: Record<string, unknown> = {
+        decision: decisionForm.decision,
+        note: decisionForm.note.trim(),
+        evidence,
+      };
+      if (decisionForm.comparison_id) body.comparison_id = decisionForm.comparison_id;
+      if (decisionForm.target_status) body.target_status = decisionForm.target_status;
+      await apiFetch<ImplementationDetail>(
+        `/api/v1/growth-automation/diagnostics/implementations/${selectedImplementationId}/reviews`,
+        { method: "POST", body: JSON.stringify(body) },
+      );
+      setOptMessage("人工决策已追加记录；系统未执行任何规则修改或回退。");
+      setDecisionForm((prev) => ({ ...prev, note: "", evidence_text: "", target_status: "" }));
+      await Promise.all([loadImplementationDetail(), loadImplementations()]);
+    } catch (err) {
+      if (isForbidden(err)) setOptForbidden(true);
+      else setOptError(errorMessage(err));
+    } finally {
+      setOptBusy(false);
     }
   }
 
@@ -4313,6 +4813,700 @@ export default function GrowthAutomationPanel() {
               </div>
             </div>
           )}
+
+          {/* P4-M22 实施验证与效果复盘工作台 */}
+          <div className="card space-y-2">
+            <h2 className="text-sm font-semibold">实施验证与效果复盘（人工实施 + 客观观察）</h2>
+            <p className="text-xs text-slate-500">
+              人工接受建议并完成规则调整后，在这里记录实施事实与可信版本证据；系统只读取 M17-M20 真实记录做前后对比，
+              样本不足或口径不一致时返回数据不足 / 不可计算。复盘结论是客观观察，不是因果结论；系统不会自动修改、启用、
+              暂停、发布或回退规则，回退必须由人工走原有规则管理与安全发布流程完成。
+            </p>
+            {optForbidden && <p className="text-xs text-red-600">无权限访问该品牌的实施与复盘数据</p>}
+            {optError && <p className="text-xs text-red-600">{optError}</p>}
+            {optMessage && <p className="text-xs text-emerald-700">{optMessage}</p>}
+
+            {!optForbidden && (
+              <>
+                {/* 已接受建议列表 + 实施记录创建 */}
+                <div className="rounded-lg border border-slate-200 p-3 space-y-2">
+                  <h3 className="text-xs font-semibold">已接受建议（可记录实施）</h3>
+                  {(diagnostics.recommendations?.items ?? []).filter((reco) => reco.status === "accepted")
+                    .length === 0 ? (
+                    <p className="text-[11px] text-slate-500">
+                      暂无已接受建议；请先在上方「优化建议列表」中人工接受建议，再人工完成规则调整后回到这里记录实施。
+                    </p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="min-w-full text-xs">
+                        <thead className="text-left text-slate-500">
+                          <tr>
+                            <th className="py-1 pr-3">建议</th>
+                            <th className="py-1 pr-3">规则</th>
+                            <th className="py-1 pr-3">原始版本</th>
+                            <th className="py-1 pr-3">操作</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(diagnostics.recommendations?.items ?? [])
+                            .filter((reco) => reco.status === "accepted")
+                            .map((reco) => (
+                              <tr key={reco.id} className="border-t border-slate-100">
+                                <td className="py-1.5 pr-3">
+                                  <p className="font-medium">{reco.title}</p>
+                                  <p className="text-[11px] text-slate-500">{reco.action}</p>
+                                </td>
+                                <td className="py-1.5 pr-3">{reco.rule_name ?? reco.rule_id}</td>
+                                <td className="py-1.5 pr-3">v{reco.rule_version}</td>
+                                <td className="py-1.5 pr-3">
+                                  <button
+                                    className="btn-ghost"
+                                    onClick={() => {
+                                      setImplForm((prev) => ({
+                                        ...prev,
+                                        recommendation_id: reco.id,
+                                        rule_id: reco.rule_id,
+                                      }));
+                                      setOptMessage("");
+                                      setOptError("");
+                                    }}
+                                  >
+                                    记录实施
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {implForm.recommendation_id && (
+                    <div className="grid gap-2 md:grid-cols-2 text-xs">
+                      <label className="flex flex-col gap-1">
+                        建议 ID（已选）
+                        <input
+                          className="rounded border border-slate-300 bg-slate-50 px-2 py-1"
+                          value={implForm.recommendation_id}
+                          readOnly
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        实施后规则版本
+                        <input
+                          className="rounded border border-slate-300 px-2 py-1"
+                          placeholder="必须与规则版本记录一致"
+                          value={implForm.implemented_rule_version}
+                          onChange={(e) =>
+                            setImplForm((prev) => ({ ...prev, implemented_rule_version: e.target.value }))
+                          }
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        实施时间
+                        <input
+                          type="datetime-local"
+                          className="rounded border border-slate-300 px-2 py-1"
+                          value={implForm.implemented_at}
+                          onChange={(e) =>
+                            setImplForm((prev) => ({ ...prev, implemented_at: e.target.value }))
+                          }
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        观察天数（默认 7 天）
+                        <input
+                          type="number"
+                          min={1}
+                          className="rounded border border-slate-300 px-2 py-1"
+                          value={implForm.observation_days}
+                          onChange={(e) =>
+                            setImplForm((prev) => ({ ...prev, observation_days: e.target.value }))
+                          }
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 md:col-span-2">
+                        实施说明
+                        <textarea
+                          rows={2}
+                          className="rounded border border-slate-300 px-2 py-1"
+                          placeholder="说明由谁、在何时、通过原有规则管理流程完成了调整"
+                          value={implForm.implementation_note}
+                          onChange={(e) =>
+                            setImplForm((prev) => ({ ...prev, implementation_note: e.target.value }))
+                          }
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 md:col-span-2">
+                        实际采取的措施
+                        <textarea
+                          rows={2}
+                          className="rounded border border-slate-300 px-2 py-1"
+                          placeholder="例如：将失败重试次数从 1 调整为 2"
+                          value={implForm.measures}
+                          onChange={(e) => setImplForm((prev) => ({ ...prev, measures: e.target.value }))}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 md:col-span-2">
+                        实施证据（JSON，可选）
+                        <textarea
+                          rows={2}
+                          className="rounded border border-slate-300 px-2 py-1 font-mono"
+                          placeholder='{"release_history_id": "..."}'
+                          value={implForm.evidence_text}
+                          onChange={(e) =>
+                            setImplForm((prev) => ({ ...prev, evidence_text: e.target.value }))
+                          }
+                        />
+                      </label>
+                      <div className="md:col-span-2 flex flex-wrap gap-2">
+                        <button
+                          className="btn"
+                          disabled={optBusy || !canAdmin}
+                          title={canAdmin ? "需要 content.publish 权限" : "无记录实施权限"}
+                          onClick={() => void submitImplementation()}
+                        >
+                          记录实施（不修改规则）
+                        </button>
+                        <button
+                          className="btn-ghost"
+                          disabled={optBusy}
+                          onClick={() =>
+                            setImplForm({
+                              recommendation_id: "",
+                              rule_id: "",
+                              implemented_rule_version: "",
+                              implemented_at: "",
+                              implementation_note: "",
+                              measures: "",
+                              observation_days: "7",
+                              evidence_text: "",
+                            })
+                          }
+                        >
+                          取消
+                        </button>
+                        {!canAdmin && (
+                          <span className="text-[11px] text-slate-500">当前角色无记录实施权限（需 content.publish）</span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* 实施记录列表 */}
+                <div className="rounded-lg border border-slate-200 p-3 space-y-2">
+                  <div className="flex flex-wrap items-end justify-between gap-2">
+                    <h3 className="text-xs font-semibold">实施记录</h3>
+                    <label className="flex flex-col gap-1 text-[11px]">
+                      实施状态
+                      <select
+                        aria-label="实施状态"
+                        className="rounded border border-slate-300 px-2 py-1"
+                        value={implStatusFilter}
+                        onChange={(e) => setImplStatusFilter(e.target.value)}
+                      >
+                        {IMPLEMENTATION_STATUS_FILTERS.map((item) => (
+                          <option key={item.key} value={item.key}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  {!optimization.implementations || optimization.implementations.items.length === 0 ? (
+                    <EmptyState label="暂无实施记录" hint="接受建议并记录实施后，这里会显示可追溯的实施与复盘记录" />
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="min-w-full text-xs">
+                        <thead className="text-left text-slate-500">
+                          <tr>
+                            <th className="py-1 pr-3">规则</th>
+                            <th className="py-1 pr-3">版本变化</th>
+                            <th className="py-1 pr-3">实施状态</th>
+                            <th className="py-1 pr-3">实施人</th>
+                            <th className="py-1 pr-3">实施时间</th>
+                            <th className="py-1 pr-3">操作</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {optimization.implementations.items.map((row) => (
+                            <tr key={row.id} className="border-t border-slate-100">
+                              <td className="py-1.5 pr-3">{row.rule_name ?? row.rule_id}</td>
+                              <td className="py-1.5 pr-3">
+                                v{row.original_rule_version} → v{row.implemented_rule_version}
+                              </td>
+                              <td className="py-1.5 pr-3">
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 ${implementationBadge(
+                                    row.implementation_status,
+                                  )}`}
+                                >
+                                  {row.implementation_status_label}
+                                </span>
+                              </td>
+                              <td className="py-1.5 pr-3">{row.implemented_by}</td>
+                              <td className="py-1.5 pr-3">{formatDate(row.implemented_at)}</td>
+                              <td className="py-1.5 pr-3">
+                                <button
+                                  className="btn-ghost"
+                                  onClick={() => setSelectedImplementationId(row.id)}
+                                >
+                                  查看实施详情
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* 实施详情 + 复盘 */}
+                {optimization.detail && (
+                  <div className="rounded-lg border border-slate-200 p-3 space-y-3">
+                    <h3 className="text-xs font-semibold">
+                      实施详情：{optimization.detail.implementation.rule_name ?? optimization.detail.implementation.rule_id}
+                    </h3>
+                    <div className="grid gap-2 text-[11px] text-slate-600 md:grid-cols-2">
+                      <p>
+                        <span className="text-slate-500">实施状态：</span>
+                        <span
+                          className={`ml-1 rounded border px-1.5 py-0.5 ${implementationBadge(
+                            optimization.detail.implementation.implementation_status,
+                          )}`}
+                        >
+                          {optimization.detail.implementation.implementation_status_label}
+                        </span>
+                      </p>
+                      <p>
+                        <span className="text-slate-500">诊断类型：</span>
+                        {DIMENSION_TITLES[optimization.detail.implementation.diagnosis_type] ??
+                          optimization.detail.implementation.diagnosis_type}
+                      </p>
+                      <p>
+                        <span className="text-slate-500">规则版本：</span>原始 v
+                        {optimization.detail.implementation.original_rule_version} → 实施后 v
+                        {optimization.detail.implementation.implemented_rule_version}
+                        {optimization.detail.implementation.version_changed ? "" : "（版本未变化）"}
+                      </p>
+                      <p>
+                        <span className="text-slate-500">规则当前版本：</span>
+                        v{optimization.detail.rule?.current_version ?? "—"}
+                      </p>
+                      <p>
+                        <span className="text-slate-500">实施前统计窗口：</span>
+                        {formatDate(optimization.detail.implementation.baseline_window.start)} ~{" "}
+                        {formatDate(optimization.detail.implementation.baseline_window.end)}
+                      </p>
+                      <p>
+                        <span className="text-slate-500">实施后统计窗口：</span>
+                        {formatDate(optimization.detail.implementation.after_window.start)} ~{" "}
+                        {formatDate(optimization.detail.implementation.after_window.end)}（观察{" "}
+                        {optimization.detail.implementation.observation_days} 天）
+                      </p>
+                      <p>
+                        <span className="text-slate-500">实施说明：</span>
+                        {optimization.detail.implementation.implementation_note || "—"}
+                      </p>
+                      <p>
+                        <span className="text-slate-500">实际措施：</span>
+                        {optimization.detail.implementation.measures || "—"}
+                      </p>
+                    </div>
+                    <details>
+                      <summary className="cursor-pointer text-brand">版本变更证据</summary>
+                      <pre className="mt-1 max-h-48 overflow-auto rounded bg-slate-50 p-2 text-[11px]">
+                        {jsonText(optimization.detail.implementation.version_evidence)}
+                      </pre>
+                    </details>
+                    <details>
+                      <summary className="cursor-pointer text-brand">实施证据</summary>
+                      <pre className="mt-1 max-h-48 overflow-auto rounded bg-slate-50 p-2 text-[11px]">
+                        {jsonText(optimization.detail.implementation.implementation_evidence)}
+                      </pre>
+                    </details>
+
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <input
+                        className="rounded border border-slate-300 px-2 py-1"
+                        placeholder="开始观察说明（可选）"
+                        value={reviewNoteInput}
+                        onChange={(e) => setReviewNoteInput(e.target.value)}
+                      />
+                      <button
+                        className="btn-ghost"
+                        disabled={
+                          optBusy ||
+                          !canEdit ||
+                          optimization.detail.implementation.implementation_status !== "verified"
+                        }
+                        title="仅已核实实施可进入观察；待核实实施需先取得可信版本证据"
+                        onClick={() => void startReview()}
+                      >
+                        开始观察
+                      </button>
+                      <button
+                        className="btn"
+                        disabled={
+                          optBusy ||
+                          !canEdit ||
+                          optimization.detail.implementation.implementation_status === "pending_verification"
+                        }
+                        title="后端只读真实记录计算，样本不足会返回数据不足"
+                        onClick={() => void createComparison()}
+                      >
+                        生成复盘快照
+                      </button>
+                      {optimization.detail.implementation.implementation_status === "pending_verification" && (
+                        <span className="text-[11px] text-amber-700">
+                          缺少可信规则版本变更证据，实施状态为待核实，暂不能复盘。
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid gap-2 text-[11px] md:grid-cols-4">
+                      {(
+                        [
+                          ["baseline_window_start", "实施前窗口开始"],
+                          ["baseline_window_end", "实施前窗口结束"],
+                          ["after_window_start", "实施后窗口开始"],
+                          ["after_window_end", "实施后窗口结束"],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <label key={key} className="flex flex-col gap-1">
+                          {label}
+                          <input
+                            type="datetime-local"
+                            className="rounded border border-slate-300 px-2 py-1"
+                            value={comparisonForm[key]}
+                            onChange={(e) =>
+                              setComparisonForm((prev) => ({ ...prev, [key]: e.target.value }))
+                            }
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      窗口留空时使用实施记录中的观察窗口；前后窗口不得重叠，不同规则版本与不同归因模型不会混合统计。
+                    </p>
+
+                    {/* 复盘快照 */}
+                    <h4 className="text-xs font-semibold">效果复盘（客观观察，不代表因果结论）</h4>
+                    {optimization.detail.comparisons.length === 0 ? (
+                      <p className="text-[11px] text-slate-500">
+                        尚未生成复盘快照；观察窗口结束前生成会返回数据不足或不可计算。
+                      </p>
+                    ) : (
+                      <div className="space-y-3">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="rounded border border-slate-200 px-1.5 py-0.5">
+                            最新复盘：{optimization.detail.comparisons.length} 份快照，历史不被覆盖
+                          </span>
+                        </div>
+                        {optimization.detail.comparisons.map((cmp) => (
+                          <div key={cmp.id} className="rounded border border-slate-200 p-2 space-y-2">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <span className={`rounded border px-1.5 py-0.5 ${comparisonBadge(cmp.comparison_status)}`}>
+                                {cmp.comparison_status_label}
+                              </span>
+                              <span className="text-slate-500">
+                                生成于 {formatDate(cmp.created_at)}（{cmp.created_by}）
+                              </span>
+                              <span className="text-slate-500">
+                                数据充分性：{cmp.data_sufficiency}
+                              </span>
+                              <span className="text-slate-500">
+                                v{cmp.original_rule_version} → v{cmp.implemented_rule_version}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600">{cmp.conclusion}</p>
+                            {cmp.insufficiency_reason && (
+                              <p className="text-[11px] text-amber-700">不足原因：{cmp.insufficiency_reason}</p>
+                            )}
+                            {Object.keys(cmp.not_computable_reasons ?? {}).length > 0 && (
+                              <details>
+                                <summary className="cursor-pointer text-[11px] text-brand">不可计算原因</summary>
+                                <pre className="mt-1 max-h-40 overflow-auto rounded bg-slate-50 p-2 text-[11px]">
+                                  {jsonText(cmp.not_computable_reasons)}
+                                </pre>
+                              </details>
+                            )}
+
+                            {DIAGNOSIS_TYPE_ORDER.filter((dim) => dim !== "data_quality").map((dim) => {
+                              const block = cmp.metrics?.[dim] as
+                                | {
+                                    before: Record<string, unknown>;
+                                    after: Record<string, unknown>;
+                                    comparisons: Record<string, MetricCompare | Record<string, MetricCompare>>;
+                                  }
+                                | undefined;
+                              if (!block) return null;
+                              const defs = cmp.metric_definitions?.[dim] ?? {};
+                              const isLinkage = dim === "business_linkage";
+                              return (
+                                <div key={dim} className="space-y-1">
+                                  <p className="text-[11px] font-medium">{DIMENSION_TITLES[dim]}</p>
+                                  {isLinkage ? (
+                                    Object.entries(block.comparisons).map(([model, modelMetrics]) => (
+                                      <div key={model} className="ml-2">
+                                        <p className="text-[11px] text-slate-500">归因模型：{model}（独立统计，不混合）</p>
+                                        <table className="min-w-full text-[11px]">
+                                          <thead className="text-left text-slate-400">
+                                            <tr>
+                                              <th className="py-0.5 pr-2">指标</th>
+                                              <th className="py-0.5 pr-2">实施前</th>
+                                              <th className="py-0.5 pr-2">实施后</th>
+                                              <th className="py-0.5 pr-2">观察</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody>
+                                            {Object.entries(modelMetrics as Record<string, MetricCompare>).map(
+                                              ([metric, item]) => (
+                                                <tr key={metric} className="border-t border-slate-100">
+                                                  <td className="py-0.5 pr-2">{METRIC_LABELS[metric] ?? metric}</td>
+                                                  <td className="py-0.5 pr-2">
+                                                    {metricValueText(item.before, defs[metric]?.unit)}
+                                                  </td>
+                                                  <td className="py-0.5 pr-2">
+                                                    {metricValueText(item.after, defs[metric]?.unit)}
+                                                  </td>
+                                                  <td className="py-0.5 pr-2">{directionText(item.direction)}</td>
+                                                </tr>
+                                              ),
+                                            )}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                    ))
+                                  ) : (
+                                    <table className="min-w-full text-[11px]">
+                                      <thead className="text-left text-slate-400">
+                                        <tr>
+                                          <th className="py-0.5 pr-2">指标</th>
+                                          <th className="py-0.5 pr-2">实施前</th>
+                                          <th className="py-0.5 pr-2">实施后</th>
+                                          <th className="py-0.5 pr-2">观察</th>
+                                          <th className="py-0.5 pr-2">分母</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {Object.entries(block.comparisons as Record<string, MetricCompare>).map(
+                                          ([metric, item]) => (
+                                            <tr key={metric} className="border-t border-slate-100">
+                                              <td className="py-0.5 pr-2">{METRIC_LABELS[metric] ?? metric}</td>
+                                              <td className="py-0.5 pr-2">
+                                                {metricValueText(item.before, defs[metric]?.unit)}
+                                              </td>
+                                              <td className="py-0.5 pr-2">
+                                                {metricValueText(item.after, defs[metric]?.unit)}
+                                              </td>
+                                              <td className="py-0.5 pr-2">{directionText(item.direction)}</td>
+                                              <td className="py-0.5 pr-2 text-slate-400">
+                                                {defs[metric]?.denominator ?? "—"}
+                                              </td>
+                                            </tr>
+                                          ),
+                                        )}
+                                      </tbody>
+                                    </table>
+                                  )}
+                                </div>
+                              );
+                            })}
+
+                            {/* 数据质量 */}
+                            <div className="text-[11px] text-slate-600 space-y-0.5">
+                              <p className="font-medium">数据质量</p>
+                              <p>
+                                样本充分性：实施前{" "}
+                                {String(
+                                  (cmp.metrics?.data_quality as Record<string, Record<string, unknown>>)
+                                    ?.sample_sufficiency?.before,
+                                )}
+                                ，实施后{" "}
+                                {String(
+                                  (cmp.metrics?.data_quality as Record<string, Record<string, unknown>>)
+                                    ?.sample_sufficiency?.after,
+                                )}
+                              </p>
+                              <p>
+                                规则版本一致性：实施前{" "}
+                                {String(
+                                  (cmp.metrics?.data_quality as Record<string, Record<string, unknown>>)
+                                    ?.version_consistency?.before,
+                                )}
+                                ，实施后{" "}
+                                {String(
+                                  (cmp.metrics?.data_quality as Record<string, Record<string, unknown>>)
+                                    ?.version_consistency?.after,
+                                )}
+                              </p>
+                              <p>
+                                统计窗口完整：实施前{" "}
+                                {String(
+                                  (cmp.metrics?.data_quality as Record<string, Record<string, unknown>>)
+                                    ?.window_complete?.before,
+                                )}
+                                ，实施后{" "}
+                                {String(
+                                  (cmp.metrics?.data_quality as Record<string, Record<string, unknown>>)
+                                    ?.window_complete?.after,
+                                )}
+                                ；证据有效：{String(
+                                  (cmp.metrics?.data_quality as Record<string, Record<string, unknown>>)
+                                    ?.evidence_valid?.before,
+                                )}
+                              </p>
+                            </div>
+
+                            <details>
+                              <summary className="cursor-pointer text-[11px] text-brand">样本数量与证据记录 ID</summary>
+                              <pre className="mt-1 max-h-48 overflow-auto rounded bg-slate-50 p-2 text-[11px]">
+                                {jsonText(cmp.sample_sizes)}
+                                {"\n"}
+                                {jsonText(cmp.linked_record_ids)}
+                              </pre>
+                            </details>
+                            <details>
+                              <summary className="cursor-pointer text-[11px] text-brand">指标定义与复盘阈值</summary>
+                              <pre className="mt-1 max-h-48 overflow-auto rounded bg-slate-50 p-2 text-[11px]">
+                                {jsonText(cmp.metric_definitions)}
+                                {"\n"}
+                                {jsonText(cmp.thresholds)}
+                              </pre>
+                            </details>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* 人工复盘决策 */}
+                    <div className="rounded border border-slate-200 p-2 space-y-2">
+                      <h4 className="text-xs font-semibold">人工复盘决策（只记录决定，不执行规则变更）</h4>
+                      {optimization.detail.implementation.implementation_status === "pending_verification" ? (
+                        <p className="text-[11px] text-amber-700">
+                          实施待核实，暂不能提交复盘决策；请先补充可信版本变更证据。
+                        </p>
+                      ) : (
+                        <div className="grid gap-2 text-[11px] md:grid-cols-2">
+                          <label className="flex flex-col gap-1">
+                            决策
+                            <select
+                              aria-label="复盘决策"
+                              className="rounded border border-slate-300 px-2 py-1"
+                              value={decisionForm.decision}
+                              onChange={(e) =>
+                                setDecisionForm((prev) => ({ ...prev, decision: e.target.value }))
+                              }
+                            >
+                              {REVIEW_DECISION_OPTIONS.map((item) => (
+                                <option key={item.key} value={item.key}>
+                                  {item.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="flex flex-col gap-1">
+                            人工确认复盘状态（可选）
+                            <select
+                              aria-label="复盘状态"
+                              className="rounded border border-slate-300 px-2 py-1"
+                              value={decisionForm.target_status}
+                              onChange={(e) =>
+                                setDecisionForm((prev) => ({ ...prev, target_status: e.target.value }))
+                              }
+                            >
+                              <option value="">不调整客观复盘状态</option>
+                              {COMPARISON_STATUS_OPTIONS.map((item) => (
+                                <option key={item.key} value={item.key}>
+                                  {item.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="flex flex-col gap-1">
+                            关联复盘快照（默认最新）
+                            <select
+                              aria-label="关联复盘快照"
+                              className="rounded border border-slate-300 px-2 py-1"
+                              value={decisionForm.comparison_id}
+                              onChange={(e) =>
+                                setDecisionForm((prev) => ({ ...prev, comparison_id: e.target.value }))
+                              }
+                            >
+                              <option value="">最新复盘快照</option>
+                              {optimization.detail.comparisons.map((cmp) => (
+                                <option key={cmp.id} value={cmp.id}>
+                                  {formatDate(cmp.created_at)} · {cmp.comparison_status_label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="flex flex-col gap-1">
+                            决策证据（JSON，可选）
+                            <textarea
+                              rows={1}
+                              className="rounded border border-slate-300 px-2 py-1 font-mono"
+                              value={decisionForm.evidence_text}
+                              onChange={(e) =>
+                                setDecisionForm((prev) => ({ ...prev, evidence_text: e.target.value }))
+                              }
+                            />
+                          </label>
+                          <label className="flex flex-col gap-1 md:col-span-2">
+                            决策说明（至少 5 个字符）
+                            <textarea
+                              rows={2}
+                              className="rounded border border-slate-300 px-2 py-1"
+                              placeholder="说明决策依据；如需回退，请注明将由人工走原有规则管理与安全发布流程"
+                              value={decisionForm.note}
+                              onChange={(e) =>
+                                setDecisionForm((prev) => ({ ...prev, note: e.target.value }))
+                              }
+                            />
+                          </label>
+                          <div className="md:col-span-2 flex flex-wrap items-center gap-2">
+                            <button
+                              className="btn"
+                              disabled={optBusy || !canEdit}
+                              title="需要 content.edit 权限；系统不执行规则修改或回退"
+                              onClick={() => void submitDecision()}
+                            >
+                              提交人工决策
+                            </button>
+                            {!canEdit && (
+                              <span className="text-slate-500">当前角色无复盘决策权限（需 content.edit）</span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 完整历史 */}
+                    <div className="space-y-1">
+                      <h4 className="text-xs font-semibold">完整实施与复盘历史</h4>
+                      {!optimization.history || optimization.history.items.length === 0 ? (
+                        <p className="text-[11px] text-slate-500">暂无历史记录</p>
+                      ) : (
+                        <ul className="space-y-1 text-[11px] text-slate-600">
+                          {optimization.history.items.map((event, index) => (
+                            <li key={`${event.event_type}-${event.id ?? index}`} className="rounded border border-slate-100 p-2">
+                              <span className="font-medium">{event.event_type}</span>
+                              <span className="ml-2 text-slate-400">{event.actor}</span>
+                              <span className="ml-2 text-slate-400">{formatDate(event.occurred_at)}</span>
+                              <p>{event.summary}</p>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         </section>
       )}
 

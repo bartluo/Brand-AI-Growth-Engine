@@ -17,6 +17,12 @@ const state = vi.hoisted(() => ({
   failDiagnostics: false,
   forbidDiagnostics: false,
   reviewed: false,
+  forbidOptimization: false,
+  optimization: null as null | {
+    implementation: Record<string, unknown>;
+    comparisons: Array<Record<string, unknown>>;
+    decisions: Array<Record<string, unknown>>;
+  },
   brands: [{ id: "brand-1", name: "测试品牌" }],
   simulations: null as Array<Record<string, unknown>> | null,
 }));
@@ -57,6 +63,77 @@ vi.mock("@/lib/api", () => ({
       if (state.forbidDiagnostics) throw new Error("403: 无权访问该品牌");
       if (state.failDiagnostics) throw new Error("500: 诊断服务异常");
       if (/\/diagnostics\/overview/.test(url)) return diagnosticsOverviewPayload();
+      if (/\/diagnostics\/implementations/.test(url)) {
+        if (state.forbidOptimization) throw new Error("403: 无权访问该品牌");
+        const current = state.optimization ?? defaultOptimizationState();
+        const impl = current.implementation;
+        if (method === "POST" && /\/implementations\/impl-1\/start-review$/.test(url)) {
+          impl.implementation_status = "observing";
+          impl.implementation_status_label = "观察中";
+          return implementationDetailPayload(current);
+        }
+        if (method === "POST" && /\/implementations\/impl-1\/comparisons$/.test(url)) {
+          const created = current.comparisons.length === 0;
+          if (created) {
+            current.comparisons.push(comparisonPayload());
+            impl.implementation_status = "reviewed";
+            impl.implementation_status_label = "已复盘";
+          }
+          return {
+            created,
+            comparison: current.comparisons[current.comparisons.length - 1],
+            implementation_status: impl.implementation_status,
+            implementation_status_label: impl.implementation_status_label,
+          };
+        }
+        if (method === "POST" && /\/implementations\/impl-1\/reviews$/.test(url)) {
+          const body = options?.body ? JSON.parse(options.body) : {};
+          const latest = current.comparisons[current.comparisons.length - 1];
+          const fromStatus = latest ? (latest.comparison_status as string) : null;
+          if (body.target_status && latest && body.target_status !== fromStatus) {
+            latest.comparison_status = body.target_status;
+            latest.comparison_status_label = comparisonStatusLabel(body.target_status);
+          }
+          current.decisions.unshift({
+            id: `decision-${current.decisions.length + 1}`,
+            implementation_id: "impl-1",
+            comparison_id: latest ? latest.id : null,
+            brand_id: "brand-1",
+            from_status: fromStatus,
+            from_status_label: fromStatus ? comparisonStatusLabel(fromStatus) : null,
+            to_status: latest ? (latest.comparison_status as string) : impl.implementation_status,
+            to_status_label: latest ? comparisonStatusLabel(latest.comparison_status as string) : "—",
+            decision: body.decision,
+            decision_label: body.decision,
+            actor: "user:1",
+            note: body.note,
+            evidence: body.evidence ?? {},
+            created_at: "2026-12-17T03:00:00+00:00",
+          });
+          return implementationDetailPayload(current);
+        }
+        if (/\/implementations\/impl-1\/history$/.test(url)) {
+          return { items: implementationHistoryRows(current), total: 3 };
+        }
+        if (/\/implementations\/impl-1$/.test(url)) {
+          return implementationDetailPayload(current);
+        }
+        if (method === "POST" && /\/recommendations\/reco-1\/implementations$/.test(url)) {
+          return {
+            ...implementationDetailPayload(current),
+            created: true,
+          };
+        }
+        return {
+          items: [impl],
+          total: 1,
+          page: 1,
+          page_size: 50,
+          status_labels: { pending_verification: "待核实", verified: "已核实", observing: "观察中", reviewed: "已复盘" },
+          decision_labels: { keep: "保留", observe: "继续观察", rollback: "回退", reject: "不接受" },
+          comparison_status_labels: {},
+        };
+      }
       if (/\/diagnostics\/recommendations\/reco-1\/review/.test(url)) {
         state.reviewed = true;
         return recommendationDetailPayload({ status: "accepted", status_label: "已接受" });
@@ -899,6 +976,8 @@ beforeEach(() => {
   state.failDiagnostics = false;
   state.forbidDiagnostics = false;
   state.reviewed = false;
+  state.forbidOptimization = false;
+  state.optimization = null;
   state.simulations = null;
   vi.stubGlobal("fetch", vi.fn(async () => makeResponse(200, {})));
   loginAs("brand_manager");
@@ -1108,6 +1187,391 @@ function diagnosticsRecommendationsPayload() {
     action_labels: { accept: "接受" },
   };
 }
+
+const COMPARISON_STATUS_LABELS_M22: Record<string, string> = {
+  pending_review: "等待人工复核",
+  improved: "指标改善（客观观察）",
+  unchanged: "无明显变化（客观观察）",
+  degraded: "指标恶化（客观观察）",
+  insufficient_data: "数据不足（不做好坏结论）",
+  not_computable: "不可计算",
+};
+
+function comparisonStatusLabel(status: string): string {
+  return COMPARISON_STATUS_LABELS_M22[status] ?? status;
+}
+
+function optimizationWindow() {
+  return {
+    start: "2026-12-01T00:00:00+00:00",
+    end: "2026-12-08T00:00:00+00:00",
+    timezone_offset_minutes: 480,
+    days: 7,
+  };
+}
+
+function implementationRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "impl-1",
+    brand_id: "brand-1",
+    recommendation_id: "reco-1",
+    diagnostic_id: "diag-1",
+    rule_id: "rule-1",
+    rule_name: "规则 A",
+    diagnosis_type: "execution_reliability",
+    recommendation_type: "check_failure_reasons",
+    original_rule_version: 1,
+    implemented_rule_version: 2,
+    version_changed: true,
+    version_evidence: { status: "verified", target_version_found: true, reasons: [] },
+    implementation_status: "verified",
+    implementation_status_label: "已核实",
+    implemented_by: "user:1",
+    implemented_at: "2026-12-08T02:00:00+00:00",
+    implementation_note: "已通过规则管理流程把重试次数调整为 2",
+    measures: "将失败重试次数从 1 调整为 2",
+    implementation_evidence: { release_history_id: "release-1" },
+    review_plan: { observation_days: 7 },
+    observation_days: 7,
+    baseline_window: optimizationWindow(),
+    after_window: optimizationWindow(),
+    created_at: "2026-12-08T02:10:00+00:00",
+    updated_at: "2026-12-08T02:10:00+00:00",
+    ...overrides,
+  };
+}
+
+function comparisonPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "cmp-1",
+    brand_id: "brand-1",
+    implementation_id: "impl-1",
+    recommendation_id: "reco-1",
+    diagnostic_id: "diag-1",
+    rule_id: "rule-1",
+    diagnosis_type: "execution_reliability",
+    original_rule_version: 1,
+    implemented_rule_version: 2,
+    baseline_window: optimizationWindow(),
+    after_window: optimizationWindow(),
+    metric_definitions: {
+      execution_reliability: {
+        run_total: { unit: "count", denominator: "无（窗口内该规则版本运行总数）" },
+        success_rate: { unit: "ratio", denominator: "已完成运行（succeeded+failed+cancelled）" },
+        failure_rate: { unit: "ratio", denominator: "已完成运行（succeeded+failed+cancelled）" },
+      },
+      task_performance: {
+        completion_rate: { unit: "ratio", denominator: "已完成任务 + 已取消任务" },
+      },
+      business_linkage: {
+        linkage_coverage: { unit: "ratio", denominator: "窗口内该规则版本运行总数（同 cohort）" },
+        attributable_conversions: { unit: "count", denominator: "无（按 conversion_event_id 去重）" },
+      },
+    },
+    metrics: {
+      execution_reliability: {
+        before: { run_total: 8, succeeded: 4, failed: 4, success_rate: 0.5, failure_rate: 0.5 },
+        after: { run_total: 9, succeeded: 8, failed: 1, success_rate: 0.8889, failure_rate: 0.1111 },
+        comparisons: {
+          run_total: { before: 8, after: 9, delta: 1, direction: "unchanged" },
+          success_rate: { before: 0.5, after: 0.8889, delta: 0.3889, direction: "improved" },
+          failure_rate: { before: 0.5, after: 0.1111, delta: -0.3889, direction: "improved" },
+        },
+      },
+      task_performance: {
+        before: { task_total: 5, completed: 4, cancelled: 1, open: 0, completion_rate: 0.8 },
+        after: { task_total: 9, completed: 8, cancelled: 1, open: 0, completion_rate: 0.8889 },
+        comparisons: {
+          completion_rate: { before: 0.8, after: 0.8889, delta: 0.0889, direction: "improved" },
+        },
+      },
+      business_linkage: {
+        before: { per_model: {}, models: ["last_touch"], run_total: 8 },
+        after: { per_model: {}, models: ["last_touch"], run_total: 9 },
+        comparisons: {
+          last_touch: {
+            linkage_coverage: { before: 0.75, after: 0.8889, delta: 0.1389, direction: "improved" },
+            attributable_conversions: { before: 3, after: 4, delta: 1, direction: "unchanged" },
+          },
+          first_touch: {
+            linkage_coverage: { before: 0.5, after: 0.5556, delta: 0.0556, direction: "unchanged" },
+            attributable_conversions: { before: 2, after: 2, delta: 0, direction: "unchanged" },
+          },
+        },
+      },
+      data_quality: {
+        sample_sufficiency: { before: true, after: true },
+        version_consistency: { before: true, after: true },
+        window_complete: { before: true, after: true },
+        evidence_valid: { before: true, after: true },
+      },
+    },
+    sample_sizes: {
+      execution_reliability: { before_runs: 8, after_runs: 9 },
+    },
+    data_sufficiency: "sufficient",
+    insufficiency_reason: null,
+    linked_record_ids: {
+      before_run_ids: ["run-1", "run-2"],
+      after_run_ids: ["run-9"],
+    },
+    not_computable_reasons: {},
+    comparison_status: "improved",
+    comparison_status_label: "指标改善（客观观察）",
+    conclusion: "客观观察：成功率提升，不代表因果结论。",
+    thresholds: { min_runs: 5 },
+    created_by: "user:1",
+    created_at: "2026-12-16T04:00:00+00:00",
+    ...overrides,
+  };
+}
+
+function decisionPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "decision-1",
+    implementation_id: "impl-1",
+    comparison_id: "cmp-1",
+    brand_id: "brand-1",
+    from_status: "pending_review",
+    from_status_label: "等待人工复核",
+    to_status: "improved",
+    to_status_label: "指标改善（客观观察）",
+    decision: "keep",
+    decision_label: "保留当前调整（人工决定，系统不执行规则变更）",
+    actor: "user:1",
+    note: "确认指标改善，保留调整",
+    evidence: {},
+    created_at: "2026-12-16T05:00:00+00:00",
+    ...overrides,
+  };
+}
+
+function implementationHistoryRows(
+  current: { implementation: Record<string, unknown>; comparisons: Array<Record<string, unknown>>; decisions: Array<Record<string, unknown>> },
+) {
+  return [
+    {
+      event_type: "implementation_created",
+      occurred_at: "2026-12-08T02:10:00+00:00",
+      actor: "user:1",
+      summary: "记录实施：v1 → v2（已核实）",
+      status: current.implementation.implementation_status,
+    },
+    ...current.comparisons.map((cmp) => ({
+      event_type: "comparison_created",
+      occurred_at: cmp.created_at,
+      actor: cmp.created_by,
+      summary: `生成复盘快照（客观观察：${cmp.comparison_status_label}）`,
+      status: cmp.comparison_status,
+      id: cmp.id,
+    })),
+    ...current.decisions.map((d) => ({
+      event_type: "review_decision",
+      occurred_at: d.created_at,
+      actor: d.actor,
+      summary: `人工决策：${d.decision_label}`,
+      status: d.to_status,
+      id: d.id,
+    })),
+  ];
+}
+
+function defaultOptimizationState() {
+  return {
+    implementation: implementationRow(),
+    comparisons: [] as Array<Record<string, unknown>>,
+    decisions: [] as Array<Record<string, unknown>>,
+  };
+}
+
+function implementationDetailPayload(
+  current: { implementation: Record<string, unknown>; comparisons: Array<Record<string, unknown>>; decisions: Array<Record<string, unknown>> },
+) {
+  return {
+    implementation: current.implementation,
+    recommendation: {
+      id: "reco-1",
+      title: "检查失败原因",
+      recommendation_type: "check_failure_reasons",
+      status: "accepted",
+      problem: "窗口内失败率 0.6 高于阈值 0.3。",
+      evidence: { failed_run_ids: ["run-9"] },
+      action: "人工核对失败动作回执。",
+      risk_note: "本建议只描述统计关联，不代表已证明因果关系。",
+      rule_version: 1,
+    },
+    rule: { id: "rule-1", name: "规则 A", status: "active", current_version: 2 },
+    comparisons: current.comparisons,
+    latest_comparison: current.comparisons.length > 0 ? current.comparisons[current.comparisons.length - 1] : null,
+    decisions: current.decisions,
+    latest_decision: current.decisions.length > 0 ? current.decisions[0] : null,
+    decision_labels: { keep: "保留", observe: "继续观察", rollback: "回退", reject: "不接受" },
+    status_labels: { pending_verification: "待核实", verified: "已核实", observing: "观察中", reviewed: "已复盘" },
+    comparison_status_labels: COMPARISON_STATUS_LABELS_M22,
+    allowed_decisions: ["keep", "observe", "rollback", "reject"],
+    comparison_statuses: Object.keys(COMPARISON_STATUS_LABELS_M22),
+  };
+}
+
+describe("P4-M22 优化建议实施验证与效果复盘", () => {
+  async function openDiagnosticsTab() {
+    render(<GrowthAutomationPanel />);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
+    await waitFor(() => expect(screen.getByText("实施验证与效果复盘（人工实施 + 客观观察）")).toBeTruthy());
+  }
+
+  it("已接受建议可记录实施，提交真实接口且不修改规则", async () => {
+    await openDiagnosticsTab();
+    await waitFor(() => expect(screen.getByText("已接受建议（可记录实施）")).toBeTruthy());
+    fireEvent.click(screen.getByText("记录实施"));
+    fireEvent.change(screen.getByPlaceholderText("必须与规则版本记录一致"), { target: { value: "2" } });
+    fireEvent.change(screen.getByPlaceholderText("说明由谁、在何时、通过原有规则管理流程完成了调整"), {
+      target: { value: "已通过规则管理流程完成调整" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("例如：将失败重试次数从 1 调整为 2"), {
+      target: { value: "将失败重试次数从 1 调整为 2" },
+    });
+    fireEvent.click(screen.getByText("记录实施（不修改规则）"));
+    await waitFor(() => expect(urlCalls("/recommendations/reco-1/implementations").length).toBe(1));
+    const call = state.calls.find((item) => item.url.includes("/recommendations/reco-1/implementations"));
+    expect(call?.method).toBe("POST");
+    expect(call?.body).toMatchObject({
+      implemented_rule_version: 2,
+      implementation_note: "已通过规则管理流程完成调整",
+      measures: "将失败重试次数从 1 调整为 2",
+      observation_days: 7,
+    });
+    expect(screen.getByText(/实施记录已创建/)).toBeTruthy();
+    // 不得调用任何规则写接口（记录实施不代表系统修改规则）
+    expect(state.calls.filter((item) => item.method !== "GET" && item.url.includes("/growth-automation/rules"))).toEqual([]);
+  });
+
+  it("未接受建议（只接受列表）不能直接创建实施记录", async () => {
+    await openDiagnosticsTab();
+    await waitFor(() => expect(screen.getByText("已接受建议（可记录实施）")).toBeTruthy());
+    expect(screen.queryByText("记录实施")).toBeNull();
+  });
+
+  it("实施详情展示前后规则版本、观察窗口与证据", async () => {
+    state.optimization = defaultOptimizationState();
+    await openDiagnosticsTab();
+    await waitFor(() => expect(screen.getByText("实施记录")).toBeTruthy());
+    fireEvent.click(screen.getByText("查看实施详情"));
+    await waitFor(() => expect(screen.getByText(/实施详情：规则 A/)).toBeTruthy());
+    expect(screen.getByText(/原始 v1 → 实施后 v2/)).toBeTruthy();
+    expect(screen.getByText("实施前统计窗口：")).toBeTruthy();
+    expect(screen.getByText(/观察 7 天/)).toBeTruthy();
+    expect(screen.getByText("版本变更证据")).toBeTruthy();
+    expect(screen.getByText("实施证据")).toBeTruthy();
+  });
+
+  it("开始观察与生成复盘提交真实接口并展示客观指标对比", async () => {
+    state.optimization = defaultOptimizationState();
+    await openDiagnosticsTab();
+    fireEvent.click(await screen.findByText("查看实施详情"));
+    await waitFor(() => expect(screen.getByText(/实施详情：规则 A/)).toBeTruthy());
+
+    fireEvent.click(screen.getByText("开始观察"));
+    await waitFor(() => expect(urlCalls("/implementations/impl-1/start-review").length).toBe(1));
+    expect(state.calls.find((c) => c.url.includes("/start-review"))?.method).toBe("POST");
+
+    fireEvent.click(screen.getByText("生成复盘快照"));
+    await waitFor(() => expect(urlCalls("/implementations/impl-1/comparisons").length).toBe(1));
+    await waitFor(() => expect(screen.getByText("指标改善（客观观察）")).toBeTruthy());
+    expect(screen.getByText("执行可靠性")).toBeTruthy();
+    expect(screen.getByText("任务执行表现")).toBeTruthy();
+    expect(screen.getByText("业务关联表现")).toBeTruthy();
+    expect(screen.getByText("归因模型：last_touch（独立统计，不混合）")).toBeTruthy();
+    expect(screen.getByText("归因模型：first_touch（独立统计，不混合）")).toBeTruthy();
+    expect(screen.getAllByText("实施前").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("实施后").length).toBeGreaterThan(0);
+  });
+
+  it("样本不足时展示数据不足与不可计算原因，不显示成功结论", async () => {
+    state.optimization = {
+      implementation: implementationRow(),
+      comparisons: [
+        comparisonPayload({
+          comparison_status: "insufficient_data",
+          comparison_status_label: "数据不足（不做好坏结论）",
+          data_sufficiency: "insufficient",
+          insufficiency_reason: "实施后窗口运行数 2 < 5，不做优化成功/失败结论",
+          not_computable_reasons: { sample_size: "实施后窗口运行数 2 < 5" },
+        }),
+      ],
+      decisions: [],
+    };
+    await openDiagnosticsTab();
+    fireEvent.click(await screen.findByText("查看实施详情"));
+    await waitFor(() => expect(screen.getByText(/实施详情：规则 A/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("数据不足（不做好坏结论）")).toBeTruthy());
+    expect(screen.getByText(/实施后窗口运行数 2 < 5，不做优化成功\/失败结论/)).toBeTruthy();
+    expect(screen.getByText("不可计算原因")).toBeTruthy();
+    expect(screen.queryByText(/指标改善/)).toBeNull();
+  });
+
+  it("人工复盘决策提交真实接口并追加历史", async () => {
+    const opt = defaultOptimizationState();
+    opt.comparisons.push(
+      comparisonPayload({ comparison_status: "pending_review", comparison_status_label: "等待人工复核" }),
+    );
+    state.optimization = opt;
+    await openDiagnosticsTab();
+    fireEvent.click(await screen.findByText("查看实施详情"));
+    await waitFor(() => expect(screen.getByText("人工复盘决策（只记录决定，不执行规则变更）")).toBeTruthy());
+    fireEvent.change(screen.getByLabelText("复盘状态"), { target: { value: "improved" } });
+    fireEvent.change(screen.getByPlaceholderText(/说明决策依据/), { target: { value: "确认指标改善，保留调整" } });
+    fireEvent.click(screen.getByText("提交人工决策"));
+    await waitFor(() => expect(urlCalls("/implementations/impl-1/reviews").length).toBe(1));
+    const call = state.calls.find((c) => c.url.includes("/implementations/impl-1/reviews"));
+    expect(call?.body).toMatchObject({ decision: "keep", target_status: "improved", note: "确认指标改善，保留调整" });
+    await waitFor(() => expect(screen.getByText("完整实施与复盘历史")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("review_decision")).toBeTruthy());
+  });
+
+  it("待核实实施不能进入观察，也不能提交复盘决策", async () => {
+    state.optimization = {
+      implementation: implementationRow({
+        implementation_status: "pending_verification",
+        implementation_status_label: "待核实",
+        version_evidence: { status: "pending_verification", reasons: ["规则版本记录中不存在 v2"] },
+      }),
+      comparisons: [],
+      decisions: [],
+    };
+    await openDiagnosticsTab();
+    fireEvent.click(await screen.findByText("查看实施详情"));
+    await waitFor(() => expect(screen.getByText(/缺少可信规则版本变更证据/)).toBeTruthy());
+    expect((screen.getByText("开始观察") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByText("生成复盘快照") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/实施待核实，暂不能提交复盘决策/)).toBeTruthy();
+  });
+
+  it("只读角色不能记录实施或提交复盘决策", async () => {
+    loginAs("viewer");
+    state.optimization = {
+      implementation: implementationRow(),
+      comparisons: [comparisonPayload({ comparison_status: "pending_review", comparison_status_label: "等待人工复核" })],
+      decisions: [],
+    };
+    await openDiagnosticsTab();
+    await waitFor(() => expect(screen.getByText("实施记录")).toBeTruthy());
+    fireEvent.click(await screen.findByText("记录实施"));
+    await waitFor(() => expect(screen.getByText(/当前角色无记录实施权限/)).toBeTruthy());
+    expect((screen.getByText("记录实施（不修改规则）") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByText("查看实施详情"));
+    await waitFor(() => expect(screen.getByText(/实施详情：规则 A/)).toBeTruthy());
+    expect(screen.getByText(/当前角色无复盘决策权限/)).toBeTruthy();
+    expect((screen.getByText("提交人工决策") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByText("开始观察") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("无权限时展示真实无权限提示", async () => {
+    state.forbidOptimization = true;
+    await openDiagnosticsTab();
+    await waitFor(() => expect(screen.getByText("无权限访问该品牌的实施与复盘数据")).toBeTruthy());
+  });
+});
 
 describe("P4-M21 规则效果诊断与优化建议", () => {
   it("诊断总览展示真实统计与结论分布", async () => {

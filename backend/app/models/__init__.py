@@ -108,6 +108,11 @@ from app.models.automation_diagnostics import (
     AutomationDiagnosticRecommendation,
     AutomationDiagnosticRecommendationReview,
 )
+from app.models.automation_optimization import (
+    AutomationOptimizationComparison,
+    AutomationOptimizationImplementation,
+    AutomationOptimizationReviewDecision,
+)
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -160,6 +165,10 @@ __all__ = [
     "AutomationDiagnostic",
     "AutomationDiagnosticRecommendation",
     "AutomationDiagnosticRecommendationReview",
+    # P4-M22 建议实施验证与效果复盘
+    "AutomationOptimizationImplementation",
+    "AutomationOptimizationComparison",
+    "AutomationOptimizationReviewDecision",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",
