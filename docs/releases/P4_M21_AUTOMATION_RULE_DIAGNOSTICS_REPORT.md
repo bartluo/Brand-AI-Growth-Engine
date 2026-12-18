@@ -213,11 +213,19 @@ M21 结果：**28 passed**（本地真实库）。
 
 ## 十一、CI 三 Job
 
-见文末「交付摘要」（Run ID 与每个 Job 状态在 CI 完成后回填；本地结果不得冒充 CI）。
+CI Run：`50240981452`，HEAD `063d7c494d17c36a1574f1428107e2996795a864`，Run 总体 `success`，三个 Job 逐一核实：
+
+| Job | 结果 | 关键输出 |
+| --- | --- | --- |
+| Backend Tests (pytest) | success | `1036 passed, 3 skipped, 61 warnings in 277.18s` |
+| Database Migrations (Alembic + pgvector) | success | 迁移 up / down / 单 head 校验通过 |
+| Frontend Checks (tsc + Vitest + Next build) | success | `Test Files 22 passed (22)`，tsc 与 Next.js production build 均通过 |
+
+过程记录：本次 M21 前端用例在前几轮 CI 中逐步修正（mock 路由前缀抢先匹配、详情接口查询串、审核后状态回填、多实例渲染清理），最终由上述 Run 全绿；以真实 Run ID 为准，未用本地结果冒充 CI。
 
 ## 十二、未验证事项
 
-- 本机无 Node.js 运行时，前端 `tsc --noEmit`、`vitest`、`next build` **无法本地执行**，由 CI `Frontend Checks` Job 验证。
+- 前端 `tsc --noEmit`、`vitest`、`next build` **未在本机执行**（本机无 Node.js），结论以上表 CI `Frontend Checks` 为准。
 - 前端新增 8 个 vitest 用例仅在 CI 中执行，本地 `NOT_VERIFIED`。
 - 大样本（十万级运行记录）下的诊断查询性能 `NOT_VERIFIED`。
 - 阈值默认值基于工程经验，未做过历史数据回测调参 `NOT_VERIFIED`。
@@ -242,4 +250,20 @@ M21 结果：**28 passed**（本地真实库）。
 
 ## 交付摘要
 
-（CI 完成后回填：最终 HEAD、功能提交 SHA、测试数量、CI Run ID、三 Job 结果）
+| 项 | 值 |
+| --- | --- |
+| 授权基线 | `9f7fe9f5e80c39885b199a1458750788893f50b7` |
+| 功能提交 SHA | `c42804c`（feat(P4-M21)） |
+| 功能提交前 HEAD | `c42804c4`（含全部功能代码、迁移、测试、前端与报告） |
+| 验证通过的最终 HEAD | `063d7c494d17c36a1574f1428107e2996795a864` |
+| 提交总数 | 7（1 个功能提交 + 6 个前端测试修正提交，均只改测试/渲染防御，不改业务逻辑） |
+| 新增测试 | 后端 28 项（真实数据库）；前端 8 项 vitest 用例 |
+| 后端全量 | 1039 tests / 1036 passed / 3 skipped / 0 failed（本地）；CI 一致 |
+| 前端全量 | 22 个测试文件全部通过（CI） |
+| CI Run ID | `50240981452` |
+| Backend Tests | success |
+| Database Migrations | success |
+| Frontend Checks | success |
+| 未验证事项 | 大样本诊断查询性能、阈值默认值回测调参 |
+
+> 说明：报告文件随最终提交更新，因此最终 HEAD 会包含本报告的 CI 回填内容；功能代码自 `c42804c` 起未再变更业务逻辑，`7a09a3b`–`063d7c4` 仅调整前端测试与一处渲染可选链防御。
