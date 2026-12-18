@@ -86,10 +86,10 @@
 
 | 项目 | 值 |
 | --- | --- |
-| CI Run ID | `50265402831`（HEAD `c878653`） |
-| Backend Tests (pytest) | success（job 155034058600） |
-| Database Migrations (Alembic + pgvector) | success（job 155034058870） |
-| Frontend Checks (tsc + Vitest + Next build) | success（job 155034059199） |
+| CI Run ID | `50266534814`（最终 HEAD `d6f28f8`）；前置功能验证 Run `50265402831`（HEAD `c878653`）同样三 Job success |
+| Backend Tests (pytest) | success（job 155037882354） |
+| Database Migrations (Alembic + pgvector) | success（job 155037882048） |
+| Frontend Checks (tsc + Vitest + Next build) | success（job 155037882445） |
 
 前序运行 `50261648740`、`50263178654` 因本阶段新增前端用例的 mock 路由与多重匹配断言失败，已修复后重新推送，最终运行三 Job 全部 success。
 
