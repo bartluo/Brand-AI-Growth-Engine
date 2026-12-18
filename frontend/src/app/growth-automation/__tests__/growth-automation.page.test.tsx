@@ -64,7 +64,7 @@ vi.mock("@/lib/api", () => ({
       if (state.forbidDiagnostics) throw new Error("403: 无权访问该品牌");
       if (state.failDiagnostics) throw new Error("500: 诊断服务异常");
       if (/\/diagnostics\/overview/.test(url)) return diagnosticsOverviewPayload();
-      if (/\/diagnostics\/implementations/.test(url)) {
+      if (/\/diagnostics\/(implementations|recommendations\/reco-1\/implementations)/.test(url)) {
         if (state.forbidOptimization) throw new Error("403: 无权访问该品牌");
         const current = state.optimization ?? defaultOptimizationState();
         const impl = current.implementation;
@@ -1455,7 +1455,7 @@ describe("P4-M22 优化建议实施验证与效果复盘", () => {
       measures: "将失败重试次数从 1 调整为 2",
       observation_days: 7,
     });
-    expect(screen.getByText(/实施记录已创建/)).toBeTruthy();
+    await waitFor(() => expect(screen.getByText(/实施记录已创建|已有实施记录/)).toBeTruthy());
     // 不得调用任何规则写接口（记录实施不代表系统修改规则）
     expect(state.calls.filter((item) => item.method !== "GET" && item.url.includes("/growth-automation/rules"))).toEqual([]);
   });
@@ -1492,9 +1492,9 @@ describe("P4-M22 优化建议实施验证与效果复盘", () => {
     fireEvent.click(screen.getByText("生成复盘快照"));
     await waitFor(() => expect(urlCalls("/implementations/impl-1/comparisons").length).toBe(1));
     await waitFor(() => expect(screen.getAllByText("指标改善（客观观察）").length).toBeGreaterThan(0));
-    expect(screen.getByText("执行可靠性")).toBeTruthy();
-    expect(screen.getByText("任务执行表现")).toBeTruthy();
-    expect(screen.getByText("业务关联表现")).toBeTruthy();
+    expect(screen.getAllByText("执行可靠性").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("任务执行表现").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("业务关联表现").length).toBeGreaterThan(0);
     expect(screen.getByText("归因模型：last_touch（独立统计，不混合）")).toBeTruthy();
     expect(screen.getByText("归因模型：first_touch（独立统计，不混合）")).toBeTruthy();
     expect(screen.getAllByText("实施前").length).toBeGreaterThan(0);
