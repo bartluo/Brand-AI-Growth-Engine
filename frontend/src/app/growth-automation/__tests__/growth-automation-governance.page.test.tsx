@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { storeAuth } from "@/lib/auth";
-import GrowthAutomationGovernancePanel from "../GrowthAutomationGovernancePanel";
+import GrowthAutomationGovernancePanel from "../governance/GrowthAutomationGovernancePanel";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
