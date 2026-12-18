@@ -59,7 +59,7 @@ vi.mock("@/lib/api", () => ({
       if (/\/diagnostics\/recommendations\/reco-1\/review/.test(url)) {
         return recommendationDetailPayload({ status: "accepted", status_label: "已接受" });
       }
-      if (/\/diagnostics\/recommendations\/reco-1$/.test(url)) return recommendationDetailPayload();
+      if (/\/diagnostics\/recommendations\/reco-1(\?|$)/.test(url)) return recommendationDetailPayload();
       if (/\/diagnostics\/recommendations/.test(url)) return diagnosticsRecommendationsPayload();
       if (/\/diagnostics\/rules\/rule-1\/diagnose/.test(url)) {
         return { diagnostics_created: 0, diagnostics_skipped_idempotent: 4, recommendations_created: 0 };
@@ -1199,7 +1199,8 @@ describe("P4-M21 规则效果诊断与优化建议", () => {
     state.failDiagnostics = false;
     state.forbidDiagnostics = true;
     render(<GrowthAutomationPanel />);
-    fireEvent.click((await screen.findAllByText("规则诊断与优化建议"))[0]);
+    const tabs = await screen.findAllByText("规则诊断与优化建议");
+    fireEvent.click(tabs[tabs.length - 1]);
     await waitFor(() =>
       expect(screen.getAllByText("无权限访问该品牌的诊断数据").length).toBeGreaterThan(0),
     );
