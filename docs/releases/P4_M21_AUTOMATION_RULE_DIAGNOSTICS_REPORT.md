@@ -260,7 +260,9 @@ CI Run：`50240981452`，HEAD `063d7c494d17c36a1574f1428107e2996795a864`，Run �
 | 新增测试 | 后端 28 项（真实数据库）；前端 8 项 vitest 用例 |
 | 后端全量 | 1039 tests / 1036 passed / 3 skipped / 0 failed（本地）；CI 一致 |
 | 前端全量 | 22 个测试文件全部通过（CI） |
-| CI Run ID | `50240981452` |
+| 最终 HEAD | `9dba8651344ac611a3d46ae48f3dad8bdfd84c94`（已验证）；本报告的 CI 回填以文档提交追加，其后仅新增文档改动，不含代码变更 |
+| 最终 HEAD CI Run | `50242250070`：Backend Tests / Database Migrations / Frontend Checks 均 success |
+| CI Run ID（功能代码验证） | `50240981452` |
 | Backend Tests | success |
 | Database Migrations | success |
 | Frontend Checks | success |
