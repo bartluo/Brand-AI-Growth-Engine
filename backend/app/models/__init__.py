@@ -118,6 +118,13 @@ from app.models.automation_governance import (
     AutomationGovernanceIssueHistory,
     AutomationGovernanceScan,
 )
+from app.models.automation_governance_alerting import (
+    AutomationGovernanceChange,
+    AutomationGovernanceNotification,
+    AutomationGovernanceSchedule,
+    AutomationGovernanceScheduleRun,
+    AutomationGovernanceSubscription,
+)
 
 __all__ = [
     "Brand", "Product", "BrandFact",

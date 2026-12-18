@@ -26,6 +26,7 @@ const ALL_NAV = [
   { href: "/growth-performance", label: "增长表现" },
   { href: "/growth-execution", label: "增长执行" },
   { href: "/growth-automation", label: "执行自动化" },
+  { href: "/growth-automation/governance", label: "规则治理与预警" },
   { href: "/publishing", label: "内容发布" },
   { href: "/authority", label: "权威信源" },
   { href: "/competitors", label: "竞品情报" },
@@ -90,7 +91,17 @@ export default function SideNav() {
       <div className="space-y-1 flex-1">
         {visibleNav.map((item) => {
           const key = item.href.replace(/^\//, "") || "dashboard";
-          const isActive = key === activeKey || (item.href !== "/" && pathname.startsWith(item.href));
+          const isActive =
+            key === activeKey ||
+            (item.href !== "/" &&
+              (pathname === item.href || pathname.startsWith(`${item.href}/`)) &&
+              // 子路由优先匹配更长前缀，避免父级入口同时高亮
+              !ALL_NAV.some(
+                (other) =>
+                  other.href !== item.href &&
+                  other.href.startsWith(`${item.href}/`) &&
+                  pathname.startsWith(other.href),
+              ));
           return (
             <Link
               key={item.href}

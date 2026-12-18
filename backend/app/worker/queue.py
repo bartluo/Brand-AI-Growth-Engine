@@ -1235,6 +1235,45 @@ async def purge_tracking_retention(ctx: dict) -> dict:
     return result
 
 
+async def run_governance_schedules(ctx: dict) -> dict:
+    """P4-M24：治理预警自动巡检——生成到期执行并原子领取后执行。
+
+    巡检只调用 M23 正式治理扫描服务（不复制冲突检测算法），
+    扫描失败不会被当成"没有风险"，重试上限后进入人工处理。
+    """
+    from app.automation_governance.alerting import worker as governance_worker
+
+    db = SessionLocal()
+    try:
+        result = governance_worker.run_due_schedules(db, worker_id="governance-worker")
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - 周期任务失败必须留日志，交由 ARQ 重试
+        db.rollback()
+        logger.exception("governance schedule dispatch failed")
+        return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        db.close()
+    logger.info("governance schedule dispatch: %s", result.get("enqueue"))
+    return result
+
+
+async def recover_stale_governance_runs(ctx: dict) -> dict:
+    """P4-M24：Worker 重启后恢复未完成的治理巡检（租约过期的执行重新排队）。"""
+    from app.automation_governance.alerting import worker as governance_worker
+
+    db = SessionLocal()
+    try:
+        result = governance_worker.recover_stale_runs(db)
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.exception("governance stale run recovery failed")
+        return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        db.close()
+    return result
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
     functions = [
@@ -1250,6 +1289,8 @@ class WorkerSettings:
         purge_tracking_retention,
         dispatch_due_automation_events,
         dispatch_due_automation_runs,
+        run_governance_schedules,
+        recover_stale_governance_runs,
     ]
     # P4-M10：数据库是排期事实来源，Worker 重启后仍可由周期扫描恢复。
     # P4-M12：数据源同步同样以数据库任务记录为准，按到期时间增量补采。
@@ -1262,6 +1303,9 @@ class WorkerSettings:
         cron(sync_due_analytics_connections, hour={3}, minute={20}),
         cron(scan_seo_opportunities, hour={4}, minute={10}),
         cron(purge_tracking_retention, hour={4}, minute={30}),
+        # P4-M24：治理预警自动巡检（每分钟检查到期计划 + 恢复租约过期的执行）
+        cron(run_governance_schedules, second={0, 30}),
+        cron(recover_stale_governance_runs, second=15),
     ]
     max_tries = 3
     job_timeout = 600
