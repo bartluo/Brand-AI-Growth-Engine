@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
   forbidAnalytics: false,
   failDiagnostics: false,
   forbidDiagnostics: false,
+  reviewed: false,
   brands: [{ id: "brand-1", name: "测试品牌" }],
   simulations: null as Array<Record<string, unknown>> | null,
 }));
@@ -57,9 +58,14 @@ vi.mock("@/lib/api", () => ({
       if (state.failDiagnostics) throw new Error("500: 诊断服务异常");
       if (/\/diagnostics\/overview/.test(url)) return diagnosticsOverviewPayload();
       if (/\/diagnostics\/recommendations\/reco-1\/review/.test(url)) {
+        state.reviewed = true;
         return recommendationDetailPayload({ status: "accepted", status_label: "已接受" });
       }
-      if (/\/diagnostics\/recommendations\/reco-1(\?|$)/.test(url)) return recommendationDetailPayload();
+      if (/\/diagnostics\/recommendations\/reco-1(\?|$)/.test(url)) {
+        return state.reviewed
+          ? recommendationDetailPayload({ status: "accepted", status_label: "已接受" })
+          : recommendationDetailPayload();
+      }
       if (/\/diagnostics\/recommendations/.test(url)) return diagnosticsRecommendationsPayload();
       if (/\/diagnostics\/rules\/rule-1\/diagnose/.test(url)) {
         return { diagnostics_created: 0, diagnostics_skipped_idempotent: 4, recommendations_created: 0 };
@@ -892,6 +898,7 @@ beforeEach(() => {
   state.forbidAnalytics = false;
   state.failDiagnostics = false;
   state.forbidDiagnostics = false;
+  state.reviewed = false;
   state.simulations = null;
   vi.stubGlobal("fetch", vi.fn(async () => makeResponse(200, {})));
   loginAs("brand_manager");
@@ -1198,11 +1205,11 @@ describe("P4-M21 规则效果诊断与优化建议", () => {
 
     state.failDiagnostics = false;
     state.forbidDiagnostics = true;
+    cleanup();
     render(<GrowthAutomationPanel />);
-    const tabs = await screen.findAllByText("规则诊断与优化建议");
-    fireEvent.click(tabs[tabs.length - 1]);
+    fireEvent.click(await screen.findByText("规则诊断与优化建议"));
     await waitFor(() =>
-      expect(screen.getAllByText("无权限访问该品牌的诊断数据").length).toBeGreaterThan(0),
+      expect(screen.getByText("无权限访问该品牌的诊断数据")).toBeTruthy(),
     );
   });
 });
