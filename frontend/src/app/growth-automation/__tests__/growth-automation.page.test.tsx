@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
   failDiagnostics: false,
   forbidDiagnostics: false,
   reviewed: false,
+  acceptedRecommendations: false,
   forbidOptimization: false,
   optimization: null as null | {
     implementation: Record<string, unknown>;
@@ -143,7 +144,18 @@ vi.mock("@/lib/api", () => ({
           ? recommendationDetailPayload({ status: "accepted", status_label: "已接受" })
           : recommendationDetailPayload();
       }
-      if (/\/diagnostics\/recommendations/.test(url)) return diagnosticsRecommendationsPayload();
+      if (/\/diagnostics\/recommendations/.test(url)) {
+        return diagnosticsRecommendationsPayload(
+          state.acceptedRecommendations
+            ? {
+                items: [
+                  recommendationRow({ status: "accepted", status_label: "已接受" }),
+                  recommendationRow({ id: "reco-2", title: "扩大运行样本", status: "pending_review" }),
+                ],
+              }
+            : {},
+        );
+      }
       if (/\/diagnostics\/rules\/rule-1\/diagnose/.test(url)) {
         return { diagnostics_created: 0, diagnostics_skipped_idempotent: 4, recommendations_created: 0 };
       }
@@ -976,6 +988,7 @@ beforeEach(() => {
   state.failDiagnostics = false;
   state.forbidDiagnostics = false;
   state.reviewed = false;
+  state.acceptedRecommendations = false;
   state.forbidOptimization = false;
   state.optimization = null;
   state.simulations = null;
@@ -1176,15 +1189,16 @@ function diagnosticsRuleDetailPayload() {
   };
 }
 
-function diagnosticsRecommendationsPayload() {
+function diagnosticsRecommendationsPayload(overrides: Record<string, unknown> = {}) {
   return {
     items: [recommendationRow()],
     total: 1,
     page: 1,
     page_size: 50,
     window: diagnosticsWindow(),
-    status_labels: { pending_review: "待审核" },
+    status_labels: { pending_review: "待审核", accepted: "已接受" },
     action_labels: { accept: "接受" },
+    ...overrides,
   };
 }
 
@@ -1304,8 +1318,7 @@ function comparisonPayload(overrides: Record<string, unknown> = {}) {
         version_consistency: { before: true, after: true },
         window_complete: { before: true, after: true },
         evidence_valid: { before: true, after: true },
-      },
-    },
+      },    },
     sample_sizes: {
       execution_reliability: { before_runs: 8, after_runs: 9 },
     },
@@ -1421,9 +1434,10 @@ describe("P4-M22 优化建议实施验证与效果复盘", () => {
   }
 
   it("已接受建议可记录实施，提交真实接口且不修改规则", async () => {
+    state.acceptedRecommendations = true; // 建议列表中出现已接受建议（accepted）
     await openDiagnosticsTab();
     await waitFor(() => expect(screen.getByText("已接受建议（可记录实施）")).toBeTruthy());
-    fireEvent.click(screen.getByText("记录实施"));
+    fireEvent.click(await screen.findByText("记录实施"));
     fireEvent.change(screen.getByPlaceholderText("必须与规则版本记录一致"), { target: { value: "2" } });
     fireEvent.change(screen.getByPlaceholderText("说明由谁、在何时、通过原有规则管理流程完成了调整"), {
       target: { value: "已通过规则管理流程完成调整" },
@@ -1477,7 +1491,7 @@ describe("P4-M22 优化建议实施验证与效果复盘", () => {
 
     fireEvent.click(screen.getByText("生成复盘快照"));
     await waitFor(() => expect(urlCalls("/implementations/impl-1/comparisons").length).toBe(1));
-    await waitFor(() => expect(screen.getByText("指标改善（客观观察）")).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText("指标改善（客观观察）").length).toBeGreaterThan(0));
     expect(screen.getByText("执行可靠性")).toBeTruthy();
     expect(screen.getByText("任务执行表现")).toBeTruthy();
     expect(screen.getByText("业务关联表现")).toBeTruthy();
@@ -1507,7 +1521,11 @@ describe("P4-M22 优化建议实施验证与效果复盘", () => {
     await waitFor(() => expect(screen.getByText("数据不足（不做好坏结论）")).toBeTruthy());
     expect(screen.getByText(/实施后窗口运行数 2 < 5，不做优化成功\/失败结论/)).toBeTruthy();
     expect(screen.getByText("不可计算原因")).toBeTruthy();
-    expect(screen.queryByText(/指标改善/)).toBeNull();
+    // 结论区域不得出现“指标改善/指标恶化”的客观观察徽标（下拉选项中的文案不计）
+    const badges = screen
+      .queryAllByText(/^指标改善（客观观察）$|^指标恶化（客观观察）$/)
+      .filter((node) => node.tagName !== "OPTION");
+    expect(badges.length).toBe(0);
   });
 
   it("人工复盘决策提交真实接口并追加历史", async () => {
@@ -1549,6 +1567,7 @@ describe("P4-M22 优化建议实施验证与效果复盘", () => {
 
   it("只读角色不能记录实施或提交复盘决策", async () => {
     loginAs("viewer");
+    state.acceptedRecommendations = true;
     state.optimization = {
       implementation: implementationRow(),
       comparisons: [comparisonPayload({ comparison_status: "pending_review", comparison_status_label: "等待人工复核" })],
@@ -1665,7 +1684,7 @@ describe("P4-M21 规则效果诊断与优化建议", () => {
     state.failDiagnostics = true;
     render(<GrowthAutomationPanel />);
     fireEvent.click(await screen.findByText("规则诊断与优化建议"));
-    await waitFor(() => expect(screen.getByText("500: 诊断服务异常")).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText("500: 诊断服务异常").length).toBeGreaterThan(0));
 
     state.failDiagnostics = false;
     state.forbidDiagnostics = true;
