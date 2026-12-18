@@ -8,8 +8,9 @@
 | 分支 | `master` |
 | 授权基线 HEAD | `d58b26c3c27cfad2e802adee8bef7dca7ce451fb`（P4-M22 关闭点） |
 | 基线核对 | 开始前 `git fetch origin`：本地 HEAD 与 `origin/master` 一致，工作区干净，未覆盖任何已有提交 |
-| 最终 HEAD | `642b88a`（详见 §八 提交序列） |
-| CI Run | `50278248200`（三个 Job 全部 success，见 §九） |
+| 最终 HEAD | `d2de120`（详见 §八 提交序列） |
+| CI Run（功能提交） | `50278248200`，HEAD `642b88a`，三个 Job 全部 success |
+| CI Run（最终 HEAD） | `50280214327`，HEAD `d2de120`，三个 Job 全部 success |
 
 ## 二、交付范围
 
@@ -139,7 +140,8 @@ M23 是治理与预警系统，**不是新的自动化执行引擎**。全部检
 | `d3f7f90` | `feat(P4-M23)`: 自动化规则全局治理与冲突预警工作台（后端 + 迁移 + 前端 + 测试） |
 | `f32b396` | `fix(P4-M23)`: 修正治理工作台测试组件导入路径 |
 | `ec2d128` | `test(P4-M23)`: 修正重复文本与计数断言 |
-| `642b88a` | `test(P4-M23)`: 治理问题列表改用异步等待查询，消除竞态（最终 HEAD） |
+| `642b88a` | `test(P4-M23)`: 治理问题列表改用异步等待查询，消除竞态 |
+| `d2de120` | `docs(P4-M23)`: 交付报告（最终 HEAD） |
 
 ## 九、测试与 CI 真实结果
 
@@ -162,6 +164,8 @@ M23 是治理与预警系统，**不是新的自动化执行引擎**。全部检
 | Backend Tests (pytest) | success |
 | Database Migrations (Alembic + pgvector) | success |
 | Frontend Checks (tsc + Vitest + Next build) | success |
+
+CI Run `50280214327`（最终 HEAD `d2de120`，含报告提交）三个 Job 同样全部 success。
 
 ## 十、未验证事项
 
