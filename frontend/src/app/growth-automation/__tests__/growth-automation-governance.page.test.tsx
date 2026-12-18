@@ -837,9 +837,11 @@ describe("P4-M24 治理巡检与预警运营", () => {
     fireEvent.click(within(sub).getByText("保存订阅"));
     await waitFor(() => expect(urlCalls("/governance/subscriptions").some((c) => c.method === "PUT")).toBe(true));
     const put = urlCalls("/governance/subscriptions").find((c) => c.method === "PUT")!;
-    expect(put.body).toMatchObject({ brand_id: "brand-1" });
+    expect(put.body).toBeDefined();
+    const putBody = put.body ?? {};
+    expect(putBody).toMatchObject({ brand_id: "brand-1" });
     // 取消勾选 critical 后仅剩 high
-    expect(put.body.risk_levels).toEqual(["high"]);
+    expect(putBody.risk_levels).toEqual(["high"]);
   });
 
   it("只读角色不能创建计划或修改订阅", async () => {
