@@ -327,6 +327,7 @@ beforeEach(() => {
   state.failConflicts = false;
   state.issueStatus = "open";
   state.taskCreated = false;
+  state.brands = [{ id: "brand-1", name: "测试品牌" }];
   loginAs("super_admin");
 });
 
@@ -399,7 +400,7 @@ describe("P4-M23 自动化规则治理工作台", () => {
   it("选择治理问题展示证据与关联扫描", async () => {
     render(<GrowthAutomationGovernancePanel />);
     await waitFor(() => expect(screen.getByTestId("governance-issues")).toBeTruthy());
-    fireEvent.click(screen.getAllByTestId("issue-item")[0]);
+    fireEvent.click((await screen.findAllByTestId("issue-item"))[0]);
     await waitFor(() => expect(urlCalls("/governance/issues/issue-1").length).toBeGreaterThanOrEqual(1));
     await waitFor(() => expect(urlCalls("/governance/issues/issue-1/history").length).toBeGreaterThanOrEqual(1));
     expect(screen.getByText(/关联治理扫描/)).toBeTruthy();
@@ -410,7 +411,7 @@ describe("P4-M23 自动化规则治理工作台", () => {
   it("提交处置提交决策与说明并刷新历史", async () => {
     render(<GrowthAutomationGovernancePanel />);
     await waitFor(() => expect(screen.getByTestId("governance-issues")).toBeTruthy());
-    fireEvent.click(screen.getAllByTestId("issue-item")[0]);
+    fireEvent.click((await screen.findAllByTestId("issue-item"))[0]);
     await waitFor(() => expect(screen.getByText("人工处置")).toBeTruthy());
     const note = screen.getByPlaceholderText("处理说明（必填）");
     fireEvent.change(note, { target: { value: "已确认可接受风险" } });
@@ -425,7 +426,7 @@ describe("P4-M23 自动化规则治理工作台", () => {
   it("发布角色可创建 M16 整改任务，提交执行计划", async () => {
     render(<GrowthAutomationGovernancePanel />);
     await waitFor(() => expect(screen.getByTestId("governance-issues")).toBeTruthy());
-    fireEvent.click(screen.getAllByTestId("issue-item")[0]);
+    fireEvent.click((await screen.findAllByTestId("issue-item"))[0]);
     await waitFor(() => expect(screen.getByText("创建 M16 整改任务")).toBeTruthy());
     fireEvent.change(screen.getByPlaceholderText("执行计划 ID"), { target: { value: "plan-1" } });
     fireEvent.click(screen.getByText("创建整改任务"));
@@ -440,7 +441,7 @@ describe("P4-M23 自动化规则治理工作台", () => {
     loginAs("viewer");
     render(<GrowthAutomationGovernancePanel />);
     await waitFor(() => expect(screen.getByTestId("governance-issues")).toBeTruthy());
-    fireEvent.click(screen.getAllByTestId("issue-item")[0]);
+    fireEvent.click((await screen.findAllByTestId("issue-item"))[0]);
     await waitFor(() => expect(screen.getByText(/当前角色无处置权限/)).toBeTruthy());
     expect(screen.queryByText("提交处置")).toBeNull();
     expect(screen.queryByText("创建整改任务")).toBeNull();
