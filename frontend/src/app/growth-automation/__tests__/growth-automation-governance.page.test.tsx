@@ -9,7 +9,7 @@ import GrowthAutomationGovernancePanel from "../governance/GrowthAutomationGover
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
 const state = vi.hoisted(() => ({
-  calls: [] as Array<{ url: string; method: string; body?: unknown }>,
+  calls: [] as Array<{ url: string; method: string; body?: Record<string, unknown> }>,
   brands: [{ id: "brand-1", name: "测试品牌" }],
   failConflicts: false,
   issueStatus: "open",
