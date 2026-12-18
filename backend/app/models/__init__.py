@@ -113,6 +113,11 @@ from app.models.automation_optimization import (
     AutomationOptimizationImplementation,
     AutomationOptimizationReviewDecision,
 )
+from app.models.automation_governance import (
+    AutomationGovernanceIssue,
+    AutomationGovernanceIssueHistory,
+    AutomationGovernanceScan,
+)
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -169,6 +174,9 @@ __all__ = [
     "AutomationOptimizationImplementation",
     "AutomationOptimizationComparison",
     "AutomationOptimizationReviewDecision",
+    # P4-M23 自动化规则全局治理与冲突预警
+    "AutomationGovernanceScan", "AutomationGovernanceIssue",
+    "AutomationGovernanceIssueHistory",
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",
