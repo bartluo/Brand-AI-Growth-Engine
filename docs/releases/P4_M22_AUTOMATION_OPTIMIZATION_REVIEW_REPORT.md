@@ -14,7 +14,8 @@
 | 项目 | 值 |
 | --- | --- |
 | 功能提交 SHA | `e6dcf3a1269f82e770aa11996a5b2a2e40ec083d` |
-| 最终 HEAD（推送后） | `e6dcf3a1269f82e770aa11996a5b2a2e40ec083d` |
+| 测试修复提交 SHA | `25c04ee571a0ed669eb8abeb59152db7508b9248`、`c878653d6fe1754112bfe413215624b50b9e08d7` |
+| 最终 HEAD（推送后） | `c878653d6fe1754112bfe413215624b50b9e08d7` |
 
 ## 三、主要交付内容
 
@@ -75,9 +76,9 @@
 | M22 专项测试（真实 PostgreSQL） | 33 项全部通过（0 failed / 0 error / 0 skipped） |
 | M14–M21 回归 | 264 项通过（0 failed / 0 error / 0 skipped） |
 | 后端全量 pytest | 1072 项，0 failed / 0 error / 3 skipped |
-| 前端 Vitest | 待 CI 回填 |
-| 前端 TypeScript（tsc） | 待 CI 回填 |
-| Next.js build | 待 CI 回填 |
+| 前端 Vitest | 22 个测试文件，520 项全部通过（CI Frontend Checks 实际执行） |
+| 前端 TypeScript（tsc） | 通过（CI Frontend Checks） |
+| Next.js build | 通过，`Compiled successfully`（CI Frontend Checks） |
 
 本地无 Node.js/npm，前端 tsc、Vitest 与 Next.js build 由 CI 的 Frontend Checks 作业实际执行。
 
@@ -85,14 +86,16 @@
 
 | 项目 | 值 |
 | --- | --- |
-| CI Run ID | 待回填 |
-| Backend Tests (pytest) | 待回填 |
-| Database Migrations (Alembic + pgvector) | 待回填 |
-| Frontend Checks (tsc + Vitest + Next build) | 待回填 |
+| CI Run ID | `50265402831`（HEAD `c878653`） |
+| Backend Tests (pytest) | success（job 155034058600） |
+| Database Migrations (Alembic + pgvector) | success（job 155034058870） |
+| Frontend Checks (tsc + Vitest + Next build) | success（job 155034059199） |
+
+前序运行 `50261648740`、`50263178654` 因本阶段新增前端用例的 mock 路由与多重匹配断言失败，已修复后重新推送，最终运行三 Job 全部 success。
 
 ## 九、未验证事项
 
-- 本地未运行前端 tsc / Vitest / Next build（本机无 Node.js），仅由 CI 验证。
+- 本地未运行前端 tsc / Vitest / Next build（本机无 Node.js），已由 CI 的 Frontend Checks 实际验证通过。
 - 复盘指标基于测试构造的真实运行/任务/转化记录，未在生产数据规模上验证性能。
 
 ## 十、已知非阻断问题
