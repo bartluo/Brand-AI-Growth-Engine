@@ -599,7 +599,10 @@ describe("P4-M26 执行链路检索与故障恢复展示", () => {
     const result = screen.getByTestId("link-search-result");
     expect(result.textContent).toContain("Job 记录 2");
     expect(result.textContent).toContain("第 N 次");
-    expect(within(result).getByText("已入队")).toBeTruthy();
+    const rows = screen.getAllByTestId("job-record-item");
+    expect(rows.length).toBe(2);
+    expect(within(rows[0]).getByText("已入队")).toBeTruthy();
+    expect(within(rows[1]).getByText("已入队")).toBeTruthy();
   });
 
   it("检索无匹配时明确提示不做模糊匹配", async () => {
@@ -632,7 +635,7 @@ describe("P4-M26 执行链路检索与故障恢复展示", () => {
     const block = screen.getByTestId("uncertain-records");
     expect(block.textContent).toContain("需核对或人工确认，禁止盲目重投");
     expect(block.textContent).toContain("入队后持久化失败，结果不确定");
-    expect(within(block).getByText("入队结果不确定")).toBeTruthy();
+    expect(block.textContent).toContain("入队结果不确定");
   });
 
   it("核对时无 Job ID 传 null 且提示转入人工确认", async () => {

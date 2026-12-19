@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 
 from app.automation_operations import job_records, links, traces, worker
 from app.automation_operations import trace_context as tc
@@ -1727,3 +1727,19 @@ def test_84_m25_operations_endpoints_regression(client, admin, brand):
 def test_85_links_search_requires_brand(client, admin):
     resp = client.get(f"{API}/links/search", headers=admin[0])
     assert resp.status_code in (400, 422)
+
+
+def teardown_module(module) -> None:  # noqa: ARG001 - pytest 钩子签名
+    """清理本模块创建的追踪行与默认品牌，避免残留影响其他测试。"""
+    from app.models.automation_operations import AutomationJobRecord, AutomationTraceContext
+
+    with SessionLocal() as db:
+        # 先断开重试链的自引用，再批量删除，避免 SET NULL 与同语句删除冲突
+        db.execute(
+            update(AutomationJobRecord)
+            .where(AutomationJobRecord.brand_id == BRAND)
+            .values(replaces_job_record_id=None)
+        )
+        db.execute(delete(AutomationJobRecord).where(AutomationJobRecord.brand_id == BRAND))
+        db.execute(delete(AutomationTraceContext).where(AutomationTraceContext.brand_id == BRAND))
+        db.commit()

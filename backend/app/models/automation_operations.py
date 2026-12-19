@@ -178,7 +178,7 @@ class AutomationTraceContext(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     trace_id: Mapped[str] = mapped_column(String(120), nullable=False)
     brand_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="RESTRICT"), nullable=False
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
     )
     correlation_id: Mapped[str | None] = mapped_column(String(120))
     causation_id: Mapped[str | None] = mapped_column(String(120))
@@ -216,7 +216,7 @@ class AutomationJobRecord(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     brand_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="RESTRICT"), nullable=False
+        UUID(as_uuid=True), ForeignKey("brands.id", ondelete="CASCADE"), nullable=False
     )
     trace_id: Mapped[str] = mapped_column(String(120), nullable=False)
     correlation_id: Mapped[str | None] = mapped_column(String(120))

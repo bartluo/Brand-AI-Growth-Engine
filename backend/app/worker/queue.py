@@ -393,8 +393,10 @@ async def _enqueue_with_tracking(
         # ARQ 判定重复任务（同 job_id 已存在）：不制造重复业务动作
         jr.mark_enqueue_uncertain(record_id, "ARQ 返回空 Job：疑似重复入队")
         return None
-    jr.mark_enqueued(record_id, job.job_id)
-    return str(job.job_id)
+    # ARQ 不同版本返回值不一致：Job 对象（取 .job_id）或直接返回 job_id 字符串。
+    arq_job_id = job.job_id if hasattr(job, "job_id") else str(job)
+    jr.mark_enqueued(record_id, arq_job_id)
+    return str(arq_job_id)
 
 
 def _enqueue_definitely_failed(exc: BaseException) -> bool:
@@ -1174,7 +1176,7 @@ async def enqueue_content_schedule(schedule_id: uuid.UUID, brand_id: uuid.UUID, 
         job = await redis.enqueue_job("execute_content_schedule", params)
     finally:
         await redis.aclose()
-    return job.job_id if job else None
+    return (job.job_id if hasattr(job, "job_id") else str(job)) if job else None
 
 
 async def dispatch_due_content_schedules(ctx: dict) -> dict:

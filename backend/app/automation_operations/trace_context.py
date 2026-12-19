@@ -63,6 +63,7 @@ class TraceContext:
         self,
         *,
         causation_id: str | None = None,
+        outbox_event_id: str | None = None,
         business_entity_type: str | None = None,
         business_entity_id: str | None = None,
         idempotency_key: str | None = None,
@@ -71,6 +72,9 @@ class TraceContext:
         return replace(
             self,
             causation_id=causation_id if causation_id is not None else self.causation_id,
+            outbox_event_id=(
+                outbox_event_id if outbox_event_id is not None else self.outbox_event_id
+            ),
             business_entity_type=(
                 business_entity_type if business_entity_type is not None
                 else self.business_entity_type
