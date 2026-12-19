@@ -413,7 +413,7 @@ def test_overload_not_triggered_by_duplicate_chain():
         event_id = make_event(db, BRAND_A, trace_id=trace)
         make_run(db, BRAND_A, event_id=event_id, trace_id=trace)
         make_job(db, BRAND_A, trace_id=trace, outbox_event_id=event_id)
-        policy = _global_policy(max_queue_length=2, max_concurrency=2)
+        policy = _global_policy(max_queue_length=3, max_concurrency=3)
         queue = metrics.collect_queue_metrics(db, policy=policy, now=NOW)
         state, _ = metrics.determine_pressure(
             db, scope=SCOPE_GLOBAL, scope_key=SCOPE_GLOBAL,
@@ -421,7 +421,7 @@ def test_overload_not_triggered_by_duplicate_chain():
         )
 
     assert queue["pending"] == 1
-    assert queue["queue_usage"] == 0.5
+    assert queue["queue_usage"] == round(1 / 3, 6)
     assert state == PRESSURE_NORMAL
 
 

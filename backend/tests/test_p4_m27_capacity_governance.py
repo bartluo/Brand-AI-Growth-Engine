@@ -26,7 +26,13 @@ from app.models import (
     UserBrandPermission,
     UserOrgMember,
 )
-from app.models.automation_operations import JOB_STATE_FAILED, JOB_STATE_SUCCEEDED, AutomationJobRecord, WorkerHeartbeat
+from app.models.automation_operations import (
+    JOB_STATE_ENQUEUED,
+    JOB_STATE_FAILED,
+    JOB_STATE_SUCCEEDED,
+    AutomationJobRecord,
+    WorkerHeartbeat,
+)
 from app.models.capacity_governance import (
     DECISION_ALLOW,
     DECISION_DELAY,
@@ -237,6 +243,35 @@ def make_run(
         )
     db.commit()
     return run.id
+
+
+def make_enqueue_record(
+    db,
+    brand_id: uuid.UUID,
+    *,
+    trace_id: str,
+    state: str = JOB_STATE_ENQUEUED,
+    enqueued_at: datetime | None = None,
+    started_at: datetime | None = None,
+    finished_at: datetime | None = None,
+) -> uuid.UUID:
+    record = AutomationJobRecord(
+        brand_id=brand_id,
+        trace_id=trace_id,
+        outbox_event_id=None,
+        business_entity_type="content",
+        business_entity_id=uuid.uuid4(),
+        job_name="m27_capacity_test_job",
+        enqueue_token=f"m27-{uuid.uuid4().hex}",
+        state=state,
+        attempt_no=1,
+        enqueued_at=enqueued_at,
+        started_at=started_at,
+        finished_at=finished_at,
+    )
+    db.add(record)
+    db.commit()
+    return record.id
 
 
 def make_worker(
@@ -454,7 +489,11 @@ def test_queue_metrics_oldest_pending_wait_uses_real_created_at():
 
 def test_queue_metrics_enqueue_rate_window():
     with SessionLocal() as db:
+        trace_id = f"m27-enqueue-{uuid.uuid4().hex}"
         make_run(db, BRAND_A, created_at=NOW - timedelta(seconds=10))
+        make_enqueue_record(
+            db, BRAND_A, trace_id=trace_id, enqueued_at=NOW - timedelta(seconds=10)
+        )
         policy = policies.get_effective_policy(db, scope=SCOPE_GLOBAL)
         result = metrics.collect_queue_metrics(db, policy=policy, now=NOW)
         assert result["enqueue_rate_per_minute"] >= 1
@@ -469,6 +508,14 @@ def test_queue_metrics_consume_rate_from_history():
             .values(finished_at=NOW)
         )
         db.commit()
+        make_enqueue_record(
+            db,
+            BRAND_A,
+            trace_id=f"m27-consume-{uuid.uuid4().hex}",
+            state=JOB_STATE_SUCCEEDED,
+            started_at=NOW - timedelta(minutes=1),
+            finished_at=NOW,
+        )
         policy = policies.get_effective_policy(db, scope=SCOPE_GLOBAL)
         result = metrics.collect_queue_metrics(db, policy=policy, now=NOW)
         assert result["consume_rate_per_minute"] >= 1
