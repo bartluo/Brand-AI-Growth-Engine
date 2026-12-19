@@ -255,6 +255,15 @@ def collect_brand_metrics(
             round((now - oldest).total_seconds(), 3) if oldest is not None else 0.0
         ),
         "throughput_per_minute": throughput,
+        "enqueue_rate_per_minute": _count(
+            db,
+            select(func.count())
+            .select_from(GrowthAutomationEvent)
+            .where(
+                GrowthAutomationEvent.brand_id == brand_id,
+                GrowthAutomationEvent.created_at >= window,
+            ),
+        ),
         "failure_ratio": _safe_ratio(failed, total),
         "priority": int(policy.get("priority", 100)),
         "at_capacity": bool(running >= max_concurrency or pending >= max_pending),

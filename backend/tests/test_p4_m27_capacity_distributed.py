@@ -24,6 +24,7 @@ from app.db.session import SessionLocal, get_db
 from app.main import app
 from app.models import (
     Brand,
+    GrowthAutomationEvent,
     GrowthAutomationRule,
     GrowthAutomationRuleVersion,
     GrowthAutomationRun,
@@ -145,6 +146,8 @@ def _ensure_brands():
 def _isolate():
     _ensure_brands()
     with SessionLocal() as db:
+        db.execute(delete(GrowthAutomationEvent))
+        db.execute(delete(AutomationJobRecord))
         db.execute(delete(GrowthAutomationPause))
         db.execute(delete(AutomationSchedulingDecision))
         db.execute(delete(AutomationCapacityEvent))
@@ -264,6 +267,10 @@ def test_two_workers_governed_claim_no_duplicates(tmp_path):
     with SessionLocal() as db:
         for _ in range(20):
             make_run(db, BRAND_A)
+        set_policy(
+            db, scope=SCOPE_BRAND, scope_key=str(BRAND_A), brand_id=BRAND_A,
+            config={"max_concurrency": 100},
+        )
     results = _spawn_claimers(tmp_path, 2)
     claimed = [uuid.UUID(c) for result in results for c in result["claimed"]]
     assert len(claimed) == len(set(claimed)), "多进程领取出现重复任务"
@@ -290,11 +297,12 @@ def test_single_brand_backlog_does_not_block_others(tmp_path):
     with SessionLocal() as db:
         for _ in range(40):
             make_run(db, BRAND_A)
+        make_run(db, BRAND_A, status="running", lease_expires_at=NOW + timedelta(hours=1))
         for _ in range(6):
             make_run(db, BRAND_B)
         set_policy(
             db, scope=SCOPE_BRAND, scope_key=str(BRAND_A), brand_id=BRAND_A,
-            config={"max_concurrency": 0, "max_pending": 100},
+            config={"max_concurrency": 1, "max_pending": 100},
         )
     results = _spawn_claimers(tmp_path, 2)
     claimed = [uuid.UUID(c) for r in results for c in r["claimed"]]
@@ -610,7 +618,7 @@ def test_rbac_brand_isolation_capacity_api():
             ).scalars().first()
             db.add(
                 UserBrandPermission(
-                    user_id=user_id, brand_id=BRAND_A, role_code="owner"
+                    user_id=user_id, brand_id=BRAND_A, role_code="brand_manager"
                 )
             )
             db.commit()

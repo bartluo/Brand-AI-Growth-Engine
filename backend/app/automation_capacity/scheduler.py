@@ -13,7 +13,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.automation_capacity.metrics import (
@@ -133,7 +133,7 @@ def check_enqueue_capacity(
         return CapacityDecision(DECISION_REJECT, reason, brand_policy.version, metrics=brand_metrics)
 
     max_rate = int(brand_policy.get("max_enqueue_rate_per_minute", 30))
-    enqueued = int(queue_metrics["enqueue_rate_per_minute"])
+    enqueued = int(brand_metrics["enqueue_rate_per_minute"])
     if enqueued >= max_rate:
         reason = f"{reason_prefix}: 入队速率 {enqueued}/min 达到品牌上限 {max_rate}/min"
         if allow_delay:
@@ -300,9 +300,22 @@ def governed_claim_runs(
         for brand_id, count in allocations.items():
             if count <= 0:
                 continue
+            # 事务级 advisory lock 跨进程串行化「统计 running + 领取」，
+            # 避免多个 Worker 按同一份旧 running 数量并发超额领取。
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"),
+                {"key": int.from_bytes(brand_id.bytes[:8], "big", signed=False)},
+            )
+            policy = get_effective_policy(db, scope=SCOPE_BRAND, scope_key=str(brand_id))
+            brand_metrics = collect_brand_metrics(db, brand_id=brand_id, policy=policy)
+            available = max(
+                0, int(policy.get("max_concurrency", 10)) - int(brand_metrics["running"])
+            )
+            count = min(count, available)
+            if count <= 0:
+                continue
             ids = claim(limit=count, allowed_brand_ids={brand_id})
             claimed.extend(ids)
-            policy = get_effective_policy(db, scope=SCOPE_BRAND, scope_key=str(brand_id))
             for run_id in ids:
                 record_decision(
                     db, brand_id=brand_id, entity_type="automation_run", entity_id=run_id,
