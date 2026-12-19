@@ -125,6 +125,7 @@ from app.models.automation_governance_alerting import (
     AutomationGovernanceScheduleRun,
     AutomationGovernanceSubscription,
 )
+from app.models.automation_operations import AutomationRecoveryAction, WorkerHeartbeat
 
 __all__ = [
     "Brand", "Product", "BrandFact",

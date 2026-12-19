@@ -27,6 +27,7 @@ const ALL_NAV = [
   { href: "/growth-execution", label: "增长执行" },
   { href: "/growth-automation", label: "执行自动化" },
   { href: "/growth-automation/governance", label: "规则治理与预警" },
+  { href: "/growth-automation/operations", label: "执行运维工作台" },
   { href: "/publishing", label: "内容发布" },
   { href: "/authority", label: "权威信源" },
   { href: "/competitors", label: "竞品情报" },

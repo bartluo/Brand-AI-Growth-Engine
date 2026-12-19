@@ -1274,6 +1274,31 @@ async def recover_stale_governance_runs(ctx: dict) -> dict:
     return result
 
 
+# P4-M25：Worker 生命周期钩子（延迟导入，避免循环依赖；观测失败不阻断 Worker）
+async def _m25_on_startup(ctx: dict) -> None:
+    from app.automation_operations import worker as operations_worker
+
+    await operations_worker.on_worker_startup(ctx)
+
+
+async def _m25_on_shutdown(ctx: dict) -> None:
+    from app.automation_operations import worker as operations_worker
+
+    await operations_worker.on_worker_shutdown(ctx)
+
+
+async def _m25_after_job_end(ctx: dict) -> None:
+    from app.automation_operations import worker as operations_worker
+
+    await operations_worker.record_job_outcome(ctx)
+
+
+async def _m25_heartbeat_tick(ctx: dict) -> dict:
+    from app.automation_operations import worker as operations_worker
+
+    return await operations_worker.heartbeat_tick(ctx)
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
     functions = [
@@ -1291,6 +1316,7 @@ class WorkerSettings:
         dispatch_due_automation_runs,
         run_governance_schedules,
         recover_stale_governance_runs,
+        _m25_heartbeat_tick,
     ]
     # P4-M10：数据库是排期事实来源，Worker 重启后仍可由周期扫描恢复。
     # P4-M12：数据源同步同样以数据库任务记录为准，按到期时间增量补采。
@@ -1306,7 +1332,13 @@ class WorkerSettings:
         # P4-M24：治理预警自动巡检（每分钟检查到期计划 + 恢复租约过期的执行）
         cron(run_governance_schedules, second={0, 30}),
         cron(recover_stale_governance_runs, second=15),
+        # P4-M25：Worker 心跳（每 15 秒刷新本实例，服务端时间判定在线/失联）
+        cron(_m25_heartbeat_tick, second={0, 15, 30, 45}),
     ]
     max_tries = 3
     job_timeout = 600
     retry_jobs = True
+    # P4-M25：Worker 运行状态观测（启动登记新实例 / 关闭标记停止 / 任务结果计数）
+    on_startup = _m25_on_startup
+    on_shutdown = _m25_on_shutdown
+    after_job_end = _m25_after_job_end
