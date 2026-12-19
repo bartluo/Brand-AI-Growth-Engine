@@ -746,7 +746,10 @@ def review_experiment(
         actor=actor,
         create_growth_decision=create_decision_flag,
         growth_decision_id=growth_decision_id,
-        payload={"result_version": snapshot.version, "growth_decision_id": growth_decision_id},
+        payload={
+            "result_version": snapshot.version,
+            "growth_decision_id": str(growth_decision_id) if growth_decision_id else None,
+        },
     )
     db.add(review)
 
@@ -761,7 +764,10 @@ def review_experiment(
         db, experiment, action="reviewed", actor=actor,
         to_status=experiment.status,
         note=f"人工复核：{decision}",
-        payload={"result_version": snapshot.version, "growth_decision_id": growth_decision_id},
+        payload={
+            "result_version": snapshot.version,
+            "growth_decision_id": str(growth_decision_id) if growth_decision_id else None,
+        },
     )
     db.flush()
     url = f"/growth-performance?decision_id={growth_decision_id}" if growth_decision_id else None

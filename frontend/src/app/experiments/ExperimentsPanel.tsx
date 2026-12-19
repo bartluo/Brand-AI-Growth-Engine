@@ -453,7 +453,8 @@ export default function ExperimentsPanel() {
     }
   }, [canWrite, handleApiError, loadDetail, reviewForm, selectedId]);
 
-  const activeExperiment = experiments.find((item) => item.id === selectedId) || detail;
+  // 详情优先：列表行不含变体/版本等细节，选择详情而非列表行，避免变体表与分配表单拿不到数据
+  const activeExperiment = detail ?? experiments.find((item) => item.id === selectedId);
   const decisionId = reviewResult?.growth_decision_id || reviewResult?.decision_id;
   const decisionHref = reviewResult?.growth_decision_url || (decisionId ? `/growth-performance?decision_id=${encodeURIComponent(decisionId)}` : "/growth-performance");
 
@@ -552,7 +553,7 @@ export default function ExperimentsPanel() {
               <input aria-label="护栏指标" className="border rounded w-full p-2 mt-1" value={createForm.guardrail_metrics} onChange={(e) => setCreateForm({ ...createForm, guardrail_metrics: e.target.value })} />
             </label>
           </div>
-          <button type="submit" className="bg-blue-600 text-white px-3 py-2 rounded text-sm" data-testid="experiment-create-submit">保存实验</button>
+          <button type="button" onClick={() => void submitCreate()} className="bg-blue-600 text-white px-3 py-2 rounded text-sm" data-testid="experiment-create-submit">保存实验</button>
         </form>
       )}
 
@@ -687,7 +688,7 @@ export default function ExperimentsPanel() {
                         <input aria-label="编辑护栏指标" className="border rounded w-full p-2 mt-1" value={editForm.guardrail_metrics} onChange={(e) => setEditForm({ ...editForm, guardrail_metrics: e.target.value })} />
                       </label>
                     </div>
-                    <button type="submit" className="bg-blue-600 text-white px-3 py-2 rounded text-sm" data-testid="experiment-edit-submit">保存修改</button>
+                    <button type="button" onClick={() => void submitEdit()} className="bg-blue-600 text-white px-3 py-2 rounded text-sm" data-testid="experiment-edit-submit">保存修改</button>
                   </form>
                 )}
               </div>

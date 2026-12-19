@@ -432,9 +432,16 @@ def test_variant_weight_total_validation(client, admin):
     )
     assert_status(resp, 422)
     assert error_code(resp) == "INVALID_TRAFFIC_WEIGHTS"
-    # 修改后总和为 0 被拒绝
-    api_add_variant(client, auth, experiment["id"], "对照组", is_control=True, weight=50)
+    # 修改后总和为 0 被拒绝：先把对照组降到 0（剩余 50，合法），
+    # 再把实验组降到 0（总和为 0，非法）
+    control = api_add_variant(client, auth, experiment["id"], "对照组", is_control=True, weight=50)
     treatment = api_add_variant(client, auth, experiment["id"], "实验组", is_control=False, weight=50)
+    resp = client.put(
+        f"/api/v1/experiments/{experiment['id']}/variants/{control['id']}",
+        headers=auth,
+        json={"traffic_weight": 0},
+    )
+    assert_status(resp, 200)
     resp = client.put(
         f"/api/v1/experiments/{experiment['id']}/variants/{treatment['id']}",
         headers=auth,
