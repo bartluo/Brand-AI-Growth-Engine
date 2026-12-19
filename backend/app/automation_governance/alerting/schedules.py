@@ -392,6 +392,13 @@ def create_run(
         )
         if pending:
             _raise(409, "SCHEDULE_RUN_IN_PROGRESS", "该巡检计划已有待执行或执行中的巡检")
+    # P4-M26：巡检运行建立独立根上下文（一个巡检触发一条可追踪链路）
+    from app.automation_operations import trace_context as _tc
+
+    _ctx = _tc.new_root_context(
+        business_entity_type="governance_schedule_run",
+        business_entity_id=uuid.uuid4(),
+    )
     run = AutomationGovernanceScheduleRun(
         schedule_id=schedule.id,
         brand_id=schedule.brand_id,
@@ -401,11 +408,22 @@ def create_run(
         trigger=trigger,
         status="pending",
         requested_by=requested_by,
+        trace_id=_ctx.trace_id,
     )
     db.add(run)
     try:
         with db.begin_nested():
             db.flush()
+            _tc.persist_context(
+                db,
+                _ctx.derive(
+                    business_entity_type="governance_schedule_run",
+                    business_entity_id=str(run.id),
+                ),
+                brand_id=schedule.brand_id,
+                root_kind=_tc.ROOT_KIND_MANUAL,
+                root_reason=f"governance schedule run ({trigger})",
+            )
     except IntegrityError:
         again = db.scalar(
             select(AutomationGovernanceScheduleRun).where(

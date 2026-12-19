@@ -93,6 +93,8 @@ def _ensure_run(
         planned_action=dict(rule.action_params or {}),
         idempotent_key=idempotent_key,
         retry_count=0,
+        # P4-M26：运行实例承接事件建立的 trace_id（历史事件为 NULL → 保持 NULL）
+        trace_id=getattr(event, "trace_id", None),
     )
     db.add(run)
     db.flush()
@@ -105,7 +107,11 @@ def _ensure_run(
             to_status="pending",
             actor="system",
             note="事件触发创建运行实例",
-            payload={"event_id": str(event.id), "rule_version": rule.current_version},
+            payload={
+                "event_id": str(event.id),
+                "rule_version": rule.current_version,
+                "trace_id": getattr(event, "trace_id", None),
+            },
         )
     )
     return run

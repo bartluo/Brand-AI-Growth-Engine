@@ -17,6 +17,16 @@ const state = vi.hoisted(() => ({
   traceLinked: true,
   retried: false,
   resolved: "",
+  linkRows: 1,
+  uncertainRows: 0,
+  reconcileNeedsManual: false,
+  reconciledState: "enqueued",
+  confirmedState: "enqueued",
+  traceFlags: { historical_incomplete: false, uncertain: false },
+  traceFailures: [] as Array<{ kind: string; id: string; reason: string | null }>,
+  traceUnlinkedNodes: [] as Array<{ kind: string; id: string | null; reason: string }>,
+  traceRetryTimeline: [] as Array<Record<string, unknown>>,
+  traceRecoveryActions: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -59,6 +69,26 @@ vi.mock("@/lib/api", () => ({
       return { items: failureRows(), total: 2, permissions: { can_retry: state.canRetry, can_view: true } };
     }
     if (url.includes("/operations/traces/")) return tracePayload();
+    if (url.includes("/operations/links/search")) return linkSearchPayload();
+    if (/\/operations\/job-records\/[^/]+\/reconcile$/.test(url)) {
+      const body = options?.body ? JSON.parse(options.body) : {};
+      if (state.reconcileNeedsManual) {
+        return {
+          result: "needs_manual_confirmation",
+          requires_manual_confirmation: true,
+          state: "enqueue_uncertain",
+        };
+      }
+      return {
+        result: "reconciled",
+        requires_manual_confirmation: false,
+        arq_job_id: body.arq_job_id || "arq-real-1",
+        state: state.reconciledState,
+      };
+    }
+    if (/\/operations\/job-records\/[^/]+\/confirm$/.test(url)) {
+      return { result: "confirmed", state: state.confirmedState };
+    }
     if (url.includes("/operations/recovery-history")) {
       return {
         items: [
@@ -236,6 +266,9 @@ function tracePayload() {
     trace_id: "run-1",
     root_kind: "automation_run",
     linked: true,
+    verifiable: !state.traceFlags.historical_incomplete,
+    historical_incomplete: state.traceFlags.historical_incomplete,
+    uncertain: state.traceFlags.uncertain,
     nodes: [
       { kind: "outbox_event", id: "event-1", status: "processed" },
       { kind: "automation_run", id: "run-1", status: "failed" },
@@ -251,7 +284,60 @@ function tracePayload() {
     started_at: "2026-12-19T01:40:00+00:00",
     finished_at: "2026-12-19T01:50:00+00:00",
     final_status: "failed",
-    recovery_actions: [],
+    failures: state.traceFailures,
+    unlinked_nodes: state.traceUnlinkedNodes,
+    retry_timeline: state.traceRetryTimeline,
+    recovery_actions: state.traceRecoveryActions,
+  };
+}
+
+function jobRecordRow(overrides: Record<string, unknown> = {}) {
+  return {
+    record_id: "rec-1",
+    trace_id: "trace-1",
+    outbox_event_id: "event-1",
+    business_entity_type: "content",
+    business_entity_id: "content-1",
+    job_name: "generate_content_asset",
+    arq_job_id: "arq-job-1",
+    state: "enqueued",
+    attempt_no: 1,
+    worker_instance_id: null,
+    last_error: null,
+    uncertain: false,
+    created_at: "2026-12-19T01:40:00+00:00",
+    ...overrides,
+  };
+}
+
+function linkSearchPayload() {
+  const rows = Array.from({ length: state.linkRows }, (_, i) =>
+    jobRecordRow({ record_id: `rec-${i + 1}`, attempt_no: i + 1, arq_job_id: `arq-job-${i + 1}` }),
+  );
+  const uncertain = Array.from({ length: state.uncertainRows }, (_, i) =>
+    jobRecordRow({
+      record_id: `unc-${i + 1}`,
+      arq_job_id: null,
+      state: "enqueue_uncertain",
+      uncertain: true,
+      last_error: "入队后持久化失败，结果不确定",
+    }),
+  );
+  return {
+    filters: {},
+    job_records: rows,
+    events: [],
+    runs: [],
+    contexts: [],
+    workers: ["host-a:1234:boot1"],
+    uncertain_records: uncertain,
+    counts: {
+      job_records: rows.length,
+      events: 0,
+      runs: 0,
+      contexts: 0,
+      uncertain: uncertain.length,
+    },
   };
 }
 
@@ -280,6 +366,16 @@ beforeEach(() => {
   state.traceLinked = true;
   state.retried = false;
   state.resolved = "";
+  state.linkRows = 1;
+  state.uncertainRows = 0;
+  state.reconcileNeedsManual = false;
+  state.reconciledState = "enqueued";
+  state.confirmedState = "enqueued";
+  state.traceFlags = { historical_incomplete: false, uncertain: false };
+  state.traceFailures = [];
+  state.traceUnlinkedNodes = [];
+  state.traceRetryTimeline = [];
+  state.traceRecoveryActions = [];
   loginAs("super_admin");
 });
 
@@ -461,5 +557,210 @@ describe("P4-M25 执行运维工作台", () => {
     fireEvent.click(screen.getByTestId("operations-refresh"));
     await waitFor(() => expect(state.calls.length).toBeGreaterThan(before));
     expect(urlCalls("/operations/overview").length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("P4-M26 执行链路检索与故障恢复展示", () => {
+  async function renderAndWait() {
+    render(<GrowthAutomationOperationsPanel />);
+    await waitFor(() => expect(screen.getByTestId("operations-link-search")).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByTestId("failure-item").length).toBe(2));
+  }
+
+  it("链路检索携带真实持久化标识参数", async () => {
+    await renderAndWait();
+    fireEvent.change(screen.getByTestId("link-search-trace"), { target: { value: "trace-1" } });
+    fireEvent.change(screen.getByTestId("link-search-job"), { target: { value: "arq-job-1" } });
+    fireEvent.change(screen.getByTestId("link-search-outbox"), { target: { value: "event-1" } });
+    fireEvent.change(screen.getByTestId("link-search-entity"), { target: { value: "content-1" } });
+    fireEvent.change(screen.getByTestId("link-search-worker"), {
+      target: { value: "host-a:1234:boot1" },
+    });
+    fireEvent.click(screen.getByTestId("link-search-uncertain"));
+    fireEvent.click(screen.getByTestId("link-search-submit"));
+    await waitFor(() => expect(screen.getByTestId("link-search-result")).toBeTruthy());
+    const call = urlCalls("/operations/links/search")[0];
+    expect(call).toBeDefined();
+    const q = new URLSearchParams(call.url.split("?")[1]);
+    expect(q.get("brand_id")).toBe("brand-1");
+    expect(q.get("trace_id")).toBe("trace-1");
+    expect(q.get("arq_job_id")).toBe("arq-job-1");
+    expect(q.get("outbox_event_id")).toBe("event-1");
+    expect(q.get("business_entity_id")).toBe("content-1");
+    expect(q.get("worker_instance_id")).toBe("host-a:1234:boot1");
+    expect(q.get("uncertain_only")).toBe("true");
+  });
+
+  it("检索结果按实体分别计数并展示入队记录", async () => {
+    state.linkRows = 2;
+    await renderAndWait();
+    fireEvent.click(screen.getByTestId("link-search-submit"));
+    await waitFor(() => expect(screen.getAllByTestId("job-record-item").length).toBe(2));
+    const result = screen.getByTestId("link-search-result");
+    expect(result.textContent).toContain("Job 记录 2");
+    expect(result.textContent).toContain("第 N 次");
+    expect(within(result).getByText("已入队")).toBeTruthy();
+  });
+
+  it("检索无匹配时明确提示不做模糊匹配", async () => {
+    state.linkRows = 0;
+    await renderAndWait();
+    fireEvent.change(screen.getByTestId("link-search-job"), { target: { value: "not-exist" } });
+    fireEvent.click(screen.getByTestId("link-search-submit"));
+    await waitFor(() => expect(screen.getByTestId("link-search-result")).toBeTruthy());
+    expect(screen.getByTestId("link-search-result").textContent).toContain(
+      "未匹配到入队记录（不做模糊匹配）",
+    );
+  });
+
+  it("点击记录行可打开真实 Trace 链路", async () => {
+    await renderAndWait();
+    fireEvent.click(screen.getByTestId("link-search-submit"));
+    await waitFor(() => expect(screen.getByTestId("job-record-trace")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("job-record-trace"));
+    await waitFor(() =>
+      expect(urlCalls("/operations/traces/trace-1?brand_id=brand-1").length).toBe(1),
+    );
+    await waitFor(() => expect(screen.getByTestId("trace-nodes")).toBeTruthy());
+  });
+
+  it("入队不确定记录提示禁止盲目重投", async () => {
+    state.uncertainRows = 1;
+    await renderAndWait();
+    fireEvent.click(screen.getByTestId("link-search-submit"));
+    await waitFor(() => expect(screen.getByTestId("uncertain-records")).toBeTruthy());
+    const block = screen.getByTestId("uncertain-records");
+    expect(block.textContent).toContain("需核对或人工确认，禁止盲目重投");
+    expect(block.textContent).toContain("入队后持久化失败，结果不确定");
+    expect(within(block).getByText("入队结果不确定")).toBeTruthy();
+  });
+
+  it("核对时无 Job ID 传 null 且提示转入人工确认", async () => {
+    state.uncertainRows = 1;
+    state.reconcileNeedsManual = true;
+    await renderAndWait();
+    fireEvent.click(screen.getByTestId("link-search-submit"));
+    await waitFor(() => expect(screen.getByTestId("reconcile-submit")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("reconcile-submit"));
+    await waitFor(() => expect(screen.getByTestId("link-action-message")).toBeTruthy());
+    const call = urlCalls("/operations/job-records/unc-1/reconcile")[0];
+    expect(call).toBeDefined();
+    expect(call.body).toEqual({ brand_id: "brand-1", arq_job_id: null });
+    expect(screen.getByTestId("link-action-message").textContent).toContain(
+      "已转入人工确认流程，未自动重投",
+    );
+  });
+
+  it("核对成功时回显持久化状态", async () => {
+    state.uncertainRows = 1;
+    state.reconciledState = "enqueued";
+    await renderAndWait();
+    fireEvent.click(screen.getByTestId("link-search-submit"));
+    await waitFor(() => expect(screen.getByTestId("reconcile-job-id")).toBeTruthy());
+    fireEvent.change(screen.getByTestId("reconcile-job-id"), {
+      target: { value: "arq-real-9" },
+    });
+    fireEvent.click(screen.getByTestId("reconcile-submit"));
+    await waitFor(() => expect(screen.getByTestId("link-action-message")).toBeTruthy());
+    const call = urlCalls("/operations/job-records/unc-1/reconcile")[0];
+    expect(call.body).toEqual({ brand_id: "brand-1", arq_job_id: "arq-real-9" });
+    expect(screen.getByTestId("link-action-message").textContent).toContain("enqueued");
+  });
+
+  it("人工确认原因为空时不发起请求", async () => {
+    state.uncertainRows = 1;
+    await renderAndWait();
+    fireEvent.click(screen.getByTestId("link-search-submit"));
+    await waitFor(() => expect(screen.getByTestId("confirm-enqueued")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("confirm-enqueued"));
+    await waitFor(() => expect(screen.getByTestId("link-action-error")).toBeTruthy());
+    expect(screen.getByTestId("link-action-error").textContent).toContain(
+      "请填写人工确认原因（审计要求）",
+    );
+    expect(urlCalls("/confirm").length).toBe(0);
+  });
+
+  it("人工确认提交真实动作与原因", async () => {
+    state.uncertainRows = 1;
+    state.confirmedState = "abandoned";
+    await renderAndWait();
+    fireEvent.click(screen.getByTestId("link-search-submit"));
+    await waitFor(() => expect(screen.getByTestId("confirm-reason")).toBeTruthy());
+    fireEvent.change(screen.getByTestId("confirm-reason"), {
+      target: { value: "已确认未入队，放弃该次投递" },
+    });
+    fireEvent.click(screen.getByTestId("confirm-abandon"));
+    await waitFor(() => expect(screen.getByTestId("link-action-message")).toBeTruthy());
+    const call = urlCalls("/operations/job-records/unc-1/confirm")[0];
+    expect(call).toBeDefined();
+    expect(call.body).toEqual({
+      brand_id: "brand-1",
+      action: "abandon",
+      reason: "已确认未入队，放弃该次投递",
+    });
+    expect(screen.getByTestId("link-action-message").textContent).toContain("abandoned");
+  });
+
+  it("只读角色不可执行核对与人工确认", async () => {
+    loginAs("viewer");
+    state.uncertainRows = 1;
+    await renderAndWait();
+    fireEvent.click(screen.getByTestId("link-search-submit"));
+    await waitFor(() => expect(screen.getByTestId("reconcile-submit")).toBeTruthy());
+    expect((screen.getByTestId("reconcile-submit") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("confirm-enqueued") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("confirm-abandon") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("链路展示历史不完整与不确定标记", async () => {
+    state.traceFlags = { historical_incomplete: true, uncertain: true };
+    await renderAndWait();
+    fireEvent.click(within(screen.getAllByTestId("failure-item")[0]).getByTestId("failure-select"));
+    await waitFor(() => expect(screen.getByTestId("trace-flags")).toBeTruthy());
+    expect(screen.getByTestId("trace-historical-incomplete").textContent).toContain(
+      "历史链路不完整",
+    );
+    expect(screen.getByTestId("trace-uncertain").textContent).toContain("禁止盲目重放");
+    expect(screen.getByTestId("trace-flags").textContent).toContain("链路不可完整验证");
+  });
+
+  it("链路展示失败节点原因、未关联节点与重试时间线", async () => {
+    state.traceFailures = [
+      { kind: "arq_job", id: "arq-job-2", reason: "Worker 在回执前中断" },
+    ];
+    state.traceUnlinkedNodes = [
+      { kind: "governance_run", id: null, reason: "历史记录缺少 trace_id" },
+    ];
+    state.traceRetryTimeline = [
+      { record_id: "rec-1", attempt_no: 1, at: "2026-12-19T01:40:00+00:00", state: "enqueue_failed", arq_job_id: null },
+      { record_id: "rec-2", attempt_no: 2, at: "2026-12-19T01:45:00+00:00", state: "enqueued", arq_job_id: "arq-job-2" },
+    ];
+    state.traceRecoveryActions = [
+      { id: "r1", action: "manual_retry", status_before: "failed", status_after: "pending", result: "succeeded", reason: "瞬时故障" },
+    ];
+    await renderAndWait();
+    fireEvent.click(within(screen.getAllByTestId("failure-item")[0]).getByTestId("failure-select"));
+    await waitFor(() => expect(screen.getByTestId("trace-failures")).toBeTruthy());
+    expect(screen.getByTestId("trace-failures").textContent).toContain("Worker 在回执前中断");
+    expect(screen.getByTestId("trace-unlinked-nodes").textContent).toContain(
+      "历史记录缺少 trace_id",
+    );
+    const timeline = screen.getByTestId("trace-retry-timeline");
+    expect(timeline.textContent).toContain("第 2 次");
+    expect(timeline.textContent).toContain("已入队");
+    const recovery = screen.getByTestId("trace-recovery-actions");
+    expect(recovery.textContent).toContain("manual_retry");
+    expect(recovery.textContent).toContain("failed → pending");
+  });
+
+  it("链路节点来自持久化记录并展示 fencing 版本", async () => {
+    await renderAndWait();
+    fireEvent.change(screen.getByTestId("trace-id-input"), { target: { value: "trace-1" } });
+    fireEvent.click(screen.getByTestId("trace-open"));
+    await waitFor(() => expect(screen.getByTestId("trace-nodes")).toBeTruthy());
+    const nodes = screen.getAllByTestId("trace-node");
+    expect(nodes.length).toBe(2);
+    expect(nodes[0].textContent).toContain("Outbox 事件");
+    expect(nodes[1].textContent).toContain("M17 自动化运行");
   });
 });

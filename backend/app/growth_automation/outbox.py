@@ -14,13 +14,16 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
 from app.models import GrowthAutomationEvent
+
+if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
+    from app.automation_operations.trace_context import TraceContext
 
 logger = logging.getLogger("growth_automation.outbox")
 
@@ -127,22 +130,69 @@ def emit_business_event(
     object_id: uuid.UUID,
     dedup_key: str,
     payload: dict[str, Any] | None = None,
+    trace_context: "TraceContext | None" = None,
 ) -> GrowthAutomationEvent | None:
     """业务模块统一事件接入点。
 
     在业务写入之后、唯一 ``db.commit()`` 之前调用；事件与业务同事务提交/回滚。
     payload 中的 UUID/datetime 自动转字符串；相同 dedup_key 视为已投递（返回 None），
     不中断业务。禁止把自由文本 note/结果摘要/敏感字段放进 payload。
+
+    P4-M26：业务事件产生时建立追踪上下文（未显式传入则新建根上下文），
+    同事务写入事件行与上下文根；事件被去重时沿用已存在事件的 trace_id。
     """
-    return publish_event_safely(
-        db,
-        event_type=event_type,
-        brand_id=uuid.UUID(str(brand_id)),
-        object_type=object_type,
-        object_id=uuid.UUID(str(object_id)),
-        payload=_json_safe(payload or {}),
-        dedup_key=dedup_key,
+    from app.automation_operations import trace_context as tc
+
+    existing = db.execute(
+        select(GrowthAutomationEvent.id, GrowthAutomationEvent.trace_id).where(
+            GrowthAutomationEvent.event_type == event_type,
+            GrowthAutomationEvent.brand_id == uuid.UUID(str(brand_id)),
+            GrowthAutomationEvent.object_type == object_type,
+            GrowthAutomationEvent.object_id == uuid.UUID(str(object_id)),
+            GrowthAutomationEvent.dedup_key == dedup_key,
+        )
+    ).first()
+    if existing is not None:
+        logger.info("事件已投递过，跳过重复写入: %s dedup_key=%s", event_type, dedup_key)
+        return None
+
+    context = trace_context or tc.new_root_context(
+        business_entity_type=object_type,
+        business_entity_id=object_id,
+        idempotency_key=dedup_key,
     )
+    context = context.derive(
+        business_entity_type=object_type,
+        business_entity_id=str(object_id),
+        idempotency_key=dedup_key,
+    )
+
+    try:
+        with db.begin_nested():
+            row = publish_event(
+                db,
+                event_type=event_type,
+                brand_id=uuid.UUID(str(brand_id)),
+                object_type=object_type,
+                object_id=uuid.UUID(str(object_id)),
+                payload=_json_safe(payload or {}),
+                dedup_key=dedup_key,
+            )
+            row.trace_id = context.trace_id
+            row.correlation_id = context.correlation_id
+            row.causation_id = context.causation_id
+            context = context.derive(outbox_event_id=str(row.id))
+            tc.persist_context(
+                db,
+                context,
+                brand_id=uuid.UUID(str(brand_id)),
+                root_kind=tc.ROOT_KIND_BUSINESS_EVENT,
+            )
+            db.flush()
+            return row
+    except OutboxError:
+        logger.info("事件已投递过，跳过重复写入: %s dedup_key=%s", event_type, dedup_key)
+        return None
 
 
 def _now() -> datetime:
@@ -180,8 +230,11 @@ async def dispatch_due_automation_events(ctx: dict) -> dict:
 
 def _claim_events(limit: int) -> list[uuid.UUID]:
     """领取待投递事件（pending + 租约过期的 claimed），返回事件 ID 列表。"""
+    from app.automation_operations.worker import current_instance_id
+
     now = _now()
     lease_deadline = now - timedelta(seconds=EVENT_CLAIM_LEASE_SECONDS)
+    claimed_by = current_instance_id() or "worker"
     with SessionLocal() as db:
         rows = db.execute(
             select(GrowthAutomationEvent)
@@ -199,7 +252,7 @@ def _claim_events(limit: int) -> list[uuid.UUID]:
         ids: list[uuid.UUID] = []
         for row in rows:
             row.status = "claimed"
-            row.claimed_by = "worker"
+            row.claimed_by = claimed_by
             row.claimed_at = now
             ids.append(row.id)
         db.commit()

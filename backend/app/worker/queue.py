@@ -39,6 +39,7 @@ from app.auth.worker_claim import (
     new_worker_claim_receipt,
     seal_worker_claim,
 )
+from app.automation_operations.trace_context import TraceContext
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.growth_automation.dispatcher import dispatch_due_automation_runs
@@ -54,6 +55,10 @@ _ALLOWED_SOURCES = frozenset({"user", "api_key", "system"})
 _JOB_SIGNED_FIELDS = (
     "entity_id", "brand_id", "source", "enqueued_at", "user_id",
     "api_key_id", "job_id", "originating_run_id", "expires_at",
+    # P4-M26 追踪字段：必须签名覆盖，防止任务参数被篡改后串改链路
+    "trace_id", "correlation_id", "causation_id", "outbox_event_id",
+    "business_entity_type", "business_entity_id", "idempotency_key",
+    "enqueue_token",
 )
 _JOB_SIGNING_SECRET = settings.queue_job_signing_secret
 
@@ -201,8 +206,13 @@ def _build_job_params(entity_id: str, brand_id: uuid.UUID,
                       ctx: AuthContext | None,
                       source: str = "user",
                       entity_label: str = "enqueue",
-                      originating_run_id: uuid.UUID | str | None = None) -> dict:
-    """构建 Worker 安全执行参数（不含任何明文/Hash 等敏感凭据）。"""
+                      originating_run_id: uuid.UUID | str | None = None,
+                      trace_context: object | None = None,
+                      enqueue_token: str | None = None) -> dict:
+    """构建 Worker 安全执行参数（不含任何明文/Hash 等敏感凭据）。
+
+    P4-M26：追踪上下文（仅标识字段）写入签名参数；`enqueue_token` 用于入队记录核对。
+    """
     resolved = _resolve_source(ctx, source, entity_label)
     params: dict = {
         "entity_id": entity_id,
@@ -212,6 +222,10 @@ def _build_job_params(entity_id: str, brand_id: uuid.UUID,
     }
     if originating_run_id is not None:
         params["originating_run_id"] = str(originating_run_id)
+    if trace_context is not None:
+        params.update(trace_context.job_params())  # type: ignore[attr-defined]
+    if enqueue_token:
+        params["enqueue_token"] = str(enqueue_token)
     if resolved == "api_key":
         # 只传身份标识；角色/作用域等授权依据由 Worker 从数据库实时加载
         params.update({
@@ -272,14 +286,161 @@ async def enqueue_document_processing(
     if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_document_processing")
 
-    params = _build_job_params(
-        document_id, brand_id, ctx, source, "enqueue_document_processing"
+    await _tracked_enqueue(
+        "process_document",
+        entity_id=document_id,
+        brand_id=brand_id,
+        ctx=ctx,
+        source=source,
+        entity_label="enqueue_document_processing",
+        business_entity_type="knowledge_document",
+        idempotency_prefix="document_processing",
     )
+
+
+def _trace_for_enqueue(
+    *,
+    business_entity_type: str,
+    business_entity_id: str,
+    brand_id: uuid.UUID,
+    idempotency_key: str | None = None,
+) -> tuple["TraceContext", uuid.UUID]:
+    """为入队建立/复用追踪上下文并登记入队记录，返回 (上下文, 记录 ID)。
+
+    已存在的上下文（例如来自 Outbox 事件）按业务实体复用同一 trace_id，
+    保证“一个业务触发 = 一条可追踪链路”；不存在时新建根上下文并登记。
+    """
+    from app.automation_operations import job_records as jr
+    from app.automation_operations import trace_context as tc
+
+    db = SessionLocal()
+    try:
+        entity_uuid = uuid.UUID(str(business_entity_id))
+        context = tc.load_context_by_entity(
+            db,
+            brand_id=brand_id,
+            business_entity_type=business_entity_type,
+            business_entity_id=entity_uuid,
+        )
+        if context is None:
+            context = tc.new_root_context(
+                business_entity_type=business_entity_type,
+                business_entity_id=entity_uuid,
+                idempotency_key=idempotency_key,
+            )
+            tc.persist_context(
+                db, context, brand_id=brand_id, root_kind=tc.ROOT_KIND_MANUAL
+            )
+        db.commit()
+        return context, entity_uuid
+    finally:
+        db.close()
+
+
+async def _enqueue_with_tracking(
+    job_name: str,
+    params: dict,
+    *,
+    brand_id: uuid.UUID,
+    business_entity_type: str,
+    business_entity_id: str,
+    trace_context: "TraceContext",
+) -> str | None:
+    """登记 → 入队 → 持久化真实 ARQ Job ID（覆盖 Redis/PG 无分布式事务）。
+
+    - 入队前登记 `pending`（携带签名内 `enqueue_token` 作为可核对凭据）；
+    - 入队成功 → 写回 ARQ Job ID；入队抛错且无法判定是否成功 → `enqueue_uncertain`
+      （保留证据，禁止盲目重投，需核对或人工确认）。
+    返回 ARQ Job ID；Job 被 ARQ 判定为重复而丢弃时返回 None。
+    """
+    from app.automation_operations import job_records as jr
+
+    enqueue_token = params.get("job_id")
+    record_id = None
+    db = SessionLocal()
+    try:
+        record = jr.register_enqueue(
+            db,
+            brand_id=brand_id,
+            trace_id=trace_context.trace_id,
+            job_name=job_name,
+            enqueue_token=str(enqueue_token),
+            business_entity_type=business_entity_type,
+            business_entity_id=business_entity_id,
+            correlation_id=trace_context.correlation_id,
+            causation_id=trace_context.causation_id,
+            idempotency_key=trace_context.idempotency_key,
+        )
+        db.commit()
+        record_id = record.id
+    finally:
+        db.close()
+
     redis = await create_pool(get_redis_settings())
     try:
-        await redis.enqueue_job("process_document", params)
+        job = await redis.enqueue_job(job_name, params)
+    except Exception as exc:  # noqa: BLE001 - 入队异常需保留证据
+        # 连接阶段失败 = 明确未入队；其余异常无法判定 → 标记不确定，禁止盲目重投
+        if _enqueue_definitely_failed(exc):
+            jr.mark_enqueue_failed(record_id, str(exc))
+        else:
+            jr.mark_enqueue_uncertain(record_id, str(exc))
+        raise
     finally:
         await redis.aclose()
+
+    if job is None:
+        # ARQ 判定重复任务（同 job_id 已存在）：不制造重复业务动作
+        jr.mark_enqueue_uncertain(record_id, "ARQ 返回空 Job：疑似重复入队")
+        return None
+    jr.mark_enqueued(record_id, job.job_id)
+    return str(job.job_id)
+
+
+def _enqueue_definitely_failed(exc: BaseException) -> bool:
+    """区分“明确未入队”与“结果不确定”。只有连接建立失败可判定为明确未入队。"""
+    name = type(exc).__name__
+    return name in {
+        "ConnectionError",
+        "ConnectionRefusedError",
+        "ConnectionTimeoutError",
+        "TimeoutError",
+        "OSError",
+    }
+
+
+async def _tracked_enqueue(
+    job_name: str,
+    *,
+    entity_id: str,
+    brand_id: uuid.UUID,
+    ctx: AuthContext | None,
+    source: str,
+    entity_label: str,
+    business_entity_type: str,
+    idempotency_prefix: str,
+    originating_run_id: str | None = None,
+) -> str | None:
+    """构建签名参数 → 建立/复用追踪上下文 → 登记 → 入队 → 持久化 ARQ Job ID。"""
+    context, entity_uuid = _trace_for_enqueue(
+        business_entity_type=business_entity_type,
+        business_entity_id=entity_id,
+        brand_id=brand_id,
+        idempotency_key=f"{idempotency_prefix}:{entity_id}",
+    )
+    params = _build_job_params(
+        entity_id, brand_id, ctx, source, entity_label,
+        originating_run_id=originating_run_id,
+        trace_context=context,
+    )
+    return await _enqueue_with_tracking(
+        job_name,
+        params,
+        brand_id=brand_id,
+        business_entity_type=business_entity_type,
+        business_entity_id=str(entity_uuid),
+        trace_context=context,
+    )
 
 
 async def enqueue_website_audit(
@@ -303,14 +464,16 @@ async def enqueue_website_audit(
     if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_website_audit")
 
-    params = _build_job_params(
-        audit_id, brand_id, ctx, source, "enqueue_website_audit"
+    await _tracked_enqueue(
+        "run_website_audit",
+        entity_id=audit_id,
+        brand_id=brand_id,
+        ctx=ctx,
+        source=source,
+        entity_label="enqueue_website_audit",
+        business_entity_type="website_audit",
+        idempotency_prefix="website_audit",
     )
-    redis = await create_pool(get_redis_settings())
-    try:
-        await redis.enqueue_job("run_website_audit", params)
-    finally:
-        await redis.aclose()
 
 
 async def enqueue_ai_test(
@@ -334,12 +497,16 @@ async def enqueue_ai_test(
     if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_ai_test")
 
-    params = _build_job_params(run_id, brand_id, ctx, source, "enqueue_ai_test")
-    redis = await create_pool(get_redis_settings())
-    try:
-        await redis.enqueue_job("run_ai_test_task", params)
-    finally:
-        await redis.aclose()
+    await _tracked_enqueue(
+        "run_ai_test_task",
+        entity_id=run_id,
+        brand_id=brand_id,
+        ctx=ctx,
+        source=source,
+        entity_label="enqueue_ai_test",
+        business_entity_type="ai_test_run",
+        idempotency_prefix="ai_test",
+    )
 
 
 async def enqueue_content_generation(
@@ -363,14 +530,16 @@ async def enqueue_content_generation(
     if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_content_generation")
 
-    params = _build_job_params(
-        asset_id, brand_id, ctx, source, "enqueue_content_generation"
+    await _tracked_enqueue(
+        "generate_content_asset",
+        entity_id=asset_id,
+        brand_id=brand_id,
+        ctx=ctx,
+        source=source,
+        entity_label="enqueue_content_generation",
+        business_entity_type="content_asset",
+        idempotency_prefix="content_generation",
     )
-    redis = await create_pool(get_redis_settings())
-    try:
-        await redis.enqueue_job("generate_content_asset", params)
-    finally:
-        await redis.aclose()
 
 
 async def enqueue_agent_run(
@@ -394,9 +563,16 @@ async def enqueue_agent_run(
     if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_agent_run")
 
+    context, entity_uuid = _trace_for_enqueue(
+        business_entity_type="agent_run",
+        business_entity_id=run_id,
+        brand_id=brand_id,
+        idempotency_key=f"agent_run:{run_id}",
+    )
     params = _build_job_params(
         run_id, brand_id, ctx, source, "enqueue_agent_run",
         originating_run_id=run_id,
+        trace_context=context,
     )
     # 将 fencing token 写入 AgentRun，Worker 每次工具调用都会校验绑定一致。
     # H5-01：该写入与受保护提交/claim 轮换使用同一 AgentRun 行锁，
@@ -413,11 +589,14 @@ async def enqueue_agent_run(
             run.results = results
             flag_modified(run, "results")
             db.commit()
-    redis = await create_pool(get_redis_settings())
-    try:
-        await redis.enqueue_job("run_growth_agent", params)
-    finally:
-        await redis.aclose()
+    await _enqueue_with_tracking(
+        "run_growth_agent",
+        params,
+        brand_id=brand_id,
+        business_entity_type="agent_run",
+        business_entity_id=str(entity_uuid),
+        trace_context=context,
+    )
 
 
 async def enqueue_publishing(
@@ -441,14 +620,16 @@ async def enqueue_publishing(
     if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_publishing")
 
-    params = _build_job_params(
-        record_id, brand_id, ctx, source, "enqueue_publishing"
+    await _tracked_enqueue(
+        "publish_content_to_wordpress",
+        entity_id=record_id,
+        brand_id=brand_id,
+        ctx=ctx,
+        source=source,
+        entity_label="enqueue_publishing",
+        business_entity_type="publishing_record",
+        idempotency_prefix="publishing",
     )
-    redis = await create_pool(get_redis_settings())
-    try:
-        await redis.enqueue_job("publish_content_to_wordpress", params)
-    finally:
-        await redis.aclose()
 
 
 async def enqueue_analytics_sync(
@@ -476,17 +657,64 @@ async def enqueue_analytics_sync(
     if source != "system":
         _verify_brand_access(brand_id, ctx, "enqueue_analytics_sync")
 
-    params = _build_job_params(job_id, brand_id, ctx, source, "enqueue_analytics_sync")
-    redis = await create_pool(get_redis_settings())
-    try:
-        await redis.enqueue_job("sync_analytics_connection", params)
-    finally:
-        await redis.aclose()
+    await _tracked_enqueue(
+        "sync_analytics_connection",
+        entity_id=job_id,
+        brand_id=brand_id,
+        ctx=ctx,
+        source=source,
+        entity_label="enqueue_analytics_sync",
+        business_entity_type="analytics_sync_job",
+        idempotency_prefix="analytics_sync",
+    )
 
 
 # ============================================================
 # Worker 执行阶段（arq 独立进程，无 HTTP 上下文）
 # ============================================================
+
+def _track_job_outcome(func):
+    """P4-M26：任务函数结束时按真实结果回写 ARQ Job 记录的最终状态。
+
+    业务成功以任务函数返回值为准；异常向上抛出（ARQ 负责重试），
+    记录标记 failed 并保留错误摘要 —— 不假设 Job 存在即业务成功。
+    """
+    import functools
+
+    @functools.wraps(func)
+    async def wrapper(ctx: dict, job_params: dict | str) -> dict:
+        from app.automation_operations import job_records
+
+        job_id = ctx.get("job_id")
+        try:
+            result = await func(ctx, job_params)
+        except Exception as exc:
+            if job_id:
+                try:
+                    job_records.mark_finished(
+                        str(job_id),
+                        succeeded=False,
+                        message=f"{type(exc).__name__}: {exc}",
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception("ARQ Job %s 失败状态写入异常", job_id)
+            raise
+        if job_id:
+            try:
+                succeeded = not (
+                    isinstance(result, dict) and result.get("status") in {"rejected", "skipped"}
+                )
+                job_records.mark_finished(
+                    str(job_id),
+                    succeeded=succeeded,
+                    message=None if succeeded else str(result.get("reason")),
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("ARQ Job %s 最终状态写入异常", job_id)
+        return result
+
+    return wrapper
+
 
 def _validate_job_params(job_params: dict | str, job_name: str) -> dict:
     """解析并校验 Worker 任务参数。
@@ -536,6 +764,8 @@ def _validate_job_params(job_params: dict | str, job_name: str) -> dict:
         raise PermissionError(f"[{job_name}] brand_id 非法，拒绝执行") from exc
 
     api_key_id = job_params.get("api_key_id")
+    # P4-M26：Worker 执行期恢复追踪上下文（仅来自已验签参数，缺失即未关联）
+    context = TraceContext.from_job_params(job_params)
     return {
         "entity_id": str(entity_id),
         "brand_id": brand_uuid,
@@ -549,6 +779,10 @@ def _validate_job_params(job_params: dict | str, job_name: str) -> dict:
             str(job_params.get("originating_run_id"))
             if job_params.get("originating_run_id") else None
         ),
+        "trace_id": context.trace_id if context else None,
+        "business_entity_type": job_params.get("business_entity_type"),
+        "business_entity_id": job_params.get("business_entity_id"),
+        "enqueue_token": job_params.get("enqueue_token"),
     }
 
 
@@ -1299,17 +1533,41 @@ async def _m25_heartbeat_tick(ctx: dict) -> dict:
     return await operations_worker.heartbeat_tick(ctx)
 
 
+async def _m26_on_job_start(ctx: dict) -> None:
+    """P4-M26：Worker 开始执行时按 ARQ Job ID 反查入队记录并标记执行权归属。"""
+    from app.automation_operations import job_records, worker as operations_worker
+
+    job_id = ctx.get("job_id")
+    if not job_id:
+        return
+    try:
+        job_records.mark_started(
+            str(job_id),
+            worker_instance_id=operations_worker.current_instance_id(),
+            job_try=int(ctx.get("job_try") or 1),
+        )
+    except Exception:  # noqa: BLE001 - 追踪写入失败不得中断业务执行
+        logger.exception("ARQ Job %s 开始记录写入失败", job_id)
+
+
+async def _m26_after_job_end(ctx: dict) -> None:
+    """P4-M26：保留 M25 的任务结果计数（最终状态由任务函数按真实结果回写）。"""
+    from app.automation_operations import worker as operations_worker
+
+    await operations_worker.record_job_outcome(ctx)
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
     functions = [
-        process_document,
-        run_website_audit,
-        run_ai_test_task,
-        generate_content_asset,
-        run_growth_agent,
-        publish_content_to_wordpress,
+        _track_job_outcome(process_document),
+        _track_job_outcome(run_website_audit),
+        _track_job_outcome(run_ai_test_task),
+        _track_job_outcome(generate_content_asset),
+        _track_job_outcome(run_growth_agent),
+        _track_job_outcome(publish_content_to_wordpress),
         execute_content_schedule,
-        sync_analytics_connection,
+        _track_job_outcome(sync_analytics_connection),
         scan_seo_opportunities,
         purge_tracking_retention,
         dispatch_due_automation_events,
@@ -1341,4 +1599,5 @@ class WorkerSettings:
     # P4-M25：Worker 运行状态观测（启动登记新实例 / 关闭标记停止 / 任务结果计数）
     on_startup = _m25_on_startup
     on_shutdown = _m25_on_shutdown
-    after_job_end = _m25_after_job_end
+    on_job_start = _m26_on_job_start
+    after_job_end = _m26_after_job_end

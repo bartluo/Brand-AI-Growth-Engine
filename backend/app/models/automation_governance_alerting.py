@@ -279,6 +279,7 @@ class AutomationGovernanceScheduleRun(Base):
         Index("ix_automation_governance_runs_status_created", "status", "created_at"),
         Index("ix_automation_governance_runs_brand_created", "brand_id", "created_at"),
         Index("ix_automation_governance_runs_schedule", "schedule_id", "created_at"),
+        Index("ix_automation_governance_runs_trace", "trace_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -312,6 +313,8 @@ class AutomationGovernanceScheduleRun(Base):
     requested_by: Mapped[str] = mapped_column(String(120), nullable=False, default="system")
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # P4-M26 追踪：一次巡检运行一个 trace_id（历史记录为 NULL，保持未关联标记）
+    trace_id: Mapped[str | None] = mapped_column(String(120))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

@@ -246,6 +246,7 @@ def claim_runs(limit: int = RUN_CLAIM_LIMIT) -> list[uuid.UUID]:
         ).scalars().all()
 
         claimed: list[uuid.UUID] = []
+        worker_id = _current_worker_instance()
         for run in rows:
             # 暂停控制必须在领取阶段就生效：已暂停实例不得被领取
             paused, _ = pause_state(db, run)
@@ -253,6 +254,9 @@ def claim_runs(limit: int = RUN_CLAIM_LIMIT) -> list[uuid.UUID]:
                 continue
             run.lease_token = uuid.uuid4().hex
             run.lease_expires_at = now + timedelta(seconds=RUN_LEASE_SECONDS)
+            # P4-M26 Fencing：每次领取单调递增，旧 Worker 的过期执行权自动失效
+            run.fencing_token = int(run.fencing_token or 0) + 1
+            run.worker_instance_id = worker_id
             if run.status == "running":
                 # 租约过期回收：回到 evaluating 由执行流程重判
                 run.status = "evaluating"
@@ -260,6 +264,7 @@ def claim_runs(limit: int = RUN_CLAIM_LIMIT) -> list[uuid.UUID]:
                     db, run, action="lease_recovered", from_status="running",
                     to_status="evaluating", actor=WORKER_ACTOR,
                     note="运行租约过期，回收后重新评估",
+                    payload={"fencing_token": run.fencing_token, "worker": worker_id},
                 )
             elif run.status == "waiting":
                 run.status = "evaluating"
@@ -267,24 +272,105 @@ def claim_runs(limit: int = RUN_CLAIM_LIMIT) -> list[uuid.UUID]:
                     db, run, action="recheck", from_status="waiting",
                     to_status="evaluating", actor=WORKER_ACTOR,
                     note="等待中的运行实例重新评估前置条件",
+                    payload={"fencing_token": run.fencing_token, "worker": worker_id},
                 )
             claimed.append(run.id)
         db.commit()
     return claimed
 
 
+def _current_worker_instance() -> str | None:
+    """当前 Worker 实例标识（未登记的进程返回 None，不伪造）。"""
+    from app.automation_operations.worker import current_instance_id
+
+    return current_instance_id()
+
+
+def verify_fencing(
+    db: Session,
+    run_id: uuid.UUID,
+    lease_token: str | None,
+    fencing_token: int | None,
+    *,
+    allow_released: bool = False,
+) -> bool:
+    """校验当前执行权：fencing token 必须与库内一致，且租约未被其它 Worker 接管。
+
+    - `allow_released=False`：要求租约仍由本次执行持有（续期 / 执行中写入）；
+    - `allow_released=True`：允许本次执行已释放租约（完成 / 失败 / 释放均校验执行权）。
+
+    fencing token 不匹配说明执行权已被其它 Worker 递增，旧 Worker 一律放弃。
+    """
+    run = db.get(GrowthAutomationRun, run_id)
+    if run is None or fencing_token is None:
+        return False
+    if int(run.fencing_token or 0) != int(fencing_token):
+        return False
+    if allow_released:
+        return True
+    if lease_token is None or not run.lease_token:
+        return False
+    return run.lease_token == lease_token
+
+
+def verify_fencing_locked(
+    db: Session,
+    run_id: uuid.UUID,
+    fencing_token: int | None,
+    *,
+    allow_released: bool = False,
+) -> bool:
+    """在行锁内读取数据库当前值校验执行权（必须在提交前、同一事务内调用）。
+
+    PostgreSQL 的 READ COMMITTED 会让同一语句读到最新已提交行，因此锁定读取
+    得到的是其它 Worker 已提交的 fencing token —— 旧 Worker 无法用过期结果覆盖。
+    """
+    if fencing_token is None:
+        return True
+    row = db.execute(
+        select(GrowthAutomationRun.fencing_token, GrowthAutomationRun.lease_token)
+        .where(GrowthAutomationRun.id == run_id)
+        .with_for_update()
+    ).first()
+    if row is None:
+        return False
+    current_token, current_lease = row[0], row[1]
+    if int(current_token or 0) != int(fencing_token):
+        return False
+    if allow_released:
+        return True
+    return bool(current_lease)
+
+
 # ============================================================
 # 执行
 # ============================================================
 
-def execute_run(db: Session, run_id: uuid.UUID, lease_token: str | None = None) -> dict[str, Any]:
-    """执行单个运行实例（一个独立事务内完成评估 + 动作 + 回执 + 状态）。"""
+def execute_run(
+    db: Session,
+    run_id: uuid.UUID,
+    lease_token: str | None = None,
+    fencing_token: int | None = None,
+) -> dict[str, Any]:
+    """执行单个运行实例（一个独立事务内完成评估 + 动作 + 回执 + 状态）。
+
+    P4-M26：传入 `fencing_token` 时，所有写入路径在提交前都会重新校验执行权；
+    旧 Worker 的过期结果一律回滚（返回 `lease_lost`），绝不覆盖新 Worker 的结果。
+    """
     run = db.get(GrowthAutomationRun, run_id)
     if run is None:
         return {"run_id": str(run_id), "result": "not_found"}
     if lease_token and run.lease_token and run.lease_token != lease_token:
         # 租约已被其他 Worker 接管，放弃本次执行（防并发重复执行）
         return {"run_id": str(run_id), "result": "lease_lost"}
+    if fencing_token is not None and int(run.fencing_token or 0) != int(fencing_token):
+        return {"run_id": str(run_id), "result": "lease_lost", "reason": "fencing_token_stale"}
+
+    def commit() -> bool:
+        return _commit_with_fencing(db, run_id, lease_token, fencing_token)
+
+    def lost() -> dict[str, Any]:
+        return {"run_id": str(run_id), "result": "lease_lost", "reason": "fencing_token_stale"}
 
     # 人工控制状态：自动 Worker 不得抢占
     if run.status in state.MANUAL_STATUSES:
@@ -308,7 +394,8 @@ def execute_run(db: Session, run_id: uuid.UUID, lease_token: str | None = None) 
         )
         run.precondition_result = {"paused": True, "reason": pause_reason}
         _release_lease(run)
-        db.commit()
+        if not commit():
+            return lost()
         return {"run_id": str(run_id), "result": "paused", "reason": pause_reason}
 
     # 前置条件（读取固化的 rule_snapshot，不重新读取当前规则）
@@ -321,7 +408,8 @@ def execute_run(db: Session, run_id: uuid.UUID, lease_token: str | None = None) 
             payload={"reason": reason},
         )
         _release_lease(run)
-        db.commit()
+        if not commit():
+            return lost()
         return {"run_id": str(run_id), "result": "waiting", "reason": reason}
     run.precondition_result = {"satisfied": True, **detail}
 
@@ -336,7 +424,8 @@ def execute_run(db: Session, run_id: uuid.UUID, lease_token: str | None = None) 
             db, run, "running", action="execute", note="规则快照未定义有效动作，进入失败处理",
         )
         _fail(db, run, "MISSING_ACTION", "规则快照未定义动作", "validation", retryable=False)
-        db.commit()
+        if not commit():
+            return lost()
         return {"run_id": str(run_id), "result": "failed", "reason": "MISSING_ACTION"}
 
     transition(
@@ -356,12 +445,14 @@ def execute_run(db: Session, run_id: uuid.UUID, lease_token: str | None = None) 
             payload={"reason": exc.reason, **exc.detail},
         )
         _release_lease(run)
-        db.commit()
+        if not commit():
+            return lost()
         return {"run_id": str(run_id), "result": "waiting", "reason": exc.reason}
     except actions.ActionError as exc:
         actions.record_failure_receipt(db, run, action_type, params, exc)
         outcome = _handle_action_error(db, run, exc)
-        db.commit()
+        if not commit():
+            return lost()
         return {"run_id": str(run_id), "result": outcome, "reason": exc.message}
     except state.InvalidTransition as exc:
         db.rollback()
@@ -382,7 +473,8 @@ def execute_run(db: Session, run_id: uuid.UUID, lease_token: str | None = None) 
         )
         transition(db, run, "manual_review", action="manual_review", note=run.manual_review_reason)
         _release_lease(run)
-        db.commit()
+        if not commit():
+            return lost()
         return {"run_id": str(run_id), "result": "manual_review"}
 
     transition(
@@ -390,8 +482,32 @@ def execute_run(db: Session, run_id: uuid.UUID, lease_token: str | None = None) 
         payload={"action_type": action_type},
     )
     _release_lease(run)
-    db.commit()
+    if not commit():
+        return lost()
     return {"run_id": str(run_id), "result": "succeeded"}
+
+
+def _commit_with_fencing(
+    db: Session,
+    run_id: uuid.UUID,
+    lease_token: str | None,
+    fencing_token: int | None,
+) -> bool:
+    """提交前校验执行权：不一致则回滚并返回 False（旧 Worker 不得提交过期结果）。
+
+    校验在**同一事务内、提交前**执行，且锁定读取数据库当前 fencing token：
+    若其它 Worker 已接管（token 已递增），旧 Worker 的写入整体回滚。
+    未传 `fencing_token`（M26 之前的调用方式）保持原行为：直接提交。
+    """
+    if fencing_token is None:
+        db.commit()
+        return True
+    if not verify_fencing_locked(db, run_id, fencing_token, allow_released=True):
+        db.rollback()
+        logger.warning("运行实例 %s 执行权已失效（fencing），放弃本次写入", run_id)
+        return False
+    db.commit()
+    return True
 
 
 def _release_lease(run: GrowthAutomationRun) -> None:
@@ -473,37 +589,53 @@ def _fail(
 # ============================================================
 
 async def dispatch_due_automation_runs(ctx: dict) -> dict:
-    """ARQ 周期任务（阶段二）：领取并执行运行实例。"""
+    """ARQ 周期任务（阶段二）：领取并执行运行实例。
+
+    P4-M26：执行时携带领取阶段的 `lease_token` 与 `fencing_token`，
+    租约被其它 Worker 接管后旧执行权自动失效（见 `_commit_with_fencing`）。
+    """
     claimed = claim_runs()
     results: dict[str, int] = {}
     for run_id in claimed:
+        fencing: int | None = None
         try:
             with SessionLocal() as db:
                 run = db.get(GrowthAutomationRun, run_id)
                 lease = run.lease_token if run is not None else None
-                outcome = execute_run(db, run_id, lease)
+                fencing = int(run.fencing_token or 0) if run is not None else None
+                outcome = execute_run(db, run_id, lease, fencing)
             key = outcome.get("result", "unknown")
             results[key] = results.get(key, 0) + 1
         except Exception as exc:
             logger.exception("运行实例 %s 执行异常", run_id)
-            _mark_run_crash(run_id, str(exc))
+            _mark_run_crash(run_id, str(exc), fencing)
             results["crashed"] = results.get("crashed", 0) + 1
     return {"claimed": len(claimed), "results": results}
 
 
-def _mark_run_crash(run_id: uuid.UUID, message: str) -> None:
-    """执行进程崩溃：释放租约，让下一轮可安全恢复（不直接改业务结果）。"""
+def _mark_run_crash(
+    run_id: uuid.UUID, message: str, fencing_token: int | None = None
+) -> None:
+    """执行进程崩溃：释放租约，让下一轮可安全恢复（不直接改业务结果）。
+
+    P4-M26：传入 `fencing_token` 时先校验执行权 —— 租约已被其它 Worker 接管则不再释放，
+    避免崩溃 Worker 破坏新执行者的租约（并发恢复不得出现两个有效执行者）。
+    """
     with SessionLocal() as db:
         run = db.get(GrowthAutomationRun, run_id)
         if run is None or run.status in state.TERMINAL_STATUSES:
             return
         if run.status in state.MANUAL_STATUSES:
             return
+        if fencing_token is not None and int(run.fencing_token or 0) != int(fencing_token):
+            logger.info("运行实例 %s 执行权已被接管，跳过崩溃释放", run_id)
+            return
         run.lease_token = None
         run.lease_expires_at = None
         record_history(
             db, run, action="crash", from_status=run.status, to_status=run.status,
             actor=WORKER_ACTOR, note=f"Worker 崩溃：{message[:500]}",
+            payload={"fencing_token": int(run.fencing_token or 0)},
         )
         db.commit()
 

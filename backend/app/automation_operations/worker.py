@@ -271,6 +271,13 @@ def get_tracker() -> WorkerHeartbeatTracker:
     return _tracker
 
 
+def current_instance_id() -> str | None:
+    """当前进程已登记的 Worker 实例标识；未登记返回 None（不伪造实例名）。"""
+    if _tracker is None:
+        return None
+    return _tracker.instance_id
+
+
 async def on_worker_startup(ctx: dict) -> None:
     """ARQ 启动钩子：登记新实例（重启即新实例）。"""
     from app.db.session import SessionLocal
@@ -319,19 +326,19 @@ async def heartbeat_tick(ctx: dict) -> dict:
 
 
 async def record_job_outcome(ctx: dict) -> None:
-    """ARQ after_job_end 钩子：记录任务成功/失败并刷新心跳。"""
+    """ARQ after_job_end 钩子：刷新心跳。
+
+    arq 0.28 的 `after_job_end(ctx)` 不携带执行结果（ctx 仅含 job_id / job_try /
+    enqueue_time / score），因此这里**不判定成功或失败**，只累加任务数并刷新心跳；
+    任务最终状态由任务函数按真实返回值回写 `automation_job_records`。
+    """
     from app.db.session import SessionLocal
 
     tracker = get_tracker()
-    job_result = ctx.get("job_result")
-    job_try = ctx.get("job_try", 1)
     db = SessionLocal()
     try:
-        failed = job_result is None and job_try is not None
-        error = None
-        if failed:
-            error = "job failed without result"
-        tracker.record_job(db, succeeded=not failed, error=error)
+        tracker.jobs_started += 1
+        tracker.beat(db, touch_activity=True)
     except Exception:  # noqa: BLE001
         logger.exception("worker job outcome record failed")
         db.rollback()

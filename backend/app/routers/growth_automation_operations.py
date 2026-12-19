@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from app.auth.context import AuthContext
 from app.auth.dependencies import get_auth_context, require_permission
 from app.automation_governance.config import resolve_brand
-from app.automation_operations import health, recovery, traces, worker
+from app.automation_operations import health, job_records, links, recovery, traces, worker
 from app.db.session import get_db
 from app.growth_execution.service import ApiException
 
@@ -376,6 +376,95 @@ def get_trace(
         return traces_build(db, trace_id, brand_id=brand_id)
     except ValueError as exc:
         raise ApiException(400, "INVALID_TRACE_ID", str(exc))
+
+
+@router.get("/links/search", dependencies=VIEW)
+def search_links(
+    brand_id: uuid.UUID = Query(...),
+    trace_id: str | None = Query(None, max_length=120),
+    arq_job_id: str | None = Query(None, max_length=120),
+    outbox_event_id: uuid.UUID | None = Query(None),
+    business_entity_id: uuid.UUID | None = Query(None),
+    worker_instance_id: str | None = Query(None, max_length=200),
+    uncertain_only: bool = Query(False),
+    limit: int = Query(50, ge=1, le=links.MAX_LIMIT),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """P4-M26 链路检索：Trace / ARQ Job / Outbox Event / 业务实体 / Worker 实例。"""
+    resolve_brand(auth, brand_id)
+    return links.search_links(
+        db,
+        brand_id=brand_id,
+        trace_id=trace_id,
+        arq_job_id=arq_job_id,
+        outbox_event_id=outbox_event_id,
+        business_entity_id=business_entity_id,
+        worker_instance_id=worker_instance_id,
+        uncertain_only=uncertain_only,
+        limit=limit,
+    )
+
+
+@router.get("/job-records/{record_id}", dependencies=VIEW)
+def get_job_record(
+    record_id: uuid.UUID,
+    brand_id: uuid.UUID = Query(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """单条 ARQ 入队记录（含重试关系与不确定标记）。"""
+    resolve_brand(auth, brand_id)
+    row = links.get_job_record(db, brand_id=brand_id, record_id=record_id)
+    if row is None:
+        raise ApiException(404, "JOB_RECORD_NOT_FOUND", "入队记录不存在或不属于该品牌")
+    return links.job_row(row)
+
+
+@router.post("/job-records/{record_id}/reconcile", dependencies=EDIT)
+def reconcile_job_record(
+    record_id: uuid.UUID,
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """核对入队结果不确定的记录（只接受可验证 ARQ Job ID，不自动重投）。"""
+    brand_id = uuid.UUID(str(payload.get("brand_id")))
+    resolve_brand(auth, brand_id)
+    arq_job_id = payload.get("arq_job_id")
+    try:
+        return links.reconcile(
+            db, brand_id=brand_id, record_id=record_id, arq_job_id=arq_job_id
+        )
+    except job_records.JobRecordError as exc:
+        raise ApiException(409, "JOB_RECORD_ERROR", str(exc))
+
+
+@router.post("/job-records/{record_id}/confirm", dependencies=EDIT)
+def confirm_job_record(
+    record_id: uuid.UUID,
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """人工确认不确定入队记录：仅“确认已入队”或“确认放弃”，不触发重投。"""
+    brand_id = uuid.UUID(str(payload.get("brand_id")))
+    resolve_brand(auth, brand_id)
+    action = str(payload.get("action") or "")
+    reason = str(payload.get("reason") or "")
+    if not reason:
+        raise ApiException(422, "REASON_REQUIRED", "人工确认必须填写原因")
+    try:
+        return links.confirm(
+            db,
+            brand_id=brand_id,
+            record_id=record_id,
+            action=action,
+            reason=reason,
+            actor=_actor(auth),
+        )
+    except job_records.JobRecordError as exc:
+        raise ApiException(409, "JOB_RECORD_ERROR", str(exc))
 
 
 @router.get("/recovery-history", dependencies=VIEW)

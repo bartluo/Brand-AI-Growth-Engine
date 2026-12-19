@@ -160,6 +160,9 @@ type Trace = {
   trace_id: string;
   root_kind: string | null;
   linked: boolean;
+  verifiable?: boolean;
+  historical_incomplete?: boolean;
+  uncertain?: boolean;
   unlinked_reason?: string;
   nodes: Array<Record<string, unknown> & { kind: string; id: string }>;
   links?: Record<string, unknown>;
@@ -167,7 +170,56 @@ type Trace = {
   started_at?: string | null;
   finished_at?: string | null;
   final_status?: string | null;
+  failures?: Array<{ kind: string; id: string; reason: string | null }>;
+  unlinked_nodes?: Array<{ kind: string; id: string | null; reason: string }>;
+  retry_timeline?: Array<Record<string, unknown>>;
   recovery_actions?: Array<Record<string, unknown>>;
+};
+
+type JobRecordRow = {
+  record_id: string;
+  trace_id: string;
+  outbox_event_id: string | null;
+  business_entity_type: string;
+  business_entity_id: string;
+  job_name: string;
+  arq_job_id: string | null;
+  state: string;
+  attempt_no: number;
+  worker_instance_id: string | null;
+  last_error: string | null;
+  uncertain: boolean;
+  created_at: string | null;
+};
+
+type LinkSearch = {
+  filters: Record<string, string | null | boolean>;
+  job_records: JobRecordRow[];
+  events: Array<Record<string, unknown> & { event_id: string; historical_unlinked?: boolean }>;
+  runs: Array<Record<string, unknown> & { run_id: string }>;
+  contexts: Array<Record<string, unknown> & { trace_id: string }>;
+  workers: string[];
+  uncertain_records: JobRecordRow[];
+  counts: Record<string, number>;
+};
+
+const JOB_STATE_LABELS: Record<string, string> = {
+  pending: "待入队",
+  enqueued: "已入队",
+  enqueue_uncertain: "入队结果不确定",
+  enqueue_failed: "入队失败",
+  started: "执行中",
+  succeeded: "已成功",
+  failed: "已失败",
+  abandoned: "已放弃",
+};
+
+const NODE_KIND_LABELS: Record<string, string> = {
+  outbox_event: "Outbox 事件",
+  arq_job: "ARQ Job",
+  automation_run: "M17 自动化运行",
+  execution_task: "M16 执行任务",
+  governance_run: "M24 巡检运行",
 };
 
 function formatTime(value: string | null | undefined): string {
@@ -218,6 +270,18 @@ export default function GrowthAutomationOperationsPanel() {
   const [actionMessage, setActionMessage] = useState("");
   const [actionError, setActionError] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
+
+  const [traceQuery, setTraceQuery] = useState("");
+  const [arqJobQuery, setArqJobQuery] = useState("");
+  const [outboxQuery, setOutboxQuery] = useState("");
+  const [entityQuery, setEntityQuery] = useState("");
+  const [workerFilter, setWorkerFilter] = useState("");
+  const [uncertainOnly, setUncertainOnly] = useState(false);
+  const [linkResult, setLinkResult] = useState<LinkSearch | null>(null);
+  const [linkError, setLinkError] = useState("");
+  const [linkBusy, setLinkBusy] = useState(false);
+  const [reconcileJobId, setReconcileJobId] = useState("");
+  const [confirmReason, setConfirmReason] = useState("");
 
   const canEditByRole = useMemo(() => payloadCanAction("generate_content"), []);
   const canRecover = canEditByRole && PermissionsPayload(failurePermissions);
@@ -276,6 +340,71 @@ export default function GrowthAutomationOperationsPanel() {
         });
     },
     [brandId],
+  );
+
+  const searchLinks = useCallback(() => {
+    if (!brandId) return;
+    const params = new URLSearchParams({ brand_id: brandId });
+    if (traceQuery.trim()) params.set("trace_id", traceQuery.trim());
+    if (arqJobQuery.trim()) params.set("arq_job_id", arqJobQuery.trim());
+    if (outboxQuery.trim()) params.set("outbox_event_id", outboxQuery.trim());
+    if (entityQuery.trim()) params.set("business_entity_id", entityQuery.trim());
+    if (workerFilter) params.set("worker_instance_id", workerFilter);
+    if (uncertainOnly) params.set("uncertain_only", "true");
+    setLinkError("");
+    setLinkBusy(true);
+    apiFetch<LinkSearch>(`${API}/links/search?${params.toString()}`)
+      .then(setLinkResult)
+      .catch((e: Error) => {
+        setLinkResult(null);
+        setLinkError(e.message);
+      })
+      .finally(() => setLinkBusy(false));
+  }, [brandId, traceQuery, arqJobQuery, outboxQuery, entityQuery, workerFilter, uncertainOnly]);
+
+  const submitReconcile = useCallback(
+    (record: JobRecordRow) => {
+      if (!brandId) return;
+      setActionMessage("");
+      setActionError("");
+      apiFetch<Record<string, unknown>>(`${API}/job-records/${record.record_id}/reconcile`, {
+        method: "POST",
+        body: JSON.stringify({ brand_id: brandId, arq_job_id: reconcileJobId.trim() || null }),
+      })
+        .then((data) => {
+          setActionMessage(
+            data.requires_manual_confirmation
+              ? "无法通过可验证信息确认原 Job：已转入人工确认流程，未自动重投。"
+              : `已核对入队记录，状态：${String(data.state ?? "—")}`,
+          );
+          searchLinks();
+        })
+        .catch((e: Error) => setActionError(e.message));
+    },
+    [brandId, reconcileJobId, searchLinks],
+  );
+
+  const submitConfirm = useCallback(
+    (record: JobRecordRow, action: "confirm_enqueued" | "abandon") => {
+      if (!brandId) return;
+      if (!confirmReason.trim()) {
+        setActionError("请填写人工确认原因（审计要求）");
+        return;
+      }
+      setActionMessage("");
+      setActionError("");
+      apiFetch<Record<string, unknown>>(`${API}/job-records/${record.record_id}/confirm`, {
+        method: "POST",
+        body: JSON.stringify({ brand_id: brandId, action, reason: confirmReason.trim() }),
+      })
+        .then((data) => {
+          setActionMessage(`人工确认已记录，状态：${String(data.state ?? "—")}`);
+          setConfirmReason("");
+          searchLinks();
+        })
+        .catch((e: Error) => setActionError(e.message));
+    },
+    [brandId, confirmReason, searchLinks],
   );
 
   const submitRetry = useCallback(() => {
@@ -647,9 +776,231 @@ export default function GrowthAutomationOperationsPanel() {
         )}
       </section>
 
+      {/* 6.5 P4-M26 链路检索 */}
+      <section className="card space-y-2" data-testid="operations-link-search">
+        <h2 className="font-medium">执行链路检索</h2>
+        <p className="text-xs text-slate-500">
+          按持久化标识精确检索：Trace ID、ARQ Job ID、Outbox Event ID、业务实体 ID、Worker 实例。
+          不使用标题、创建人或相近时间推测关联。
+        </p>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+          <input
+            data-testid="link-search-trace"
+            className="border rounded px-2 py-1 text-xs font-mono"
+            placeholder="Trace ID"
+            value={traceQuery}
+            onChange={(e) => setTraceQuery(e.target.value)}
+          />
+          <input
+            data-testid="link-search-job"
+            className="border rounded px-2 py-1 text-xs font-mono"
+            placeholder="ARQ Job ID"
+            value={arqJobQuery}
+            onChange={(e) => setArqJobQuery(e.target.value)}
+          />
+          <input
+            data-testid="link-search-outbox"
+            className="border rounded px-2 py-1 text-xs font-mono"
+            placeholder="Outbox Event ID"
+            value={outboxQuery}
+            onChange={(e) => setOutboxQuery(e.target.value)}
+          />
+          <input
+            data-testid="link-search-entity"
+            className="border rounded px-2 py-1 text-xs font-mono"
+            placeholder="业务实体 ID"
+            value={entityQuery}
+            onChange={(e) => setEntityQuery(e.target.value)}
+          />
+          <select
+            data-testid="link-search-worker"
+            className="border rounded px-2 py-1 text-xs"
+            value={workerFilter}
+            onChange={(e) => setWorkerFilter(e.target.value)}
+          >
+            <option value="">全部 Worker 实例</option>
+            {Array.from(new Set([...workers.map((w) => w.instance_id), ...(linkResult?.workers || [])])).map(
+              (id) => (
+                <option key={id} value={id}>
+                  {shortId(id)}
+                </option>
+              ),
+            )}
+          </select>
+          <label className="flex items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              data-testid="link-search-uncertain"
+              checked={uncertainOnly}
+              onChange={(e) => setUncertainOnly(e.target.checked)}
+            />
+            仅看入队结果不确定
+          </label>
+        </div>
+        <button
+          type="button"
+          data-testid="link-search-submit"
+          className="border rounded px-3 py-1 text-sm"
+          disabled={linkBusy || !brandId}
+          onClick={searchLinks}
+        >
+          检索
+        </button>
+        {linkError ? <ErrorState message={linkError} /> : null}
+        {linkResult ? (
+          <div className="space-y-2 text-xs" data-testid="link-search-result">
+            <div className="text-slate-600">
+              Job 记录 {linkResult.counts.job_records} · Outbox 事件 {linkResult.counts.events} · 自动化运行{" "}
+              {linkResult.counts.runs} · 追踪上下文 {linkResult.counts.contexts} · 不确定{" "}
+              {linkResult.counts.uncertain}
+            </div>
+            {linkResult.job_records.length === 0 ? (
+              <EmptyState label="未匹配到入队记录（不做模糊匹配）" />
+            ) : (
+              <table className="w-full text-xs">
+                <thead className="text-slate-500">
+                  <tr>
+                    <th className="text-left">入队时间</th>
+                    <th className="text-left">任务</th>
+                    <th className="text-left">ARQ Job</th>
+                    <th className="text-left">状态</th>
+                    <th className="text-right">第 N 次</th>
+                    <th className="text-left">Worker</th>
+                    <th className="text-left">Trace</th>
+                    <th className="text-left">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {linkResult.job_records.map((r) => (
+                    <tr key={r.record_id} className="border-t" data-testid="job-record-item">
+                      <td>{formatTime(r.created_at)}</td>
+                      <td>{r.job_name}</td>
+                      <td className="font-mono">{shortId(r.arq_job_id)}</td>
+                      <td>
+                        <span
+                          className={
+                            r.uncertain
+                              ? "px-2 py-0.5 rounded bg-amber-100 text-amber-700"
+                              : "px-2 py-0.5 rounded bg-slate-100 text-slate-700"
+                          }
+                        >
+                          {JOB_STATE_LABELS[r.state] || r.state}
+                        </span>
+                      </td>
+                      <td className="text-right">{r.attempt_no}</td>
+                      <td className="font-mono">{shortId(r.worker_instance_id)}</td>
+                      <td className="font-mono">{shortId(r.trace_id)}</td>
+                      <td>
+                        <button
+                          type="button"
+                          data-testid="job-record-trace"
+                          className="border rounded px-2 py-0.5"
+                          onClick={() => openTrace(r.trace_id)}
+                        >
+                          查看链路
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {linkResult.uncertain_records.length > 0 ? (
+              <div className="border rounded p-2 space-y-2" data-testid="uncertain-records">
+                <div className="font-medium text-amber-700">
+                  入队结果不确定（{linkResult.uncertain_records.length}）：需核对或人工确认，禁止盲目重投。
+                </div>
+                {linkResult.uncertain_records.map((r) => (
+                  <div key={r.record_id} className="space-y-1" data-testid="uncertain-record">
+                    <div className="font-mono">
+                      {shortId(r.record_id)} · {r.job_name} · {r.business_entity_type}/
+                      {shortId(r.business_entity_id)}
+                      {r.last_error ? ` · ${r.last_error}` : ""}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        data-testid="reconcile-job-id"
+                        className="border rounded px-2 py-1 text-xs font-mono"
+                        placeholder="可验证的 ARQ Job ID（留空=无法核对）"
+                        value={reconcileJobId}
+                        onChange={(e) => setReconcileJobId(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        data-testid="reconcile-submit"
+                        className="border rounded px-2 py-0.5"
+                        disabled={!canRecover}
+                        onClick={() => submitReconcile(r)}
+                      >
+                        核对原 Job
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        data-testid="confirm-reason"
+                        className="border rounded px-2 py-1 text-xs"
+                        placeholder="人工确认原因（审计必填）"
+                        value={confirmReason}
+                        onChange={(e) => setConfirmReason(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        data-testid="confirm-enqueued"
+                        className="border rounded px-2 py-0.5"
+                        disabled={!canRecover}
+                        onClick={() => submitConfirm(r, "confirm_enqueued")}
+                      >
+                        确认已入队
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="confirm-abandon"
+                        className="border rounded px-2 py-0.5"
+                        disabled={!canRecover}
+                        onClick={() => submitConfirm(r, "abandon")}
+                      >
+                        确认放弃
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {actionMessage ? (
+                  <div className="text-emerald-700" data-testid="link-action-message">
+                    {actionMessage}
+                  </div>
+                ) : null}
+                {actionError ? (
+                  <div className="text-red-600" data-testid="link-action-error">
+                    {actionError}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
+
       {/* 7. 执行链路详情 + 8. 人工重试与恢复 */}
       <section className="card space-y-2" data-testid="operations-trace">
         <h2 className="font-medium">执行链路详情</h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            data-testid="trace-id-input"
+            className="border rounded px-2 py-1 text-xs font-mono"
+            placeholder="按 Trace ID 打开链路"
+            value={traceQuery}
+            onChange={(e) => setTraceQuery(e.target.value)}
+          />
+          <button
+            type="button"
+            data-testid="trace-open"
+            className="border rounded px-2 py-0.5 text-xs"
+            disabled={!brandId || !traceQuery.trim()}
+            onClick={() => openTrace(traceQuery.trim())}
+          >
+            打开
+          </button>
+        </div>
         {traceError ? <ErrorState message={traceError} /> : null}
         {trace ? (
           <>
@@ -661,6 +1012,27 @@ export default function GrowthAutomationOperationsPanel() {
                 </div>
                 <div>
                   开始：{formatTime(trace.started_at)} · 结束：{formatTime(trace.finished_at)}
+                </div>
+                <div className="flex flex-wrap gap-2" data-testid="trace-flags">
+                  <span
+                    className={`px-2 py-0.5 rounded ${
+                      trace.verifiable
+                        ? "bg-emerald-100 text-emerald-700"
+                        : "bg-slate-200 text-slate-700"
+                    }`}
+                  >
+                    {trace.verifiable ? "链路可验证" : "链路不可完整验证"}
+                  </span>
+                  {trace.historical_incomplete ? (
+                    <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-700" data-testid="trace-historical-incomplete">
+                      历史链路不完整（缺少追踪字段，未伪造补齐）
+                    </span>
+                  ) : null}
+                  {trace.uncertain ? (
+                    <span className="px-2 py-0.5 rounded bg-red-100 text-red-700" data-testid="trace-uncertain">
+                      执行结果不确定（需人工确认，禁止盲目重放）
+                    </span>
+                  ) : null}
                 </div>
                 <div className="text-slate-600" data-testid="trace-links">
                   {Object.entries(trace.links || {}).map(([k, v]) => (
@@ -674,12 +1046,60 @@ export default function GrowthAutomationOperationsPanel() {
                 </div>
                 <div className="space-y-1" data-testid="trace-nodes">
                   {trace.nodes.map((n) => (
-                    <div key={`${n.kind}-${n.id}`} className="border-t pt-1">
-                      {n.kind} · {shortId(n.id)}
-                      {n.status ? ` · ${String(n.status)}` : ""}
+                    <div key={`${n.kind}-${n.id}`} className="border-t pt-1" data-testid="trace-node">
+                      <span className="font-medium">{NODE_KIND_LABELS[n.kind] || n.kind}</span> ·{" "}
+                      <span className="font-mono">{shortId(n.id)}</span>
+                      {n.status ? ` · 状态 ${String(n.status)}` : ""}
+                      {n.state ? ` · ${JOB_STATE_LABELS[String(n.state)] || String(n.state)}` : ""}
+                      {n.worker_instance_id ? ` · Worker ${shortId(String(n.worker_instance_id))}` : ""}
+                      {n.arq_job_id ? ` · Job ${shortId(String(n.arq_job_id))}` : ""}
+                      {n.fencing_token !== undefined ? ` · fencing ${String(n.fencing_token)}` : ""}
                     </div>
                   ))}
                 </div>
+                {trace.failures && trace.failures.length > 0 ? (
+                  <div className="text-red-600" data-testid="trace-failures">
+                    失败节点：
+                    {trace.failures.map((f) => (
+                      <div key={`${f.kind}-${f.id}`}>
+                        · {NODE_KIND_LABELS[f.kind] || f.kind} {shortId(f.id)}：{f.reason || "未记录原因"}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {trace.unlinked_nodes && trace.unlinked_nodes.length > 0 ? (
+                  <div className="text-amber-700" data-testid="trace-unlinked-nodes">
+                    未关联节点：
+                    {trace.unlinked_nodes.map((u, idx) => (
+                      <div key={`${u.kind}-${u.id ?? idx}`}>
+                        · {NODE_KIND_LABELS[u.kind] || u.kind} {u.id ? shortId(u.id) : "—"}：{u.reason}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {trace.retry_timeline && trace.retry_timeline.length > 0 ? (
+                  <div data-testid="trace-retry-timeline">
+                    入队重试时间线：
+                    {trace.retry_timeline.map((t, idx) => (
+                      <div key={`${String(t.record_id ?? idx)}`}>
+                        · 第 {String(t.attempt_no)} 次 · {formatTime(String(t.at ?? ""))} ·{" "}
+                        {JOB_STATE_LABELS[String(t.state)] || String(t.state)} · Job{" "}
+                        {shortId(String(t.arq_job_id ?? ""))}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {trace.recovery_actions && trace.recovery_actions.length > 0 ? (
+                  <div data-testid="trace-recovery-actions">
+                    恢复/人工操作：
+                    {trace.recovery_actions.map((a, idx) => (
+                      <div key={`${String(a.id ?? idx)}`}>
+                        · {String(a.action)} · {String(a.status_before)} → {String(a.status_after)} ·{" "}
+                        {String(a.result)} · {String(a.reason || "—")}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             ) : (
               <div className="text-xs text-amber-700" data-testid="trace-unlinked">
@@ -688,7 +1108,7 @@ export default function GrowthAutomationOperationsPanel() {
             )}
           </>
         ) : (
-          <p className="text-xs text-slate-500">选择失败任务后查看链路。</p>
+          <p className="text-xs text-slate-500">选择失败任务或输入 Trace ID 查看链路。</p>
         )}
 
         {selectedFailure ? (

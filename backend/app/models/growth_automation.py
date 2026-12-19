@@ -183,6 +183,10 @@ class GrowthAutomationEvent(Base):
     # 领取
     claimed_by: Mapped[str | None] = mapped_column(String(120))
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # P4-M26 追踪上下文（历史事件为 NULL：明确标记为“历史链路不完整”）
+    trace_id: Mapped[str | None] = mapped_column(String(120))
+    correlation_id: Mapped[str | None] = mapped_column(String(120))
+    causation_id: Mapped[str | None] = mapped_column(String(120))
     # 时间
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -206,6 +210,8 @@ class GrowthAutomationRun(Base):
         # 幂等键唯一
         Index("uq_growth_automation_runs_idempotent", "idempotent_key", unique=True),
         Index("ix_growth_automation_runs_event", "event_id"),
+        # P4-M26 追踪：按 trace_id 反查运行实例（历史记录为 NULL，允许为空）
+        Index("ix_growth_automation_runs_trace", "trace_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -246,6 +252,12 @@ class GrowthAutomationRun(Base):
     # 租约
     lease_token: Mapped[str | None] = mapped_column(String(120))
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # P4-M26 Fencing：每次领取单调递增，业务写入前校验当前执行权（旧 Worker 不得覆盖）
+    fencing_token: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # P4-M26 追踪：承接 Outbox 事件建立的 trace_id（历史记录为 NULL）
+    trace_id: Mapped[str | None] = mapped_column(String(120))
+    # 当前持租约的 Worker 实例标识（历史记录为 NULL）
+    worker_instance_id: Mapped[str | None] = mapped_column(String(200))
     # 时间
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
