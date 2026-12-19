@@ -304,7 +304,7 @@ def governed_claim_runs(
             # 避免多个 Worker 按同一份旧 running 数量并发超额领取。
             db.execute(
                 text("SELECT pg_advisory_xact_lock(:key)"),
-                {"key": int.from_bytes(brand_id.bytes[:8], "big", signed=False)},
+                {"key": int.from_bytes(brand_id.bytes[:8], "big", signed=False) & 0x7FFFFFFFFFFFFFFF},
             )
             policy = get_effective_policy(db, scope=SCOPE_BRAND, scope_key=str(brand_id))
             brand_metrics = collect_brand_metrics(db, brand_id=brand_id, policy=policy)

@@ -152,6 +152,23 @@ def _max_version(db: Session, scope: str, scope_key: str) -> int:
     return int(value or 0)
 
 
+def _resolve_current(db: Session, policy_id: uuid.UUID) -> AutomationCapacityPolicy:
+    """按策略作用域定位最新版本，允许调用方传入历史版本 ID。"""
+    row = db.get(AutomationCapacityPolicy, policy_id)
+    if row is None:
+        raise CapacityPolicyError("策略不存在")
+    current = db.scalar(
+        select(AutomationCapacityPolicy)
+        .where(
+            AutomationCapacityPolicy.scope == row.scope,
+            AutomationCapacityPolicy.scope_key == row.scope_key,
+        )
+        .order_by(AutomationCapacityPolicy.version.desc())
+        .limit(1)
+    )
+    return current or row
+
+
 def _latest(db: Session, scope: str, scope_key: str, *, enabled_only: bool = False) -> AutomationCapacityPolicy | None:
     stmt = select(AutomationCapacityPolicy).where(
         AutomationCapacityPolicy.scope == scope,
@@ -228,9 +245,7 @@ def update_policy(
     name: str | None = None,
 ) -> AutomationCapacityPolicy:
     """追加新版本；不修改任何历史版本。"""
-    current = db.get(AutomationCapacityPolicy, policy_id)
-    if current is None:
-        raise CapacityPolicyError("策略不存在")
+    current = _resolve_current(db, policy_id)
     clean = validate_config(current.scope, config)
     version = _max_version(db, current.scope, current.scope_key) + 1
     row = AutomationCapacityPolicy(
@@ -254,9 +269,7 @@ def update_policy(
 
 
 def set_enabled(db: Session, *, policy_id: uuid.UUID, enabled: bool, actor: str) -> AutomationCapacityPolicy:
-    current = db.get(AutomationCapacityPolicy, policy_id)
-    if current is None:
-        raise CapacityPolicyError("策略不存在")
+    current = _resolve_current(db, policy_id)
     if current.enabled == enabled:
         return current
     version = _max_version(db, current.scope, current.scope_key) + 1
@@ -282,9 +295,7 @@ def set_enabled(db: Session, *, policy_id: uuid.UUID, enabled: bool, actor: str)
 
 def restore_version(db: Session, *, policy_id: uuid.UUID, version: int, actor: str) -> AutomationCapacityPolicy:
     """恢复历史配置为新版本，历史记录保持不变。"""
-    current = db.get(AutomationCapacityPolicy, policy_id)
-    if current is None:
-        raise CapacityPolicyError("策略不存在")
+    current = _resolve_current(db, policy_id)
     target = db.scalar(
         select(AutomationCapacityPolicy).where(
             AutomationCapacityPolicy.scope == current.scope,

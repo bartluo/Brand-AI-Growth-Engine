@@ -489,7 +489,7 @@ def test_retry_resources_isolated_from_normal(tmp_path):
 def test_retry_cap_rejects_new_retry():
     with SessionLocal() as db:
         for _ in range(5):
-            make_run(db, BRAND_A, retry_count=1, status="retrying")
+            make_run(db, BRAND_A, retry_count=1, status="pending")
         set_policy(
             db, scope=SCOPE_GLOBAL, scope_key=SCOPE_GLOBAL,
             config={"max_retry_ratio": 0.1},
