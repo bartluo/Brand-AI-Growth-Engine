@@ -54,9 +54,13 @@ class WorkerHeartbeatTracker:
     `beat()` 由周期任务或任务结束回调调用；`mark_stopped()` 在进程关闭时调用。
     """
 
-    def __init__(self, instance_id: str | None = None, queue_name: str = "") -> None:
+    def __init__(
+        self, instance_id: str | None = None, queue_name: str = "", max_concurrency: int = 0
+    ) -> None:
         self.instance_id = instance_id or new_instance_id()
         self.queue_name = queue_name
+        # P4-M27: Worker 申报的真实执行能力；0 表示未申报，不伪造容量
+        self.max_concurrency = max(0, int(max_concurrency))
         self.hostname = socket.gethostname()
         self.pid = os.getpid()
         self.jobs_started = 0
@@ -75,6 +79,7 @@ class WorkerHeartbeatTracker:
             pid=self.pid,
             queue_name=self.queue_name,
             status=WORKER_STATUS_RUNNING,
+            max_concurrency=self.max_concurrency,
         )
         stmt = stmt.on_conflict_do_update(
             index_elements=[WorkerHeartbeat.instance_id],
@@ -83,6 +88,7 @@ class WorkerHeartbeatTracker:
                 "last_heartbeat_at": func.now(),
                 "stopped_at": None,
                 "updated_at": func.now(),
+                "max_concurrency": self.max_concurrency,
             },
         )
         db.execute(stmt)
@@ -111,8 +117,15 @@ class WorkerHeartbeatTracker:
         db.commit()
         return self._load(db)
 
-    def record_job(self, db: Session, *, succeeded: bool, error: str | None = None) -> None:
-        """记录一次任务结果并立即刷新心跳与活动时间。"""
+    def record_job(
+        self,
+        db: Session,
+        *,
+        succeeded: bool,
+        error: str | None = None,
+        duration_seconds: float | None = None,
+    ) -> None:
+        """记录一次任务结果并立即刷新心跳、活动时间与容量统计。"""
         self.jobs_started += 1
         if succeeded:
             self.jobs_succeeded += 1
@@ -120,7 +133,33 @@ class WorkerHeartbeatTracker:
             self.jobs_failed += 1
             if error:
                 self.last_error = error[:2000]
+        values: dict = {
+            "window_succeeded": WorkerHeartbeat.window_succeeded + (1 if succeeded else 0),
+            "window_failed": WorkerHeartbeat.window_failed + (0 if succeeded else 1),
+        }
+        if duration_seconds is not None:
+            values["last_job_duration_seconds"] = max(0.0, float(duration_seconds))
+        db.execute(
+            update(WorkerHeartbeat)
+            .where(WorkerHeartbeat.instance_id == self.instance_id)
+            .values(**values)
+        )
+        db.commit()
         self.beat(db, touch_activity=True)
+
+    def set_concurrency(self, db: Session, *, delta: int) -> None:
+        """原子增减当前并发使用量；下限为 0，避免异常回调把容量减成负数。"""
+        db.execute(
+            update(WorkerHeartbeat)
+            .where(WorkerHeartbeat.instance_id == self.instance_id)
+            .values(
+                current_concurrency=func.greatest(
+                    0, WorkerHeartbeat.current_concurrency + int(delta)
+                ),
+                updated_at=func.now(),
+            )
+        )
+        db.commit()
 
     def mark_stopped(self, db: Session) -> None:
         """标记本实例已停止（只影响本实例记录）。"""
@@ -283,6 +322,11 @@ async def on_worker_startup(ctx: dict) -> None:
     from app.db.session import SessionLocal
 
     tracker = get_tracker()
+    # P4-M27: 从 ARQ WorkerSettings 读取申报的真实并发能力
+    settings = ctx.get("settings")
+    max_jobs = int(getattr(settings, "max_jobs", 0) or 0)
+    if max_jobs > 0:
+        tracker.max_concurrency = max_jobs
     db = SessionLocal()
     try:
         tracker.register(db)
@@ -326,19 +370,43 @@ async def heartbeat_tick(ctx: dict) -> dict:
 
 
 async def record_job_outcome(ctx: dict) -> None:
-    """ARQ after_job_end 钩子：刷新心跳。
+    """ARQ after_job_end 钩子：刷新心跳并回收真实并发占用。
 
-    arq 0.28 的 `after_job_end(ctx)` 不携带执行结果（ctx 仅含 job_id / job_try /
-    enqueue_time / score），因此这里**不判定成功或失败**，只累加任务数并刷新心跳；
-    任务最终状态由任务函数按真实返回值回写 `automation_job_records`。
+    arq 0.28 的 `after_job_end(ctx)` 不携带执行结果；成功/失败由任务函数按真实
+    返回值回写 `automation_job_records`，这里按 ARQ Job ID 反查真实终态，查不到
+    时不判定成功或失败，绝不伪造结果。
     """
     from app.db.session import SessionLocal
+    from app.models.automation_operations import JOB_STATE_SUCCEEDED, AutomationJobRecord
+    from sqlalchemy import select
+    from time import monotonic
 
     tracker = get_tracker()
     db = SessionLocal()
     try:
-        tracker.jobs_started += 1
-        tracker.beat(db, touch_activity=True)
+        tracker.set_concurrency(db, delta=-1)
+        duration: float | None = None
+        started = ctx.get("_m27_started_at")
+        if isinstance(started, (int, float)):
+            duration = max(0.0, monotonic() - float(started))
+
+        succeeded: bool | None = None
+        job_id = ctx.get("job_id")
+        if job_id:
+            state = db.scalar(
+                select(AutomationJobRecord.state).where(
+                    AutomationJobRecord.arq_job_id == str(job_id)
+                )
+            )
+            if state == JOB_STATE_SUCCEEDED:
+                succeeded = True
+            elif state is not None:
+                succeeded = False
+
+        if succeeded is None:
+            tracker.beat(db, touch_activity=True)
+        else:
+            tracker.record_job(db, succeeded=succeeded, duration_seconds=duration)
     except Exception:  # noqa: BLE001
         logger.exception("worker job outcome record failed")
         db.rollback()

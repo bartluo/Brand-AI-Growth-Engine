@@ -27,6 +27,8 @@ const state = vi.hoisted(() => ({
   traceUnlinkedNodes: [] as Array<{ kind: string; id: string | null; reason: string }>,
   traceRetryTimeline: [] as Array<Record<string, unknown>>,
   traceRecoveryActions: [] as Array<Record<string, unknown>>,
+  capacityPressure: "elevated",
+  capacityPolicies: [] as Array<Record<string, unknown>>,
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -36,6 +38,7 @@ vi.mock("@/lib/api", () => ({
     if (url.startsWith("/api/v1/brands")) {
       return { items: state.brands, total: state.brands.length };
     }
+    if (url.includes("/capacity/")) return capacityResponse(url, state, method);
     if (url.includes("/operations/overview")) return overviewPayload();
     if (url.includes("/operations/workers")) {
       return { items: workerRows(), summary: { total: 2, running: 1, stale: 1, stopped: 0 } };
@@ -110,6 +113,121 @@ vi.mock("@/lib/api", () => ({
     throw new Error(`unexpected url ${url}`);
   }),
 }));
+
+function capacityResponse(url: string, s: typeof state, method: string) {
+  if (url.includes("/capacity/overview")) {
+    return {
+      queue: {
+        pending: 5,
+        running: 2,
+        retrying: 1,
+        failed: 1,
+        dead_letter: 0,
+        usage: 0.3,
+        oldest_pending_wait_seconds: 42,
+      },
+      pressure_state: s.capacityPressure,
+      recover_streak: 0,
+      workers: {
+        total: 2,
+        healthy: 2,
+        available_capacity: 12,
+        total_capacity: 16,
+        used_concurrency: 4,
+        usage_ratio: 0.25,
+      },
+    };
+  }
+  if (url.includes("/capacity/brands")) {
+    return {
+      brand_id: "brand-1",
+      pending: 3,
+      running: 1,
+      retrying: 1,
+      failed: 0,
+      dead_letter: 0,
+      max_concurrency: 4,
+      max_pending: 50,
+      concurrency_usage: 0.25,
+      pending_usage: 0.06,
+      usage: 0.25,
+      oldest_pending_wait_seconds: 42,
+      throughput_per_minute: 3,
+      failure_ratio: 0,
+      priority: 100,
+      at_capacity: false,
+    };
+  }
+  if (url.includes("/capacity/retries")) {
+    return {
+      retrying: 1,
+      total: 9,
+      retry_ratio: 0.11,
+      max_retry_ratio: 0.3,
+      retry_resources_exhausted: false,
+      dead_letter: 0,
+    };
+  }
+  if (url.includes("/capacity/workers")) {
+    return {
+      items: [
+        {
+          instance_id: "worker-1",
+          capacity_state: "healthy",
+          current_concurrency: 2,
+          max_concurrency: 8,
+          usage: 0.25,
+          failure_ratio: 0.05,
+          jobs_failed: 1,
+          last_heartbeat_at: "2026-12-19T02:00:00+00:00",
+        },
+      ],
+    };
+  }
+  if (url.includes("/capacity/trends")) {
+    return {
+      items: [
+        {
+          captured_at: "2026-12-19T02:00:00+00:00",
+          scope: "global",
+          scope_key: "global",
+          pressure_state: "normal",
+          metrics: { queue_length: 5 },
+        },
+      ],
+    };
+  }
+  if (url.includes("/capacity/policies")) {
+    if (method === "GET") {
+      return { items: s.capacityPolicies, total: s.capacityPolicies.length };
+    }
+    return {
+      id: "policy-1",
+      scope: "brand",
+      scope_key: "brand-1",
+      name: "品牌容量",
+      config: { max_concurrency: 4 },
+      version: 1,
+      enabled: true,
+      created_by: "user-1",
+      updated_at: null,
+    };
+  }
+  if (url.includes("/capacity/protection-events")) {
+    return {
+      items: [
+        {
+          id: "event-1",
+          event_type: "capacity.protection_applied",
+          reason: "队列高水位",
+          created_at: "2026-12-19T02:00:00+00:00",
+          details: { measure: "pause_new_claim" },
+        },
+      ],
+    };
+  }
+  return {};
+}
 
 function overviewPayload() {
   const unavailable = state.level === "unavailable";
@@ -376,6 +494,8 @@ beforeEach(() => {
   state.traceUnlinkedNodes = [];
   state.traceRetryTimeline = [];
   state.traceRecoveryActions = [];
+  state.capacityPressure = "elevated";
+  state.capacityPolicies = [];
   loginAs("super_admin");
 });
 
@@ -754,6 +874,48 @@ describe("P4-M26 执行链路检索与故障恢复展示", () => {
     const recovery = screen.getByTestId("trace-recovery-actions");
     expect(recovery.textContent).toContain("manual_retry");
     expect(recovery.textContent).toContain("failed → pending");
+  });
+
+  it("容量治理区域使用真实 API 数据并展示压力状态", async () => {
+    await renderAndWait();
+    const section = await screen.findByTestId("capacity-governance");
+    expect(within(section).getByTestId("capacity-overview").textContent).toContain("升高");
+    expect(within(section).getByTestId("capacity-overview").textContent).toContain("12");
+    expect(within(section).getByTestId("capacity-workers").textContent).toContain("worker-1");
+    expect(within(section).getByTestId("capacity-protection-events").textContent).toContain(
+      "pause_new_claim",
+    );
+    const capacityCalls = state.calls.filter((call) => call.url.includes("/capacity/"));
+    expect(capacityCalls.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it("容量策略列表来自 API，支持创建策略请求", async () => {
+    state.capacityPolicies = [
+      {
+        id: "policy-1",
+        scope: "brand",
+        scope_key: "brand-1",
+        name: "品牌容量",
+        config: { max_concurrency: 4 },
+        version: 2,
+        enabled: true,
+        created_by: "user-1",
+        updated_at: null,
+      },
+    ];
+    await renderAndWait();
+    const section = await screen.findByTestId("capacity-governance");
+    await waitFor(() =>
+      expect(within(section).getByTestId("capacity-policies").textContent).toContain("v2"),
+    );
+    fireEvent.click(within(section).getByRole("button", { name: "创建策略" }));
+    await waitFor(() =>
+      expect(
+        state.calls.some(
+          (call) => call.url.includes("/capacity/policies") && call.method === "POST",
+        ),
+      ).toBe(true),
+    );
   });
 
   it("链路节点来自持久化记录并展示 fencing 版本", async () => {

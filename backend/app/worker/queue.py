@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -1536,8 +1537,21 @@ async def _m25_heartbeat_tick(ctx: dict) -> dict:
 
 
 async def _m26_on_job_start(ctx: dict) -> None:
-    """P4-M26：Worker 开始执行时按 ARQ Job ID 反查入队记录并标记执行权归属。"""
+    """P4-M26：标记执行权归属；P4-M27：登记真实并发占用与开始时间。"""
+    from time import monotonic
+
     from app.automation_operations import job_records, worker as operations_worker
+
+    ctx["_m27_started_at"] = monotonic()
+    tracker = operations_worker.get_tracker()
+    db = SessionLocal()
+    try:
+        tracker.set_concurrency(db, delta=1)
+    except Exception:  # noqa: BLE001 - 容量统计失败不得中断业务执行
+        logger.exception("capacity concurrency record failed")
+        db.rollback()
+    finally:
+        db.close()
 
     job_id = ctx.get("job_id")
     if not job_id:
@@ -1557,6 +1571,23 @@ async def _m26_after_job_end(ctx: dict) -> None:
     from app.automation_operations import worker as operations_worker
 
     await operations_worker.record_job_outcome(ctx)
+
+
+async def _m27_capacity_tick(ctx: dict) -> dict:
+    """P4-M27：周期采集容量快照并执行自动保护（只写控制面数据）。"""
+    from app.automation_capacity.protection import capacity_tick
+    from app.db.session import SessionLocal
+
+    db = SessionLocal()
+    try:
+        result = capacity_tick(db)
+        return result
+    except Exception:  # noqa: BLE001 - 容量治理失败不得中断其他调度
+        logger.exception("capacity tick failed")
+        db.rollback()
+        return {"status": "failed"}
+    finally:
+        db.close()
 
 
 class WorkerSettings:
@@ -1598,6 +1629,10 @@ class WorkerSettings:
     max_tries = 3
     job_timeout = 600
     retry_jobs = True
+    # P4-M27: 真实并发能力；Worker 注册时申报，容量使用率据此计算
+    max_jobs = int(os.getenv("ARQ_MAX_JOBS", "16"))
+    # P4-M27: 容量快照与自动保护周期任务
+    cron_jobs.append(cron(_m27_capacity_tick, second={0, 30}))
     # P4-M25：Worker 运行状态观测（启动登记新实例 / 关闭标记停止 / 任务结果计数）
     on_startup = _m25_on_startup
     on_shutdown = _m25_on_shutdown

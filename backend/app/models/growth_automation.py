@@ -268,6 +268,8 @@ class GrowthAutomationRun(Base):
     manual_review_reason: Mapped[str | None] = mapped_column(Text)
     manual_review_by: Mapped[str | None] = mapped_column(String(120))
     manual_review_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # P4-M27 容量治理：允许延迟的任务保留原状态，仅在 eligible_at 前不可领取
+    eligible_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

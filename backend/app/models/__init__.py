@@ -132,6 +132,13 @@ from app.models.automation_operations import (
     WorkerHeartbeat,
 )
 
+from app.models.capacity_governance import (
+    AutomationCapacityEvent,
+    AutomationCapacityPolicy,
+    AutomationCapacitySnapshot,
+    AutomationSchedulingDecision,
+)
+
 __all__ = [
     "Brand", "Product", "BrandFact",
     "KnowledgeDocument", "KnowledgeChunk",

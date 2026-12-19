@@ -205,7 +205,11 @@ def _unsatisfied_dependencies(
 # 领取
 # ============================================================
 
-def claim_runs(limit: int = RUN_CLAIM_LIMIT) -> list[uuid.UUID]:
+def claim_runs(
+    limit: int = RUN_CLAIM_LIMIT,
+    *,
+    allowed_brand_ids: set[uuid.UUID] | None = None,
+) -> list[uuid.UUID]:
     """领取可执行运行实例（pending + 租约过期 running + 可恢复 waiting）。
 
     - 跳过 `manual_review`（人工控制状态，自动 Worker 不得抢占）
@@ -215,9 +219,7 @@ def claim_runs(limit: int = RUN_CLAIM_LIMIT) -> list[uuid.UUID]:
     now = _now()
     deadline = _lease_deadline()
     with SessionLocal() as db:
-        rows = db.execute(
-            select(GrowthAutomationRun)
-            .where(
+        claim_stmt = select(GrowthAutomationRun).where(
                 (
                     (
                         (GrowthAutomationRun.status == "pending")
@@ -239,7 +241,15 @@ def claim_runs(limit: int = RUN_CLAIM_LIMIT) -> list[uuid.UUID]:
                     )
                 )
                 & (GrowthAutomationRun.status != "manual_review")
-            )
+                & (
+                    GrowthAutomationRun.eligible_at.is_(None)
+                    | (GrowthAutomationRun.eligible_at <= now)
+                )
+        )
+        if allowed_brand_ids is not None:
+            claim_stmt = claim_stmt.where(GrowthAutomationRun.brand_id.in_(allowed_brand_ids))
+        rows = db.execute(
+            claim_stmt
             .order_by(GrowthAutomationRun.created_at)
             .limit(limit)
             .with_for_update(skip_locked=True)
@@ -594,7 +604,9 @@ async def dispatch_due_automation_runs(ctx: dict) -> dict:
     P4-M26：执行时携带领取阶段的 `lease_token` 与 `fencing_token`，
     租约被其它 Worker 接管后旧执行权自动失效（见 `_commit_with_fencing`）。
     """
-    claimed = claim_runs()
+    from app.automation_capacity.scheduler import governed_claim_runs
+
+    claimed = governed_claim_runs(claim_fn=claim_runs)
     results: dict[str, int] = {}
     for run_id in claimed:
         fencing: int | None = None

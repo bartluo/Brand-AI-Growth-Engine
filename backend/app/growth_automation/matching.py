@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -83,6 +83,20 @@ def _ensure_run(
     if existing is not None:
         return existing
 
+    # P4-M27: 入队前容量门控。幂等命中直接返回已有实例，不重复检查。
+    from app.automation_capacity.scheduler import enforce_enqueue_capacity
+
+    entity_id = uuid.uuid4()
+    decision = enforce_enqueue_capacity(
+        db,
+        brand_id=rule.brand_id,
+        entity_id=entity_id,
+        entity_type="automation_run",
+    )
+    eligible_at = None
+    if decision.decision == "delay" and decision.defer_seconds > 0:
+        eligible_at = datetime.now(timezone.utc) + timedelta(seconds=decision.defer_seconds)
+
     run = GrowthAutomationRun(
         rule_id=rule.id,
         rule_version=rule.current_version,
@@ -95,6 +109,8 @@ def _ensure_run(
         retry_count=0,
         # P4-M26：运行实例承接事件建立的 trace_id（历史事件为 NULL → 保持 NULL）
         trace_id=getattr(event, "trace_id", None),
+        # P4-M27：安全延迟不删除任务、不伪造状态，只推迟可领取时间
+        eligible_at=eligible_at,
     )
     db.add(run)
     db.flush()

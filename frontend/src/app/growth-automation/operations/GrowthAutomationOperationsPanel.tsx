@@ -247,6 +247,443 @@ function PermissionsPayload(p: { can_retry?: boolean } | null | undefined): bool
   return Boolean(p?.can_retry);
 }
 
+type CapacityOverview = {
+  queue: Record<string, unknown>;
+  pressure_state: string;
+  recover_streak: number;
+  workers: {
+    total: number;
+    healthy: number;
+    available_capacity: number;
+    total_capacity: number;
+    used_concurrency: number;
+    usage_ratio: number;
+  };
+};
+
+type CapacityPolicy = {
+  id: string;
+  scope: string;
+  scope_key: string;
+  name: string;
+  config: Record<string, unknown>;
+  version: number;
+  enabled: boolean;
+  created_by: string;
+  updated_at: string | null;
+};
+
+type CapacityEvent = {
+  id: string;
+  event_type: string;
+  reason: string;
+  created_at: string;
+  details: Record<string, unknown> | null;
+};
+
+const PRESSURE_LABELS: Record<string, string> = {
+  normal: "正常",
+  elevated: "升高",
+  overloaded: "过载",
+  recovering: "恢复中",
+  unavailable: "不可用",
+};
+
+const WORKER_CAPACITY_LABELS: Record<string, string> = {
+  healthy: "健康",
+  busy: "繁忙",
+  saturated: "饱和",
+  stale: "失联",
+  unavailable: "不可用",
+};
+
+// P4-M27 容量治理区域：全部数据来自 /capacity/* 真实 API，不展示静态假数据。
+function CapacityGovernanceSection({
+  brandId,
+  canEdit,
+}: {
+  brandId: string | null;
+  canEdit: boolean;
+}) {
+  const [overview, setOverview] = useState<CapacityOverview | null>(null);
+  const [brandMetrics, setBrandMetrics] = useState<Record<string, unknown> | null>(null);
+  const [retryMetrics, setRetryMetrics] = useState<Record<string, unknown> | null>(null);
+  const [workers, setWorkers] = useState<Array<Record<string, unknown>>>([]);
+  const [trends, setTrends] = useState<Array<Record<string, unknown>>>([]);
+  const [trendScope, setTrendScope] = useState<"global" | "brand">("global");
+  const [policies, setPolicies] = useState<CapacityPolicy[]>([]);
+  const [versions, setVersions] = useState<CapacityPolicy[]>([]);
+  const [events, setEvents] = useState<CapacityEvent[]>([]);
+  const [selectedPolicy, setSelectedPolicy] = useState<CapacityPolicy | null>(null);
+  const [draftScope, setDraftScope] = useState("global");
+  const [draftName, setDraftName] = useState("");
+  const [draftConfig, setDraftConfig] = useState("{}");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(() => {
+    if (!brandId) return;
+    const q = `brand_id=${encodeURIComponent(brandId)}`;
+    setError("");
+    setLoading(true);
+    Promise.all([
+      apiFetch<CapacityOverview>(`${API}/capacity/overview?${q}`),
+      apiFetch<Record<string, unknown>>(`${API}/capacity/brands?${q}`),
+      apiFetch<Record<string, unknown>>(`${API}/capacity/retries?${q}`),
+      apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/capacity/workers?${q}`),
+      apiFetch<{ items: Array<Record<string, unknown>> }>(
+        `${API}/capacity/trends?${q}&scope=${trendScope}&limit=60`,
+      ),
+      apiFetch<{ items: CapacityPolicy[] }>(`${API}/capacity/policies?${q}`),
+      apiFetch<{ items: CapacityEvent[] }>(`${API}/capacity/protection-events?${q}`),
+    ])
+      .then(([ov, bm, rm, ws, tr, ps, ev]) => {
+        setOverview(ov);
+        setBrandMetrics(bm);
+        setRetryMetrics(rm);
+        setWorkers(ws.items);
+        setTrends(tr.items);
+        setPolicies(ps.items);
+        setEvents(ev.items);
+      })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setLoading(false));
+  }, [brandId, trendScope]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const parseConfig = (): Record<string, unknown> | null => {
+    try {
+      const parsed = JSON.parse(draftConfig);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setError("策略配置必须是 JSON 对象");
+        return null;
+      }
+      return parsed as Record<string, unknown>;
+    } catch {
+      setError("策略配置不是合法 JSON");
+      return null;
+    }
+  };
+
+  const action = useCallback(
+    (path: string, body: Record<string, unknown>, success: string) => {
+      if (!brandId) return;
+      setBusy(true);
+      setError("");
+      setNotice("");
+      apiFetch<CapacityPolicy>(`${API}/capacity/${path}`, {
+        method: "POST",
+        body: JSON.stringify({ ...body, brand_id: brandId }),
+      })
+        .then((data) => {
+          setNotice(success);
+          setSelectedPolicy(data);
+          setDraftConfig(JSON.stringify(data.config, null, 2));
+          load();
+        })
+        .catch((e: Error) => setError(e.message))
+        .finally(() => setBusy(false));
+    },
+    [brandId, load],
+  );
+
+  const saveDraft = useCallback(() => {
+    if (!brandId) return;
+    const config = parseConfig();
+    if (!config) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    const request = selectedPolicy
+      ? apiFetch<CapacityPolicy>(`${API}/capacity/policies/${selectedPolicy.id}`, {
+          method: "PUT",
+          body: JSON.stringify({ brand_id: brandId, config, name: draftName || undefined }),
+        })
+      : apiFetch<CapacityPolicy>(`${API}/capacity/policies`, {
+          method: "POST",
+          body: JSON.stringify({
+            brand_id: brandId,
+            scope: draftScope,
+            name: draftName || draftScope,
+            config,
+          }),
+        });
+    request
+      .then((data) => {
+        setNotice("容量策略已保存为新版本");
+        setSelectedPolicy(data);
+        load();
+      })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  }, [brandId, draftConfig, draftName, draftScope, load, selectedPolicy]);
+
+  const loadVersions = useCallback(
+    (policy: CapacityPolicy) => {
+      if (!brandId) return;
+      setSelectedPolicy(policy);
+      setDraftName(policy.name);
+      setDraftConfig(JSON.stringify(policy.config, null, 2));
+      apiFetch<{ items: CapacityPolicy[] }>(
+        `${API}/capacity/policies/${policy.id}/versions?brand_id=${encodeURIComponent(brandId)}`,
+      )
+        .then((data) => setVersions(data.items))
+        .catch((e: Error) => setError(e.message));
+    },
+    [brandId],
+  );
+
+  if (loading && !overview) return <LoadingState label="容量数据加载中" />;
+
+  return (
+    <section className="card space-y-4" data-testid="capacity-governance">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold">容量治理与弹性调度</h2>
+          <p className="text-sm text-slate-500">
+            所有指标来自真实运行数据；容量保护只写控制面记录，不删除任务、不改写执行结果。
+          </p>
+        </div>
+        <button type="button" className="btn btn-secondary" onClick={load} disabled={loading}>
+          刷新容量数据
+        </button>
+      </div>
+      {error && <ErrorState message={error} />}
+      {notice && <p className="text-sm text-emerald-600">{notice}</p>}
+
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4" data-testid="capacity-overview">
+        <div className="rounded border p-3">
+          <p className="text-xs text-slate-500">队列压力</p>
+          <p className="text-lg font-semibold">
+            {PRESSURE_LABELS[overview?.pressure_state ?? ""] ?? overview?.pressure_state ?? "—"}
+          </p>
+        </div>
+        <div className="rounded border p-3">
+          <p className="text-xs text-slate-500">待执行任务</p>
+          <p className="text-lg font-semibold">{String(overview?.queue?.pending ?? "—")}</p>
+        </div>
+        <div className="rounded border p-3">
+          <p className="text-xs text-slate-500">正在执行</p>
+          <p className="text-lg font-semibold">{String(overview?.queue?.running ?? "—")}</p>
+        </div>
+        <div className="rounded border p-3">
+          <p className="text-xs text-slate-500">可用执行容量</p>
+          <p className="text-lg font-semibold">{overview?.workers?.available_capacity ?? "—"}</p>
+        </div>
+        <div className="rounded border p-3">
+          <p className="text-xs text-slate-500">Worker 总数 / 健康数</p>
+          <p className="text-lg font-semibold">
+            {overview?.workers?.total ?? "—"} / {overview?.workers?.healthy ?? "—"}
+          </p>
+        </div>
+        <div className="rounded border p-3">
+          <p className="text-xs text-slate-500">容量使用率</p>
+          <p className="text-lg font-semibold">
+            {overview?.workers?.usage_ratio != null
+              ? `${(Number(overview.workers.usage_ratio) * 100).toFixed(1)}%`
+              : "—"}
+          </p>
+        </div>
+        <div className="rounded border p-3">
+          <p className="text-xs text-slate-500">最老待执行等待（秒）</p>
+          <p className="text-lg font-semibold">
+            {String(overview?.queue?.oldest_pending_wait_seconds ?? "—")}
+          </p>
+        </div>
+        <div className="rounded border p-3">
+          <p className="text-xs text-slate-500">恢复连续快照</p>
+          <p className="text-lg font-semibold">{overview?.recover_streak ?? "—"}</p>
+        </div>
+      </div>
+
+      <div data-testid="capacity-brands">
+        <h3 className="font-semibold">品牌容量分析</h3>
+        {brandMetrics ? (
+          <pre className="mt-2 overflow-auto rounded bg-slate-50 p-3 text-xs">
+            {JSON.stringify(brandMetrics, null, 2)}
+          </pre>
+        ) : (
+          <EmptyState message="暂无品牌容量数据" />
+        )}
+      </div>
+
+      <div data-testid="capacity-retries">
+        <h3 className="font-semibold">失败与重试资源</h3>
+        <pre className="mt-2 overflow-auto rounded bg-slate-50 p-3 text-xs">
+          {JSON.stringify(retryMetrics ?? {}, null, 2)}
+        </pre>
+      </div>
+
+      <div data-testid="capacity-workers">
+        <h3 className="font-semibold">Worker 容量</h3>
+        <table className="mt-2 w-full text-sm">
+          <thead>
+            <tr className="text-left text-slate-500">
+              <th>实例</th><th>状态</th><th>当前并发</th><th>最大并发</th><th>使用率</th><th>失败数</th>
+            </tr>
+          </thead>
+          <tbody>
+            {workers.map((w) => (
+              <tr key={String(w.instance_id)}>
+                <td className="font-mono">{String(w.instance_id)}</td>
+                <td>{WORKER_CAPACITY_LABELS[String(w.capacity_state)] ?? String(w.capacity_state)}</td>
+                <td>{String(w.current_concurrency ?? 0)}</td>
+                <td>{String(w.max_concurrency ?? 0)}</td>
+                <td>{String(w.usage ?? 0)}</td>
+                <td>{String(w.failure_ratio ?? w.jobs_failed ?? 0)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {workers.length === 0 && <EmptyState message="暂无 Worker 心跳数据" />}
+      </div>
+
+      <div data-testid="capacity-trends">
+        <div className="flex items-center justify-between">
+          <h3 className="font-semibold">容量趋势</h3>
+          <select
+            className="input"
+            value={trendScope}
+            onChange={(e) => setTrendScope(e.target.value as "global" | "brand")}
+          >
+            <option value="global">全局</option>
+            <option value="brand">当前品牌</option>
+          </select>
+        </div>
+        <pre className="mt-2 max-h-56 overflow-auto rounded bg-slate-50 p-3 text-xs">
+          {JSON.stringify(trends, null, 2)}
+        </pre>
+        {trends.length === 0 && <EmptyState message="暂无容量快照趋势" />}
+      </div>
+
+      <div data-testid="capacity-policies" className="space-y-3">
+        <h3 className="font-semibold">容量策略管理</h3>
+        <div className="grid gap-3 md:grid-cols-2">
+          <div className="space-y-2 rounded border p-3">
+            <label className="block text-xs text-slate-500">作用域</label>
+            <select
+              className="input"
+              value={selectedPolicy?.scope ?? draftScope}
+              disabled={!!selectedPolicy || !canEdit}
+              onChange={(e) => setDraftScope(e.target.value)}
+            >
+              <option value="global">全局</option>
+              <option value="brand">品牌</option>
+              <option value="queue">队列</option>
+              <option value="worker">Worker</option>
+            </select>
+            <label className="block text-xs text-slate-500">名称</label>
+            <input
+              className="input"
+              value={draftName}
+              disabled={!canEdit}
+              onChange={(e) => setDraftName(e.target.value)}
+              placeholder="策略名称"
+            />
+            <label className="block text-xs text-slate-500">配置 JSON</label>
+            <textarea
+              className="input min-h-[140px] font-mono text-xs"
+              value={draftConfig}
+              disabled={!canEdit}
+              onChange={(e) => setDraftConfig(e.target.value)}
+            />
+            <div className="flex gap-2">
+              <button type="button" className="btn btn-primary" disabled={!canEdit || busy} onClick={saveDraft}>
+                {selectedPolicy ? "保存新版本" : "创建策略"}
+              </button>
+              {selectedPolicy && (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={!canEdit || busy}
+                  onClick={() => {
+                    setSelectedPolicy(null);
+                    setDraftName("");
+                    setDraftConfig("{}");
+                    setVersions([]);
+                  }}
+                >
+                  新建
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="space-y-2 rounded border p-3">
+            <p className="text-sm font-medium">策略列表</p>
+            {policies.map((p) => (
+              <div key={p.id} className="flex items-center justify-between gap-2 border-b py-2 text-sm">
+                <button type="button" className="text-left" onClick={() => loadVersions(p)}>
+                  {p.name}（v{p.version}）{p.enabled ? "·启用" : "·停用"}
+                </button>
+                {canEdit && selectedPolicy?.id === p.id && (
+                  <div className="flex gap-1">
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={busy}
+                      onClick={() => action(`policies/${p.id}/${p.enabled ? "disable" : "enable"}`, {}, "策略状态已更新")}
+                    >
+                      {p.enabled ? "停用" : "启用"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+            {policies.length === 0 && <EmptyState message="暂无容量策略，使用默认策略" />}
+            {versions.length > 0 && (
+              <div className="mt-2 text-xs">
+                <p className="font-medium">历史版本</p>
+                {versions.map((v) => (
+                  <div key={v.id} className="flex items-center justify-between py-1">
+                    <span>v{v.version} · {v.created_by}</span>
+                    {canEdit && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        disabled={busy}
+                        onClick={() =>
+                          action(`policies/${selectedPolicy?.id}/restore`, { version: v.version }, "历史策略已恢复为新版本")
+                        }
+                      >
+                        恢复
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div data-testid="capacity-protection-events">
+        <h3 className="font-semibold">自动保护记录</h3>
+        <table className="mt-2 w-full text-sm">
+          <thead>
+            <tr className="text-left text-slate-500"><th>时间</th><th>事件</th><th>原因</th><th>详情</th></tr>
+          </thead>
+          <tbody>
+            {events.map((e) => (
+              <tr key={e.id}>
+                <td>{e.created_at}</td>
+                <td>{e.event_type}</td>
+                <td>{e.reason}</td>
+                <td className="font-mono text-xs">{JSON.stringify(e.details ?? {})}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {events.length === 0 && <EmptyState message="暂无自动保护事件" />}
+      </div>
+    </section>
+  );
+}
+
 export default function GrowthAutomationOperationsPanel() {
   const { brands, brandId, setBrandId, loading: brandsLoading, error: brandsError } = useBrands();
 
@@ -1222,6 +1659,7 @@ export default function GrowthAutomationOperationsPanel() {
           </table>
         )}
       </section>
+      <CapacityGovernanceSection brandId={brandId} canEdit={canEditByRole} />
     </div>
   );
 }

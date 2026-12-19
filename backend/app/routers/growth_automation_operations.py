@@ -22,10 +22,14 @@ from sqlalchemy.orm import Session
 
 from app.auth.context import AuthContext
 from app.auth.dependencies import get_auth_context, require_permission
+from app.automation_capacity import metrics as capacity_metrics
+from app.automation_capacity import policies as capacity_policies
+from app.automation_capacity import protection as capacity_protection
 from app.automation_governance.config import resolve_brand
 from app.automation_operations import health, job_records, links, recovery, traces, worker
 from app.db.session import get_db
 from app.growth_execution.service import ApiException
+from app.models.capacity_governance import POLICY_SCOPES, SCOPE_BRAND, SCOPE_GLOBAL
 
 router = APIRouter(
     prefix="/api/v1/growth-automation/operations",
@@ -477,3 +481,281 @@ def get_recovery_history(
     """恢复操作历史（每次独立审计）。"""
     resolve_brand(auth, brand_id)
     return {"items": recovery.recovery_history(db, brand_id=brand_id, limit=limit)}
+
+
+# ============================================================
+# P4-M27 容量治理与弹性调度
+# ============================================================
+
+
+def _capacity_policy_guard(
+    policy: Any, brand_id: uuid.UUID, auth: AuthContext
+) -> None:
+    """全局策略可读；品牌策略必须属于当前已授权品牌。"""
+    if policy.brand_id is None:
+        return
+    resolve_brand(auth, policy.brand_id)
+    if uuid.UUID(str(policy.brand_id)) != brand_id:
+        raise ApiException(403, "BRAND_FORBIDDEN", "容量策略不属于当前品牌")
+
+
+@router.get("/capacity/overview", dependencies=VIEW)
+def get_capacity_overview(
+    brand_id: uuid.UUID = Query(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """全局容量总览：真实队列指标、压力状态、Worker 容量。"""
+    resolve_brand(auth, brand_id)
+    policy = capacity_policies.get_effective_policy(db, scope=SCOPE_GLOBAL)
+    queue = capacity_metrics.collect_queue_metrics(db, policy=policy)
+    pressure, streak = capacity_metrics.determine_pressure(
+        db,
+        scope=SCOPE_GLOBAL,
+        scope_key=SCOPE_GLOBAL,
+        usage=float(queue.get("usage", 0.0)),
+        policy=policy,
+    )
+    workers = capacity_metrics.collect_workers(db)
+    assignable = [w for w in workers if w.get("assignable")]
+    total_capacity = sum(int(w.get("max_concurrency") or 0) for w in assignable)
+    used = sum(int(w.get("current_concurrency") or 0) for w in workers)
+    available = sum(
+        max(0, int(w.get("max_concurrency") or 0) - int(w.get("current_concurrency") or 0))
+        for w in assignable
+    )
+    return {
+        "brand_id": str(brand_id),
+        "queue": queue,
+        "pressure_state": pressure,
+        "recover_streak": streak,
+        "workers": {
+            "total": len(workers),
+            "healthy": len(assignable),
+            "available_capacity": available,
+            "total_capacity": total_capacity,
+            "used_concurrency": used,
+            "usage_ratio": round(used / total_capacity, 4) if total_capacity else 0.0,
+        },
+    }
+
+
+@router.get("/capacity/brands", dependencies=VIEW)
+def get_capacity_brands(
+    brand_id: uuid.UUID = Query(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """品牌容量分析（RBAC 隔离，仅当前授权品牌）。"""
+    resolve_brand(auth, brand_id)
+    policy = capacity_policies.get_effective_policy(
+        db, scope=SCOPE_BRAND, scope_key=str(brand_id)
+    )
+    return capacity_metrics.collect_brand_metrics(db, brand_id=brand_id, policy=policy)
+
+
+@router.get("/capacity/workers", dependencies=VIEW)
+def get_capacity_workers(
+    brand_id: uuid.UUID = Query(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """Worker 容量分析（真实心跳数据）。"""
+    resolve_brand(auth, brand_id)
+    return {"items": capacity_metrics.collect_workers(db)}
+
+
+@router.get("/capacity/trends", dependencies=VIEW)
+def get_capacity_trends(
+    brand_id: uuid.UUID = Query(...),
+    scope: str = Query(SCOPE_GLOBAL, pattern="^(global|brand)$"),
+    limit: int = Query(60, ge=1, le=200),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """容量趋势（来自 automation_capacity_snapshots 真实快照）。"""
+    resolve_brand(auth, brand_id)
+    scope_key = SCOPE_GLOBAL if scope == SCOPE_GLOBAL else str(brand_id)
+    return {"items": capacity_metrics.get_trend(db, scope=scope, scope_key=scope_key, limit=limit)}
+
+
+@router.get("/capacity/retries", dependencies=VIEW)
+def get_capacity_retries(
+    brand_id: uuid.UUID = Query(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    """失败/重试资源占用统计。"""
+    resolve_brand(auth, brand_id)
+    policy = capacity_policies.get_effective_policy(db, scope=SCOPE_GLOBAL)
+    return capacity_metrics.collect_retry_metrics(db, policy=policy)
+
+
+@router.get("/capacity/policies", dependencies=VIEW)
+def list_capacity_policies(
+    brand_id: uuid.UUID = Query(...),
+    scope: str | None = Query(None),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    resolve_brand(auth, brand_id)
+    if scope is not None and scope not in POLICY_SCOPES:
+        raise ApiException(422, "INVALID_SCOPE", f"不支持的策略作用域: {scope}")
+    rows = capacity_policies.list_active_policies(db, scope=scope)
+    visible = [r for r in rows if r.brand_id is None or uuid.UUID(str(r.brand_id)) == brand_id]
+    return {
+        "items": [capacity_policies.serialize_policy(r) for r in visible],
+        "total": len(visible),
+    }
+
+
+@router.post("/capacity/policies", dependencies=EDIT)
+def create_capacity_policy(
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    brand_id = uuid.UUID(str(payload.get("brand_id")))
+    resolve_brand(auth, brand_id)
+    scope = str(payload.get("scope") or "")
+    if scope not in POLICY_SCOPES:
+        raise ApiException(422, "INVALID_SCOPE", f"不支持的策略作用域: {scope}")
+    if scope == SCOPE_GLOBAL:
+        scope_key = capacity_policies.global_scope_key()
+        policy_brand_id = None
+    elif scope == SCOPE_BRAND:
+        scope_key = capacity_policies.brand_scope_key(brand_id)
+        policy_brand_id = brand_id
+    elif scope == "queue":
+        scope_key = capacity_policies.queue_scope_key(str(payload.get("queue_name") or "default"))
+        policy_brand_id = None
+    else:
+        scope_key = capacity_policies.worker_scope_key(str(payload.get("worker_instance") or ""))
+        policy_brand_id = None
+    try:
+        row = capacity_policies.create_policy(
+            db,
+            scope=scope,
+            scope_key=scope_key,
+            name=str(payload.get("name") or scope_key),
+            config=dict(payload.get("config") or {}),
+            actor=_actor(auth),
+            brand_id=policy_brand_id,
+        )
+    except capacity_policies.CapacityPolicyError as exc:
+        raise ApiException(422, "INVALID_CAPACITY_POLICY", str(exc))
+    return capacity_policies.serialize_policy(row)
+
+
+@router.put("/capacity/policies/{policy_id}", dependencies=EDIT)
+def update_capacity_policy(
+    policy_id: uuid.UUID,
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    brand_id = uuid.UUID(str(payload.get("brand_id")))
+    resolve_brand(auth, brand_id)
+    row = db.get(capacity_policies.AutomationCapacityPolicy, policy_id)
+    if row is None:
+        raise ApiException(404, "POLICY_NOT_FOUND", "容量策略不存在")
+    _capacity_policy_guard(row, brand_id, auth)
+    try:
+        updated = capacity_policies.update_policy(
+            db,
+            policy_id=policy_id,
+            config=dict(payload.get("config") or {}),
+            actor=_actor(auth),
+            name=payload.get("name"),
+        )
+    except capacity_policies.CapacityPolicyError as exc:
+        raise ApiException(422, "INVALID_CAPACITY_POLICY", str(exc))
+    return capacity_policies.serialize_policy(updated)
+
+
+@router.post("/capacity/policies/{policy_id}/enable", dependencies=EDIT)
+def enable_capacity_policy(
+    policy_id: uuid.UUID,
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    brand_id = uuid.UUID(str(payload.get("brand_id")))
+    resolve_brand(auth, brand_id)
+    row = db.get(capacity_policies.AutomationCapacityPolicy, policy_id)
+    if row is None:
+        raise ApiException(404, "POLICY_NOT_FOUND", "容量策略不存在")
+    _capacity_policy_guard(row, brand_id, auth)
+    updated = capacity_policies.set_enabled(db, policy_id=policy_id, enabled=True, actor=_actor(auth))
+    return capacity_policies.serialize_policy(updated)
+
+
+@router.post("/capacity/policies/{policy_id}/disable", dependencies=EDIT)
+def disable_capacity_policy(
+    policy_id: uuid.UUID,
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    brand_id = uuid.UUID(str(payload.get("brand_id")))
+    resolve_brand(auth, brand_id)
+    row = db.get(capacity_policies.AutomationCapacityPolicy, policy_id)
+    if row is None:
+        raise ApiException(404, "POLICY_NOT_FOUND", "容量策略不存在")
+    _capacity_policy_guard(row, brand_id, auth)
+    updated = capacity_policies.set_enabled(db, policy_id=policy_id, enabled=False, actor=_actor(auth))
+    return capacity_policies.serialize_policy(updated)
+
+
+@router.get("/capacity/policies/{policy_id}/versions", dependencies=VIEW)
+def get_capacity_policy_versions(
+    policy_id: uuid.UUID,
+    brand_id: uuid.UUID = Query(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    resolve_brand(auth, brand_id)
+    row = db.get(capacity_policies.AutomationCapacityPolicy, policy_id)
+    if row is None:
+        raise ApiException(404, "POLICY_NOT_FOUND", "容量策略不存在")
+    _capacity_policy_guard(row, brand_id, auth)
+    versions = capacity_policies.list_versions(
+        db, scope=row.scope, scope_key=row.scope_key, limit=100
+    )
+    return {"items": [capacity_policies.serialize_policy(v) for v in versions]}
+
+
+@router.post("/capacity/policies/{policy_id}/restore", dependencies=EDIT)
+def restore_capacity_policy(
+    policy_id: uuid.UUID,
+    payload: dict[str, Any] = Body(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    brand_id = uuid.UUID(str(payload.get("brand_id")))
+    resolve_brand(auth, brand_id)
+    row = db.get(capacity_policies.AutomationCapacityPolicy, policy_id)
+    if row is None:
+        raise ApiException(404, "POLICY_NOT_FOUND", "容量策略不存在")
+    _capacity_policy_guard(row, brand_id, auth)
+    try:
+        version = int(payload.get("version"))
+    except (TypeError, ValueError):
+        raise ApiException(422, "INVALID_VERSION", "version 必须是整数")
+    updated = capacity_policies.restore_version(
+        db, policy_id=policy_id, version=version, actor=_actor(auth)
+    )
+    return capacity_policies.serialize_policy(updated)
+
+
+@router.get("/capacity/protection-events", dependencies=VIEW)
+def get_capacity_protection_events(
+    brand_id: uuid.UUID = Query(...),
+    limit: int = Query(100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(get_auth_context),
+):
+    resolve_brand(auth, brand_id)
+    return {
+        "items": capacity_protection.protection_events(db, brand_id=brand_id, limit=limit)
+    }
