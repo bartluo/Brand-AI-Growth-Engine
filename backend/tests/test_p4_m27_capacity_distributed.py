@@ -264,9 +264,10 @@ def make_worker(db, instance_id: str, *, max_concurrency=8, current=0, heartbeat
 
 
 def test_two_workers_governed_claim_no_duplicates(tmp_path):
+    created = []
     with SessionLocal() as db:
         for _ in range(20):
-            make_run(db, BRAND_A)
+            created.append(make_run(db, BRAND_A))
         set_policy(
             db, scope=SCOPE_BRAND, scope_key=str(BRAND_A), brand_id=BRAND_A,
             config={"max_concurrency": 100},
@@ -276,7 +277,11 @@ def test_two_workers_governed_claim_no_duplicates(tmp_path):
     assert len(claimed) == len(set(claimed)), "多进程领取出现重复任务"
     with SessionLocal() as db:
         assert db.scalar(
-            select(GrowthAutomationRun.id).where(GrowthAutomationRun.status == "pending")
+            select(GrowthAutomationRun.id)
+            .where(
+                GrowthAutomationRun.id.in_(created),
+                GrowthAutomationRun.status == "pending",
+            )
         ) is None
 
 
@@ -393,9 +398,10 @@ def test_worker_stale_then_recovery(tmp_path):
 
 
 def test_process_crash_no_task_loss(tmp_path):
+    created = []
     with SessionLocal() as db:
         for _ in range(10):
-            make_run(db, BRAND_A)
+            created.append(make_run(db, BRAND_A))
     script = tmp_path / "crash.py"
     script.write_text(
         textwrap.dedent(
@@ -416,7 +422,10 @@ def test_process_crash_no_task_loss(tmp_path):
     assert proc.returncode == 7
     with SessionLocal() as db:
         remaining = db.scalar(
-            select(GrowthAutomationRun.id).where(GrowthAutomationRun.status == "pending")
+            select(GrowthAutomationRun.id).where(
+                GrowthAutomationRun.id.in_(created),
+                GrowthAutomationRun.status == "pending",
+            )
         )
         assert remaining is not None, "进程崩溃导致任务丢失"
 
