@@ -5,6 +5,7 @@
 - 仓库：`https://github.com/bartluo/Brand-AI-Growth-Engine.git`
 - 分支：`master`
 - 授权基线：`8cebb80f74282bc20722aacb8d23e605d5d1de01`
+- R1 定点修复基线：`4abd9cc85fa1b14ffc009080080287121b0a56ea`
 - 前置阶段：P4-M17 至 P4-M26（均已验收关闭，本阶段未重做、未重构、未削弱其安全边界）
 - 本阶段严格遵守：不删除业务任务、不把未执行任务标记为成功、不绕过 M17 状态机、M18 安全发布、M23 治理、M24 暂停、M26 fencing/租约与人工确认流程。
 
@@ -22,8 +23,12 @@
 | `f27a940` | `test(P4-M27): scope distributed assertions to created runs` |
 | `25d4b86` | `test(P4-M27): isolate distributed scheduler test database` |
 | `b10ceb3` | `test(P4-M27): assert lease state and valid dead-letter status` |
+| `c315fa9` | `test: define capacity metric dedup and rate semantics`（R1 红灯测试） |
+| `1af326a` | `fix: correct capacity metric dedup and rate semantics`（R1 定点修复） |
+| `0037adc` | `fix: align capacity metric aliases and queued job state`（R1 口径对齐） |
 
 代码变更共 19 个文件、约 4309 行新增。未删除任何 M17–M26 历史字段、表、接口或测试。
+R1 仅修改容量指标层与对应测试，未新增迁移、未改业务状态机、未改公平调度算法。
 
 ## 3. 新增数据模型和迁移
 
@@ -101,6 +106,10 @@ ORM 模型见 [capacity_governance.py](file:///D:/Brand%20AI%20Growth%20Engine/b
 指标与压力判断见 [metrics.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/automation_capacity/metrics.py)，保护逻辑见 [protection.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/automation_capacity/protection.py)：
 
 - 基于真实 run/event/job_record/heartbeat 数据统计 pending、running、retrying、failed、dead-letter、等待时长、执行时长、入队/消费速率、积压趋势。
+- R1 业务实体与阶段：`GrowthAutomationEvent` 是业务 outbox 触发事件；`GrowthAutomationRun` 是规则执行实例；`AutomationJobRecord` 是一次真实入队尝试。同一业务链路只按显式关联键归并：`trace_id`、`event_id/outbox_event_id`、`replaces_job_record_id`，不按标题、时间或创建人猜测。
+- R1 全局/品牌容量总量均使用 canonical 任务计数；`by_source` 保留 Run/Event/JobRecord 原始分源数据，并新增 `linked`/`unlinked` 分类。无可靠关联的记录保持独立统计并标记为未关联，不擅自合并。
+- R1 状态口径：`running` 优先于 `retrying`、`pending`；`uncertain` 单独计数；`dead_letter`、`failed`、`succeeded` 独立；`enqueued` 按待消费计入 queued/job pending。首次入队与重试入队分别统计，UNCERTAIN 入队不计为已确认成功入队。
+- R1 入队速率取 `automation_job_records.enqueued_at` 的 60 秒窗口，任务状态变化不抹除历史入队记录；消费速率按同一窗口、按 canonical 任务取 `started_at/finished_at/run.finished_at/event.processed_at` 的真实消费事件，不跨源重复累计。缺数据源或只有未确认入队时返回 `unavailable`/`incomplete` 与原因，不伪造零值。
 - 压力状态：`normal`、`elevated`、`overloaded`、`recovering`、`unavailable`；使用高/低水位与连续恢复次数（`recover_streak`）抑制状态抖动。
 - 过载时暂停向过载队列分配新任务、限制超额品牌领取、隔离重试资源；允许延迟的任务通过设置 `eligible_at` 安全延后，不允许延迟的任务返回 `CAPACITY_INSUFFICIENT`（HTTP 503）。
 - 容量变化、保护与恢复均写入审计事件；不删除任务、不改任务成功状态、不改规则业务参数、不触发广告/预算/扣款动作。
@@ -128,19 +137,21 @@ CI 中全部通过，并验证了数据库锁/事务、`FOR UPDATE SKIP LOCKED`�
 
 覆盖：策略校验、版本历史、启停与恢复、审计、真实指标统计、压力状态、入队 allow/delay/reject、安全延迟资格、公平分配、品牌配额、保护事件与恢复、容量 API 与 RBAC。专项合计 75 项，满足“至少新增 40 项有效专项测试”。
 
+R1 新增指标口径专项测试见 [test_p4_m27_capacity_metric_semantics.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/tests/test_p4_m27_capacity_metric_semantics.py)，共 10 项，均使用真实 PostgreSQL：同一链路去重、未关联记录独立统计、pending→running 总量稳定、历史入队速率不抹除、首次/重试入队分离、UNCERTAIN 不计成功入队、品牌隔离、消费速率不重复、缺失数据显式不可用、过载不因重复计数误触发。R1 未删除或降低任何既有断言，仅按新口径补足两个既有速率测试的持久化 JobRecord fixture。
+
 ## 12. 后端全量测试结果
 
-CI Job `Backend Tests (pytest)`（Job ID `155746950246`）成功：
+CI Job `Backend Tests (pytest)`（R1 最终 Job ID `155768604113`）成功：
 
 ```text
-1396 passed, 3 skipped, 61 warnings in 342.48s (0:05:42)
+1406 passed, 3 skipped, 61 warnings in 277.39s (0:04:37)
 ```
 
 真实 PostgreSQL/Redis 容器 + Alembic 测试库；原有测试未删除、未跳过新增项。
 
 ## 13. 前端测试结果
 
-CI Job `Frontend Checks (tsc + Vitest + Next build)`（Job ID `155746950051`）成功：
+CI Job `Frontend Checks (tsc + Vitest + Next build)`（R1 最终 Job ID `155768604143`）成功：
 
 ```text
 Tests 573 passed (573)
@@ -158,7 +169,7 @@ Tests 573 passed (573)
 
 ## 16. Alembic 迁移结果
 
-CI Job `Database Migrations (Alembic + pgvector)`（Job ID `155746950184`）成功，步骤包括：
+CI Job `Database Migrations (Alembic + pgvector)`（R1 最终 Job ID `155768603944`）成功，步骤包括：
 
 - Assert single Alembic head
 - Upgrade head（fresh database）
@@ -179,6 +190,16 @@ CI Job `Database Migrations (Alembic + pgvector)`（Job ID `155746950184`）成�
 
 三个 Job 全部 success，Run 结论 success。
 
+R1 定点修复 `0037adc` 对应 CI Run：`50482890570`
+
+| Job | 状态 |
+| --- | --- |
+| Backend Tests (pytest) | success（`155768604113`） |
+| Frontend Checks (tsc + Vitest + Next build) | success（`155768604143`） |
+| Database Migrations (Alembic + pgvector) | success（`155768603944`） |
+
+三个 Job 全部 success，Run 结论 success。
+
 ## 18. 未验证项及其边界
 
 - 本地开发机没有 PostgreSQL/Redis/Docker/WSL2 与 `node_modules`，因此完整测试与构建以 CI 容器环境为准；本地仅完成 `python -m compileall` 静态编译检查。
@@ -188,5 +209,6 @@ CI Job `Database Migrations (Alembic + pgvector)`（Job ID `155746950184`）成�
 
 ## 19. 最终 HEAD
 
-- 功能代码最终 HEAD：`b10ceb3`（`test(P4-M27): assert lease state and valid dead-letter status`）
-- 本报告提交后，仓库 `master` HEAD 以 GitHub 最新提交为准；报告提交仅新增本文档，不改变功能代码。
+- M27 功能代码最终 HEAD：`b10ceb3`（`test(P4-M27): assert lease state and valid dead-letter status`）
+- R1 定点修复功能 HEAD：`0037adc`（`fix: align capacity metric aliases and queued job state`）
+- 本报告提交后，仓库 `master` HEAD 为报告文档提交；报告提交仅更新本文档，不改变功能代码。
