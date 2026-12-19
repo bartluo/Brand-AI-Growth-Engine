@@ -155,9 +155,7 @@ def _isolate():
         db.execute(delete(AutomationCapacityPolicy))
         db.execute(delete(AutomationJobRecord))
         db.execute(delete(WorkerHeartbeat))
-        db.execute(
-            delete(GrowthAutomationRun).where(GrowthAutomationRun.brand_id.in_([BRAND_A, BRAND_B, BRAND_C]))
-        )
+        db.execute(delete(GrowthAutomationRun))
         db.execute(
             delete(GrowthAutomationRule).where(GrowthAutomationRule.brand_id.in_([BRAND_A, BRAND_B, BRAND_C]))
         )
