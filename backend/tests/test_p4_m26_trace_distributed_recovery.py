@@ -879,7 +879,8 @@ def test_34_two_processes_compete_single_claim(tmp_path):
     assert len(winners) == 1, f"同一任务只能被一个 Worker 领取: {results}"
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
-        assert row.status == "evaluating"
+        # pending 被领取后保持 pending（running/waiting 才转 evaluating），领取证据是 fencing/owner
+        assert row.status == "pending"
         assert row.worker_instance_id == winners[0]["instance"]
         assert row.fencing_token == 1
     assert results[0]["instance"] != results[1]["instance"], "进程实例标识必须各自独立"
@@ -934,7 +935,7 @@ def test_37_restart_produces_new_instance_id(tmp_path):
 def test_38_expired_lease_safely_recovered():
     with SessionLocal() as db:
         rule_id = make_rule(db, BRAND)
-        old_expiry = datetime.now(timezone.utc) - timedelta(seconds=60)
+        old_expiry = datetime.now(timezone.utc) - timedelta(hours=1)
         run_id = make_run(
             db, BRAND, rule_id, status="running",
             lease_expires_at=old_expiry, started_at=old_expiry,
@@ -998,7 +999,7 @@ def test_41_claim_increments_fencing_token_monotonically():
     for _ in range(3):
         with SessionLocal() as db:
             row = db.get(GrowthAutomationRun, run_id)
-            row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+            row.lease_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
             row.status = "pending"
             db.commit()
         assert run_id in dispatcher.claim_runs(limit=200)
@@ -1078,7 +1079,7 @@ def test_46_concurrent_recovery_single_executor():
         rule_id = make_rule(db, BRAND)
         run_id = make_run(
             db, BRAND, rule_id, status="running",
-            lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=30),
+            lease_expires_at=datetime.now(timezone.utc) - timedelta(hours=1),
         )
         row = db.get(GrowthAutomationRun, run_id)
         row.lease_token = "dead-lease"
@@ -1089,7 +1090,7 @@ def test_46_concurrent_recovery_single_executor():
         first_token = db.get(GrowthAutomationRun, run_id).fencing_token
         row = db.get(GrowthAutomationRun, run_id)
         row.status = "running"
-        row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+        row.lease_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
         db.commit()
     dispatcher.claim_runs(limit=200)
     with SessionLocal() as db:
@@ -1194,7 +1195,7 @@ def test_50_scenario_c_lease_recovered_after_claim():
     old_lease, old_token = _claim_one(run_id)
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
-        row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+        row.lease_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
         db.commit()
     claimed = dispatcher.claim_runs(limit=200)
     assert run_id in claimed
@@ -1272,7 +1273,7 @@ def test_53_scenario_f_forced_kill_blocks_stale_writer():
     # Worker 被强杀：心跳过期 + 租约过期
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
-        row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+        row.lease_expires_at = datetime.now(timezone.utc) - timedelta(hours=1)
         db.commit()
     with SessionLocal() as db:
         iid = f"host-kill:{uuid.uuid4().hex[:8]}:b1"
@@ -1290,7 +1291,7 @@ def test_53_scenario_f_forced_kill_blocks_stale_writer():
     assert run_id in claimed
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
-        assert row.status == "evaluating"
+        assert row.status == "pending"
         assert row.fencing_token == old_token + 1
         assert dispatcher.verify_fencing_locked(db, run_id, old_token, allow_released=True) is False
         dispatcher._mark_run_crash(run_id, "被强杀", fencing_token=old_token)
