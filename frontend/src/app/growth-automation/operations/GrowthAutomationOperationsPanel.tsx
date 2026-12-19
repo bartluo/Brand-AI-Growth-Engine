@@ -508,7 +508,7 @@ function CapacityGovernanceSection({
             {JSON.stringify(brandMetrics, null, 2)}
           </pre>
         ) : (
-          <EmptyState message="暂无品牌容量数据" />
+          <EmptyState label="暂无品牌容量数据" />
         )}
       </div>
 
@@ -540,7 +540,7 @@ function CapacityGovernanceSection({
             ))}
           </tbody>
         </table>
-        {workers.length === 0 && <EmptyState message="暂无 Worker 心跳数据" />}
+        {workers.length === 0 && <EmptyState label="暂无 Worker 心跳数据" />}
       </div>
 
       <div data-testid="capacity-trends">
@@ -558,7 +558,7 @@ function CapacityGovernanceSection({
         <pre className="mt-2 max-h-56 overflow-auto rounded bg-slate-50 p-3 text-xs">
           {JSON.stringify(trends, null, 2)}
         </pre>
-        {trends.length === 0 && <EmptyState message="暂无容量快照趋势" />}
+        {trends.length === 0 && <EmptyState label="暂无容量快照趋势" />}
       </div>
 
       <div data-testid="capacity-policies" className="space-y-3">
@@ -634,7 +634,7 @@ function CapacityGovernanceSection({
                 )}
               </div>
             ))}
-            {policies.length === 0 && <EmptyState message="暂无容量策略，使用默认策略" />}
+            {policies.length === 0 && <EmptyState label="暂无容量策略，使用默认策略" />}
             {versions.length > 0 && (
               <div className="mt-2 text-xs">
                 <p className="font-medium">历史版本</p>
@@ -678,7 +678,7 @@ function CapacityGovernanceSection({
             ))}
           </tbody>
         </table>
-        {events.length === 0 && <EmptyState message="暂无自动保护事件" />}
+        {events.length === 0 && <EmptyState label="暂无自动保护事件" />}
       </div>
     </section>
   );

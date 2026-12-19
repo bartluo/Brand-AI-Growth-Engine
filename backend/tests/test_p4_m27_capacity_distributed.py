@@ -133,7 +133,7 @@ def _ensure_brands():
                     Brand(
                         id=brand_id,
                         name=name,
-                        slug=f"p4m27d-{brand_id.hex[:12]}",
+                        slug=f"p4m27d-{brand_id.hex[-12:]}",
                         website_url="https://example.com",
                         status="active",
                     )
@@ -610,7 +610,7 @@ def test_rbac_brand_isolation_capacity_api():
             ).scalars().first()
             db.add(
                 UserBrandPermission(
-                    user_id=user_id, brand_id=BRAND_A, org_id=org_id, role_code="owner"
+                    user_id=user_id, brand_id=BRAND_A, role_code="owner"
                 )
             )
             db.commit()

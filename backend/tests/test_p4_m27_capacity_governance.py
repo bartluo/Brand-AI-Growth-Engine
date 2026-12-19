@@ -68,7 +68,7 @@ def _ensure_brands() -> None:
                     Brand(
                         id=brand_id,
                         name=name,
-                        slug=f"p4m27-{brand_id.hex[:12]}",
+                        slug=f"p4m27-{brand_id.hex[-12:]}",
                         website_url="https://example.com",
                         status="active",
                     )
@@ -142,7 +142,6 @@ def register(client: TestClient, name: str):
                 UserBrandPermission(
                     user_id=uid,
                     brand_id=brand_id,
-                    org_id=org_id,
                     role_code="owner",
                 )
             )
