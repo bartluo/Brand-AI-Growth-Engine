@@ -142,7 +142,9 @@ def _job_counts(db: Session, *, brand_id: uuid.UUID | None = None) -> dict[str, 
     if brand_id is not None:
         base = base.where(AutomationJobRecord.brand_id == brand_id)
     return {
-        "pending": _count(db, base.where(AutomationJobRecord.state == JOB_STATE_PENDING)),
+        "pending": _count(
+            db, base.where(AutomationJobRecord.state.in_((JOB_STATE_PENDING, JOB_STATE_ENQUEUED)))
+        ),
         "running": _count(db, base.where(AutomationJobRecord.state == JOB_STATE_STARTED)),
         "succeeded": _count(db, base.where(AutomationJobRecord.state == JOB_STATE_SUCCEEDED)),
         "failed": _count(db, base.where(AutomationJobRecord.state == JOB_STATE_FAILED)),
@@ -315,7 +317,7 @@ def _job_record(row: AutomationJobRecord, *, now: datetime) -> _TaskRecord:
         created_at=_as_utc(row.created_at) or now,
         identity_keys=tuple(identity_keys),
         chain_nodes=chain_nodes,
-        pending=state == JOB_STATE_PENDING,
+        pending=state in (JOB_STATE_PENDING, JOB_STATE_ENQUEUED),
         running=state == JOB_STATE_STARTED,
         retrying=active and attempt_no > 1,
         failed=state in (JOB_STATE_FAILED, JOB_STATE_ENQUEUE_FAILED),
@@ -518,6 +520,8 @@ def _enqueue_rate_metrics(
         "uncertain_enqueue_count": uncertain_count,
         "enqueue_window_seconds": RATE_WINDOW_SECONDS,
         "enqueue_window_field": "automation_job_records.enqueued_at",
+        "enqueue_rate_window_field": "automation_job_records.enqueued_at",
+        "enqueue_rate_window_seconds": RATE_WINDOW_SECONDS,
         "enqueue_rate_status": status,
         "enqueue_rate_reason": reason,
         "enqueue_data_available": status == RATE_AVAILABLE,
@@ -565,6 +569,8 @@ def _consume_rate_metrics(
         "consume_rate_by_source": dict(by_source),
         "consume_window_seconds": RATE_WINDOW_SECONDS,
         "consume_window_field": "coalesce(automation_job_records.started_at, automation_job_records.finished_at, growth_automation_runs.finished_at, growth_automation_events.processed_at)",
+        "consume_rate_window_field": "coalesce(automation_job_records.started_at, automation_job_records.finished_at, growth_automation_runs.finished_at, growth_automation_events.processed_at)",
+        "consume_rate_window_seconds": RATE_WINDOW_SECONDS,
         "consume_rate_status": status,
         "consume_rate_reason": reason,
         "consume_data_available": status == RATE_AVAILABLE,
