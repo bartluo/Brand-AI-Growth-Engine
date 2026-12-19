@@ -166,6 +166,18 @@ def create_brand(env, auth: dict, name: str) -> uuid.UUID:
         return brand.id
 
 
+def grant_brand(user_id: str, brand_id: uuid.UUID, role_code: str = "viewer") -> None:
+    uid = uuid.UUID(user_id)
+    with SessionLocal() as db:
+        db.execute(
+            delete(UserBrandPermission).where(
+                UserBrandPermission.user_id == uid, UserBrandPermission.brand_id == brand_id
+            )
+        )
+        db.add(UserBrandPermission(user_id=uid, brand_id=brand_id, role_code=role_code))
+        db.commit()
+
+
 def create_tracking_property(db, brand_id: uuid.UUID, key: str, *, require_consent: bool = False) -> uuid.UUID:
     prop = TrackingProperty(
         brand_id=brand_id,
@@ -182,6 +194,10 @@ def create_tracking_property(db, brand_id: uuid.UUID, key: str, *, require_conse
 
 
 def exp_payload(brand_id: uuid.UUID, **overrides) -> dict:
+    # httpx 用原生 json.dumps 编码请求体，datetime 必须先转 ISO 字符串
+    for key in ("start_at", "end_at"):
+        if key in overrides and isinstance(overrides[key], datetime):
+            overrides[key] = overrides[key].isoformat()
     payload = {
         "brand_id": str(brand_id),
         "name": f"实验-{uuid.uuid4().hex[:8]}",
@@ -306,8 +322,13 @@ def test_create_experiment_draft(client, admin):
     experiment = api_create_experiment(client, auth, brand_id)
     assert experiment["status"] == "draft"
     assert experiment["current_version"] == 1
-    assert experiment["salt"]
     with SessionLocal() as db:
+        row = db.scalar(
+            select(GrowthExperiment).where(GrowthExperiment.id == uuid.UUID(experiment["id"]))
+        )
+        # 实验盐值只保存在服务端，不出现在 API 响应中
+        assert row is not None
+        assert row.salt
         version = db.scalar(
             select(GrowthExperimentVersion).where(
                 GrowthExperimentVersion.experiment_id == uuid.UUID(experiment["id"]),
@@ -413,8 +434,9 @@ def test_variant_weight_total_validation(client, admin):
     assert error_code(resp) == "INVALID_TRAFFIC_WEIGHTS"
     # 修改后总和为 0 被拒绝
     api_add_variant(client, auth, experiment["id"], "对照组", is_control=True, weight=50)
+    treatment = api_add_variant(client, auth, experiment["id"], "实验组", is_control=False, weight=50)
     resp = client.put(
-        f"/api/v1/experiments/{experiment['id']}/variants/{api_add_variant(client, auth, experiment['id'], '实验组', is_control=False, weight=50)['id']}",
+        f"/api/v1/experiments/{experiment['id']}/variants/{treatment['id']}",
         headers=auth,
         json={"traffic_weight": 0},
     )
@@ -673,7 +695,9 @@ def test_viewer_cannot_write(client, viewer, admin):
     auth, _ = admin
     brand_id = create_brand(env, auth, "实验品牌-只读")
     experiment = api_build_experiment(client, auth, brand_id)
-    viewer_auth, _ = viewer
+    viewer_auth, viewer_id = viewer
+    # 只读角色被授予该品牌权限：可读（GET 200），但不可执行写操作（start 403）
+    grant_brand(viewer_id, brand_id, "viewer")
     resp = client.get(f"/api/v1/experiments/{experiment['id']}", headers=viewer_auth)
     assert_status(resp, 200)
     resp = client.post(f"/api/v1/experiments/{experiment['id']}/start", headers=viewer_auth, json={})

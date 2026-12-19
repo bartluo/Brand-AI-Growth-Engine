@@ -50,7 +50,9 @@ def get_experiment(request: Request, experiment_id: uuid.UUID, db=Depends(get_db
 def update_experiment(
     request: Request, experiment_id: uuid.UUID, payload: schemas.ExperimentUpdate, db=Depends(get_db)
 ):
-    result = service.update_experiment(db, get_auth_context(request), experiment_id, payload.model_dump())
+    result = service.update_experiment(
+        db, get_auth_context(request), experiment_id, payload.model_dump(exclude_unset=True)
+    )
     db.commit()
     return result
 
@@ -73,7 +75,7 @@ def update_variant(
     db=Depends(get_db),
 ):
     result = service.update_variant(
-        db, get_auth_context(request), experiment_id, variant_id, payload.model_dump()
+        db, get_auth_context(request), experiment_id, variant_id, payload.model_dump(exclude_unset=True)
     )
     db.commit()
     return result

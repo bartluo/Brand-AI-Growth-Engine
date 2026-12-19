@@ -159,7 +159,7 @@ def detect_anomalies(
     total_weight = sum(weights.values())
 
     for variant in variants:
-        variant_id = str(variant["id"])
+        variant_id = str(variant["variant_id"])
         weight = weights.get(variant_id, 0)
         assigned_count = assigned.get(variant_id, 0)
         exposed_count = exposed.get(variant_id, 0)

@@ -25,6 +25,10 @@ PUBLIC_PREFIXES = (
     # 不使用 RBAC；管理类接口（properties/conversions/attribution 等）仍强制守卫。
     "/api/v1/tracking/events",
     "/api/v1/tracking/sdk.js",
+    # P4-M28：实验第一方事件（曝光/转化/排除）的公开 SDK 采集入口。按设计无需登录，
+    # 由"公开 tracking key + M14 consent 规则 + 服务端实验/变体归属校验 + 事件幂等"保护，
+    # 不使用 RBAC；实验管理类接口全部强制守卫。
+    "/api/v1/experiments/events",
 )
 
 GUARD_KINDS = ("authenticated", "role", "permission")

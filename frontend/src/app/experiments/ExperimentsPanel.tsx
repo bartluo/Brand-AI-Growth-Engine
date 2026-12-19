@@ -185,7 +185,7 @@ function metricList(metrics?: Metric[]): string {
 
 export default function ExperimentsPanel() {
   const canWrite = useMemo(() => payloadCanAction("all_writes"), []);
-  const { brandId, brandsLoading } = useBrands();
+  const { brandId, loading: brandsLoading } = useBrands();
 
   const [experiments, setExperiments] = useState<Experiment[]>([]);
   const [total, setTotal] = useState(0);

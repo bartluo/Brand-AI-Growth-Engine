@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth.context import AuthContext
-from app.core.exceptions import AppError, NotFoundError
+from app.core.exceptions import AppError
 from app.growth_experiments import analytics as analytics_engine
 from app.growth_experiments import safety as safety_engine
 from app.growth_experiments.assignment import assign_visitor as _assign_visitor
@@ -910,6 +910,8 @@ def delete_visitor_data(
     ).delete(synchronize_session=False)
     total = assignment_count + event_count
     if total == 0:
-        raise NotFoundError(code="VISITOR_NOT_FOUND", message="该访客没有可删除的实验数据")
+        raise ExperimentError(
+            code="VISITOR_NOT_FOUND", message="该访客没有可删除的实验数据", status_code=404
+        )
     db.flush()
     return {"deleted": total, "assignments": assignment_count, "events": event_count}
