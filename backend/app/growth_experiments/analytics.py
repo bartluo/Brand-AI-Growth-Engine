@@ -1,0 +1,323 @@
+"""P4-M28 实验转化分析。
+
+统计口径（必须在结果中显式说明）：
+- 分母：有效曝光访客（experiment_exposure 事件按 visitor_id 去重）；
+- 分子：观察窗口内发生 experiment_conversion 的去重访客；
+- 按访客去重：同一访客同一变体多次曝光只计 1 次曝光访客；
+- 转化窗口：优先 [start_at, end_at]；否则从 started_at 起观察窗口分钟数；否则全部事件；
+- 跨会话转化：同一访客任意会话的转化事件均计入；
+- 重复曝光：不重复计数；缺失/异常数据以 data_quality 状态与原因显式表达，不伪造零值。
+
+相关性与因果边界：统计结果只描述观察窗口内的相关差异，不构成因果证明；
+样本不足、数据不完整或分组异常时返回证据不足，不宣布胜出。
+"""
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.growth_experiments.safety import detect_anomalies
+from app.models import (
+    GrowthExperiment,
+    GrowthExperimentAssignment,
+    GrowthExperimentEvent,
+    GrowthExperimentVariant,
+)
+
+MIN_EXPOSED_FOR_TEST = 30
+MIN_CONVERSIONS_FOR_TEST = 5
+Z_95 = 1.959963984540054
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _two_proportion_test(
+    control_exposed: int,
+    control_converted: int,
+    variant_exposed: int,
+    variant_converted: int,
+) -> dict[str, Any]:
+    """两组比例差异的 z 检验 + 95% 置信区间；样本不足返回 None，不伪造结论。"""
+    if (
+        control_exposed < MIN_EXPOSED_FOR_TEST
+        or variant_exposed < MIN_EXPOSED_FOR_TEST
+        or control_converted + variant_converted < MIN_CONVERSIONS_FOR_TEST
+        or control_exposed == 0
+        or variant_exposed == 0
+    ):
+        return {"p_value": None, "confidence_interval_95": None, "z_score": None}
+
+    r1 = control_converted / control_exposed
+    r2 = variant_converted / variant_exposed
+    pooled = (control_converted + variant_converted) / (control_exposed + variant_exposed)
+    if pooled <= 0 or pooled >= 1:
+        return {"p_value": None, "confidence_interval_95": None, "z_score": None}
+    se = math.sqrt(pooled * (1 - pooled) * (1 / control_exposed + 1 / variant_exposed))
+    diff = r2 - r1
+    z = diff / se if se > 0 else None
+    p_value = 2 * (1 - _normal_cdf(abs(z))) if z is not None else None
+    ci = (
+        [round(diff - Z_95 * se, 6), round(diff + Z_95 * se, 6)]
+        if se > 0 and diff is not None
+        else None
+    )
+    return {"p_value": round(p_value, 6) if p_value is not None else None, "confidence_interval_95": ci, "z_score": round(z, 6) if z is not None else None}
+
+
+def _normal_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def analyze_experiment(
+    db: Session,
+    experiment: GrowthExperiment,
+    *,
+    variants: list[GrowthExperimentVariant] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """生成实验分析结果（与结果快照 metric_results 同构）。"""
+    moment = _as_utc(now) or _now()
+    variant_rows = variants or list(
+        db.scalars(
+            select(GrowthExperimentVariant)
+            .where(GrowthExperimentVariant.experiment_id == experiment.id)
+            .order_by(GrowthExperimentVariant.created_at)
+        ).all()
+    )
+    if not variant_rows:
+        return {
+            "experiment_id": str(experiment.id),
+            "status": experiment.status,
+            "generated_at": moment.isoformat(),
+            "definitions": _definitions(experiment),
+            "data_quality": {"status": "not_computable", "reasons": ["实验没有变体配置，无法计算统计口径"]},
+            "overall": {"assigned_visitors": 0, "exposed_visitors": 0, "converted_visitors": 0, "conversion_rate": None},
+            "variants": [],
+            "evidence": {"sufficient": False, "reasons": ["实验没有变体配置"], "winner": None, "conclusion": "证据不足：实验没有变体配置"},
+            "anomalies": [],
+        }
+
+    variant_ids = [variant.id for variant in variant_rows]
+    control = next((variant for variant in variant_rows if variant.is_control), variant_rows[0])
+
+    # 分配数（按 visitor 去重）
+    assignment_rows = list(
+        db.scalars(
+            select(GrowthExperimentAssignment)
+            .where(GrowthExperimentAssignment.experiment_id == experiment.id)
+        ).all()
+    )
+    assigned_by_variant: dict[str, set[str]] = {str(variant.id): set() for variant in variant_rows}
+    for row in assignment_rows:
+        if str(row.variant_id) in assigned_by_variant:
+            assigned_by_variant[str(row.variant_id)].add(row.visitor_id)
+    assigned = {key: len(value) for key, value in assigned_by_variant.items()}
+
+    # 曝光 / 转化事件（按 visitor 去重）
+    exposure_rows = list(
+        db.scalars(
+            select(GrowthExperimentEvent).where(
+                GrowthExperimentEvent.experiment_id == experiment.id,
+                GrowthExperimentEvent.event_type == "experiment_exposure",
+            )
+        ).all()
+    )
+    conversion_rows = list(
+        db.scalars(
+            select(GrowthExperimentEvent).where(
+                GrowthExperimentEvent.experiment_id == experiment.id,
+                GrowthExperimentEvent.event_type == "experiment_conversion",
+            )
+        ).all()
+    )
+
+    window_start, window_end = _conversion_window(experiment, moment)
+    conversions_in_window = [
+        row for row in conversion_rows
+        if (window_start is None or _as_utc(row.event_time) >= window_start)
+        and (window_end is None or _as_utc(row.event_time) <= window_end)
+    ]
+
+    exposed_by_variant: dict[str, set[str]] = {str(variant.id): set() for variant in variant_rows}
+    for row in exposure_rows:
+        if str(row.variant_id) in exposed_by_variant:
+            exposed_by_variant[str(row.variant_id)].add(row.visitor_id)
+
+    converted_by_variant: dict[str, set[str]] = {str(variant.id): set() for variant in variant_rows}
+    for row in conversions_in_window:
+        if str(row.variant_id) in converted_by_variant:
+            converted_by_variant[str(row.variant_id)].add(row.visitor_id)
+
+    exposed = {key: len(value) for key, value in exposed_by_variant.items()}
+    converted = {key: len(value) for key, value in converted_by_variant.items()}
+
+    # 曝光与分配链路一致性：曝光访客未出现在分配记录中的数量
+    assigned_visitor_set = {row.visitor_id for row in assignment_rows}
+    unassigned_exposures = sum(
+        1 for row in exposure_rows if row.visitor_id not in assigned_visitor_set
+    )
+
+    total_assigned = len(assigned_visitor_set)
+    total_exposed = len(set().union(*exposed_by_variant.values())) if exposed_by_variant else 0
+    total_converted = len(set().union(*converted_by_variant.values())) if converted_by_variant else 0
+
+    control_rate = _rate(converted.get(str(control.id)), exposed.get(str(control.id)))
+
+    variant_metrics: list[dict[str, Any]] = []
+    for variant in variant_rows:
+        variant_id = str(variant.id)
+        rate = _rate(converted.get(variant_id), exposed.get(variant_id))
+        absolute_difference = None
+        relative_lift = None
+        ci = None
+        p_value = None
+        if variant.id != control.id and control_rate is not None and rate is not None:
+            absolute_difference = round(rate - control_rate, 6)
+            if control_rate > 0:
+                relative_lift = round((rate - control_rate) / control_rate, 6)
+            test = _two_proportion_test(
+                exposed.get(str(control.id), 0),
+                converted.get(str(control.id), 0),
+                exposed.get(variant_id, 0),
+                converted.get(variant_id, 0),
+            )
+            p_value = test["p_value"]
+            ci = test["confidence_interval_95"]
+        variant_metrics.append(
+            {
+                "variant_id": variant_id,
+                "name": variant.name,
+                "is_control": bool(variant.id == control.id or variant.is_control),
+                "assigned_visitors": assigned.get(variant_id, 0),
+                "exposed_visitors": exposed.get(variant_id, 0),
+                "converted_visitors": converted.get(variant_id, 0),
+                "conversion_rate": rate,
+                "absolute_difference": absolute_difference,
+                "relative_lift": relative_lift,
+                "confidence_interval_95": ci,
+                "p_value": p_value,
+            }
+        )
+
+    weights = {str(variant.id): variant.traffic_weight for variant in variant_rows}
+    anomalies = detect_anomalies(
+        variants=variant_metrics,
+        weights=weights,
+        assigned=assigned,
+        exposed=exposed,
+        converted=converted,
+        total_exposed=total_exposed,
+        total_assigned=total_assigned,
+        target_sample_size=experiment.target_sample_size,
+        observation_window_minutes=experiment.observation_window_minutes,
+        experiment_status=experiment.status,
+        started_at=_as_utc(experiment.started_at),
+        now=moment,
+        unassigned_exposures=unassigned_exposures,
+    )
+
+    reasons: list[str] = []
+    if total_exposed == 0:
+        data_quality = {"status": "not_computable", "reasons": ["没有任何曝光事件，无法计算转化率"]}
+        reasons.append("没有任何曝光事件")
+    elif anomalies:
+        data_quality = {"status": "insufficient", "reasons": [a["message"] for a in anomalies]}
+        reasons.extend(a["message"] for a in anomalies)
+    else:
+        data_quality = {"status": "sufficient", "reasons": []}
+
+    # 证据完整度
+    significant = [
+        item for item in variant_metrics
+        if item["p_value"] is not None and item["p_value"] < 0.05 and item["absolute_difference"] is not None
+    ]
+    winners = sorted(
+        (item for item in significant if item["absolute_difference"] > 0),
+        key=lambda item: item["absolute_difference"],
+        reverse=True,
+    )
+    sufficient = (
+        data_quality["status"] == "sufficient"
+        and total_exposed >= (experiment.target_sample_size or 0)
+        and any(item["p_value"] is not None for item in variant_metrics if not item["is_control"])
+    )
+    evidence_reasons = list(reasons)
+    if not sufficient:
+        evidence_reasons.append("样本量不足或数据不完整，不足以支撑统计结论")
+    winner = winners[0]["variant_id"] if winners else None
+    winner_name = next((item["name"] for item in variant_metrics if item["variant_id"] == winner), None) if winner else None
+    if winners:
+        conclusion = f"在观察窗口内，实验组「{winner_name}」转化率与对照组存在显著相关差异（p<0.05）。该差异为观察相关，不构成因果证明，是否采纳需结合业务判断。"
+    elif sufficient:
+        conclusion = "观察窗口内未发现变体间显著差异（p≥0.05）。该结论仅描述当前观察窗口内的数据，不构成因果证明。"
+    else:
+        conclusion = "证据不足：样本量不足或数据不完整，不能据此宣布胜出或结论。"
+
+    return {
+        "experiment_id": str(experiment.id),
+        "status": experiment.status,
+        "generated_at": moment.isoformat(),
+        "definitions": _definitions(experiment, window_start=window_start, window_end=window_end),
+        "data_quality": data_quality,
+        "overall": {
+            "assigned_visitors": total_assigned,
+            "exposed_visitors": total_exposed,
+            "converted_visitors": total_converted,
+            "conversion_rate": _rate(total_converted, total_exposed),
+        },
+        "variants": variant_metrics,
+        "evidence": {
+            "sufficient": sufficient,
+            "reasons": evidence_reasons,
+            "winner": winner,
+            "winner_name": winner_name,
+            "conclusion": conclusion,
+        },
+        "anomalies": anomalies,
+    }
+
+
+def _rate(converted: int | None, exposed: int | None) -> float | None:
+    if not converted or not exposed or exposed == 0:
+        return None
+    return round(converted / exposed, 6)
+
+
+def _conversion_window(experiment: GrowthExperiment, now: datetime) -> tuple[datetime | None, datetime | None]:
+    """转化窗口：优先显式 [start_at, end_at]；否则 started_at 起观察窗口分钟；否则全量。"""
+    start = _as_utc(experiment.start_at) or _as_utc(experiment.started_at)
+    end = _as_utc(experiment.end_at)
+    if end is None and start is not None and experiment.observation_window_minutes:
+        end = start + timedelta(minutes=experiment.observation_window_minutes)
+    if end is None and start is not None:
+        end = now
+    return start, end
+
+
+def _definitions(experiment: GrowthExperiment, *, window_start=None, window_end=None) -> dict[str, Any]:
+    return {
+        "denominator": "有效曝光访客（experiment_exposure 按 visitor_id 去重）",
+        "numerator": "观察窗口内发生 experiment_conversion 的去重访客",
+        "dedup": "按 visitor_id 去重，同一访客多次曝光/转化只计一次",
+        "conversion_window": f"[{window_start.isoformat() if window_start else '—'}, {window_end.isoformat() if window_end else '—'}]",
+        "duplicate_exposure": "同一访客同一变体多次曝光不重复计数",
+        "cross_session_conversion": "同一访客任意会话的转化事件均计入",
+        "missing_data": "以 data_quality 状态与 reasons 显式表达，不伪造零值",
+        "causality": "统计结果只描述观察窗口内的相关差异，不构成因果证明",
+        "target_metrics": experiment.target_metrics or [],
+        "guardrail_metrics": experiment.guardrail_metrics or [],
+    }

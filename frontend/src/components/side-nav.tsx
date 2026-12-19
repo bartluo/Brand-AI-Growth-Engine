@@ -28,6 +28,8 @@ const ALL_NAV = [
   { href: "/growth-automation", label: "执行自动化" },
   { href: "/growth-automation/governance", label: "规则治理与预警" },
   { href: "/growth-automation/operations", label: "执行运维工作台" },
+  // P2 增长实验工作台（A/B 实验、证据与复盘决策）
+  { href: "/experiments", label: "增长实验" },
   { href: "/publishing", label: "内容发布" },
   { href: "/authority", label: "权威信源" },
   { href: "/competitors", label: "竞品情报" },

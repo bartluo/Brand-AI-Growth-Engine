@@ -138,6 +138,16 @@ from app.models.capacity_governance import (
     AutomationCapacitySnapshot,
     AutomationSchedulingDecision,
 )
+from app.models.growth_experiment import (
+    GrowthExperiment,
+    GrowthExperimentAssignment,
+    GrowthExperimentEvent,
+    GrowthExperimentHistory,
+    GrowthExperimentResultSnapshot,
+    GrowthExperimentReview,
+    GrowthExperimentVariant,
+    GrowthExperimentVersion,
+)
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -200,4 +210,9 @@ __all__ = [
     # M15 RBAC
     "Organization", "User", "Team", "Role", "Permission",
     "RolePermission", "TeamMember", "UserOrgMember", "UserBrandPermission",
+    # P4-M28 增长实验与 A/B 测试管理
+    "GrowthExperiment", "GrowthExperimentVersion", "GrowthExperimentVariant",
+    "GrowthExperimentAssignment", "GrowthExperimentEvent",
+    "GrowthExperimentResultSnapshot", "GrowthExperimentReview",
+    "GrowthExperimentHistory",
 ]

@@ -27,6 +27,7 @@ from app.routers import (
     content_calendar,
     content_strategy,
     dashboard,
+    experiments,
     facts,
     growth,
     growth_execution,
@@ -127,6 +128,7 @@ def create_app() -> FastAPI:
     app.include_router(growth_automation_governance.router)  # P4-M23 自动化规则全局治理与冲突预警
     app.include_router(growth_automation_governance_alerting.router)  # P4-M24 治理预警自动巡检与通知闭环
     app.include_router(growth_automation_operations.router)  # P4-M25 执行基础设施可观测性与故障恢复
+    app.include_router(experiments.router)  # P4-M28 增长实验与 A/B 测试管理
     app.include_router(products.router)
     app.include_router(facts.router)
     app.include_router(knowledge.router)
