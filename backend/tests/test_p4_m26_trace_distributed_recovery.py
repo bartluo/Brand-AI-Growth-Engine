@@ -56,23 +56,31 @@ NOW = datetime.now(timezone.utc)
 API = "/api/v1/growth-automation/operations"
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
+# 固定 UUID：其他阶段的测试会 TRUNCATE brands，因此每个测试前幂等重建（与 conftest 同思路）。
+BRAND: uuid.UUID = uuid.UUID("6f26a1c4-8d3b-4f2e-9a71-26c0de5b7a01")
 
-def _create_default_brand() -> uuid.UUID:
-    """模块级测试使用的真实品牌行（追踪字段均有 brand_id 外键）。"""
+
+def _ensure_default_brand() -> None:
+    """幂等确保默认追踪品牌存在（被 TRUNCATE 后自动重建）。"""
     with SessionLocal() as db:
-        row = Brand(
-            name="M26 默认追踪品牌",
-            slug=f"p4m26-default-{uuid.uuid4().hex[:10]}",
-            website_url="https://www.example.com",
-            status="active",
+        if db.get(Brand, BRAND) is not None:
+            return
+        db.add(
+            Brand(
+                id=BRAND,
+                name="M26 默认追踪品牌",
+                slug="p4m26-default-trace-brand",
+                website_url="https://www.example.com",
+                status="active",
+            )
         )
-        db.add(row)
         db.commit()
-        db.refresh(row)
-        return row.id
 
 
-BRAND: uuid.UUID = _create_default_brand()
+@pytest.fixture(autouse=True)
+def _seed_brand_per_test():
+    _ensure_default_brand()
+    yield
 
 
 def override_get_db():

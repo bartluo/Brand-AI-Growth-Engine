@@ -141,7 +141,10 @@ class QueueSink:
 
     async def enqueue_job(self, name: str, params: dict):
         self.jobs.append((name, params))
-        return f"job-{PREFIX}-{len(self.jobs)}"
+        # 真实 ARQ 的 job_id 全局唯一；P4-M26 起持久化到 automation_job_records
+        # 带唯一约束，故 mock 也须返回唯一 ID，避免跨用例重复。
+        import uuid
+        return f"job-{PREFIX}-{len(self.jobs)}-{uuid.uuid4().hex[:12]}"
 
     async def aclose(self) -> None:
         return None

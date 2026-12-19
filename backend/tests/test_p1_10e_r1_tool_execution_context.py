@@ -202,7 +202,8 @@ class QueueSink:
 
     async def enqueue_job(self, name: str, params: dict):
         self.jobs.append((name, params))
-        return f"job-{len(self.jobs)}"
+        # P4-M26：真实 ARQ job_id 全局唯一，持久化后有唯一约束
+        return f"job-{len(self.jobs)}-{uuid.uuid4().hex[:12]}"
 
     async def aclose(self) -> None:
         return None

@@ -1047,7 +1047,9 @@ export default function GrowthAutomationOperationsPanel() {
                 <div className="space-y-1" data-testid="trace-nodes">
                   {trace.nodes.map((n) => (
                     <div key={`${n.kind}-${n.id}`} className="border-t pt-1" data-testid="trace-node">
-                      <span className="font-medium">{NODE_KIND_LABELS[n.kind] || n.kind}</span> ·{" "}
+                      <span className="font-medium" data-kind={n.kind}>
+                        {NODE_KIND_LABELS[n.kind] || n.kind} <span className="text-slate-500">({n.kind})</span>
+                      </span> ·{" "}
                       <span className="font-mono">{shortId(n.id)}</span>
                       {n.status ? ` · 状态 ${String(n.status)}` : ""}
                       {n.state ? ` · ${JOB_STATE_LABELS[String(n.state)] || String(n.state)}` : ""}
