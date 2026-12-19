@@ -446,6 +446,7 @@ def test_policy_change_under_concurrent_claims(tmp_path):
                     config={"max_concurrency": 3}, actor="test",
                     brand_id=__import__("uuid").UUID(brand_id),
                 )
+                policies.set_enabled(db, policy_id=row.id, enabled=False, actor="test")
                 policies.set_enabled(db, policy_id=row.id, enabled=True, actor="test")
             """
         ),

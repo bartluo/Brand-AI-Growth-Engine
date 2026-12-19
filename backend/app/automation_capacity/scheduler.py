@@ -290,7 +290,8 @@ def governed_claim_runs(
         for brand_id in deadline_brand_ids:
             policy = get_effective_policy(db, scope=SCOPE_BRAND, scope_key=str(brand_id))
             metrics = collect_brand_metrics(db, brand_id=brand_id, policy=policy)
-            quota = max(0, int(policy.get("max_concurrency", 10)) - int(metrics["running"]))
+            occupied = int(metrics["running"]) + int(metrics.get("leased", 0))
+            quota = max(0, int(policy.get("max_concurrency", 10)) - occupied)
             quotas[brand_id] = quota
             priorities[brand_id] = int(policy.get("priority", 100))
 
@@ -308,9 +309,10 @@ def governed_claim_runs(
             )
             policy = get_effective_policy(db, scope=SCOPE_BRAND, scope_key=str(brand_id))
             brand_metrics = collect_brand_metrics(db, brand_id=brand_id, policy=policy)
-            available = max(
-                0, int(policy.get("max_concurrency", 10)) - int(brand_metrics["running"])
+            occupied = (
+                int(brand_metrics["running"]) + int(brand_metrics.get("leased", 0))
             )
+            available = max(0, int(policy.get("max_concurrency", 10)) - occupied)
             count = min(count, available)
             if count <= 0:
                 continue

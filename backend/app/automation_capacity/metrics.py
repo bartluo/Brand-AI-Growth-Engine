@@ -74,6 +74,15 @@ def _run_counts(db: Session, *, brand_id: uuid.UUID | None = None, since: dateti
     return {
         "pending": c(("pending",)),
         "running": c(("evaluating", "waiting", "running")),
+        # M17 领取 pending 时只写租约、不改状态；这部分同样占用执行并发。
+        "leased": _count(
+            db,
+            base.where(
+                GrowthAutomationRun.status == "pending",
+                GrowthAutomationRun.lease_token.is_not(None),
+                GrowthAutomationRun.lease_expires_at >= datetime.now(timezone.utc),
+            ),
+        ),
         "retrying": _count(
             db,
             base.where(
@@ -241,6 +250,7 @@ def collect_brand_metrics(
         "brand_id": str(brand_id),
         "pending": pending,
         "running": running,
+        "leased": runs["leased"],
         "retrying": runs["retrying"] + events["retrying"],
         "failed": failed,
         "dead_letter": runs["dead_letter"] + events["dead_letter"],

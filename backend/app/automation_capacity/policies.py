@@ -174,10 +174,11 @@ def _latest(db: Session, scope: str, scope_key: str, *, enabled_only: bool = Fal
         AutomationCapacityPolicy.scope == scope,
         AutomationCapacityPolicy.scope_key == scope_key,
     )
-    if enabled_only:
-        stmt = stmt.where(AutomationCapacityPolicy.enabled.is_(True))
-    stmt = stmt.order_by(AutomationCapacityPolicy.version.desc()).limit(1)
-    return db.scalar(stmt)
+    # 只认最新版本；若最新版本已停用，则不使用旧版本的配置。
+    row = db.scalar(stmt.order_by(AutomationCapacityPolicy.version.desc()).limit(1))
+    if enabled_only and (row is None or not row.enabled):
+        return None
+    return row
 
 
 def _audit(
