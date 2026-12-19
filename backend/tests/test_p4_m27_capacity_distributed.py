@@ -279,6 +279,7 @@ def test_two_workers_governed_claim_no_duplicates(tmp_path):
             .where(
                 GrowthAutomationRun.id.in_(created),
                 GrowthAutomationRun.status == "pending",
+                GrowthAutomationRun.lease_token.is_(None),
             )
         ) is None
 

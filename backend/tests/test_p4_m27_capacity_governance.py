@@ -435,7 +435,7 @@ def test_list_active_policies_returns_latest_only():
 
 def test_queue_metrics_counts_all_statuses():
     with SessionLocal() as db:
-        for status in ("pending", "running", "failed", "dead_letter"):
+        for status in ("pending", "running", "failed", "manual_review"):
             make_run(db, BRAND_A, status=status)
         make_run(db, BRAND_A, status="pending", retry_count=1)
         policy = policies.get_effective_policy(db, scope=SCOPE_GLOBAL)
