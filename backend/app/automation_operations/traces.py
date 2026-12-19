@@ -95,6 +95,7 @@ def build_trace(
 
     links: dict[str, Any] = {}
     events: list[dict[str, Any]] = []
+    events_objects: list[GrowthAutomationEvent] = []
     runs: list[GrowthAutomationRun] = []
     gov_runs: list[AutomationGovernanceScheduleRun] = []
     root_kind = None
@@ -103,6 +104,7 @@ def build_trace(
     if event is not None and (brand_id is None or event.brand_id == brand_id):
         root_kind = "outbox_event"
         events.append(_event_node(event))
+        events_objects.append(event)
         runs = db.execute(
             select(GrowthAutomationRun).where(GrowthAutomationRun.event_id == event.id)
         ).scalars().all()
@@ -115,6 +117,7 @@ def build_trace(
                 ev = db.get(GrowthAutomationEvent, run.event_id)
                 if ev is not None:
                     events.append(_event_node(ev))
+                    events_objects.append(ev)
         else:
             gov = db.get(AutomationGovernanceScheduleRun, uid)
             if gov is not None and (brand_id is None or gov.brand_id == brand_id):
@@ -185,10 +188,11 @@ def build_trace(
     )
 
     # 恢复动作审计
-    entity_ids = [run.id for run in runs] + [gov.id for gov in gov_runs] + [e["id"] for e in events]
+    entity_ids = [run.id for run in runs] + [gov.id for gov in gov_runs]
+    entity_ids += [event.id for event in events_objects]
     recovery = db.execute(
         select(AutomationRecoveryAction)
-        .where(AutomationRecoveryAction.entity_id.in_([uuid.UUID(i) for i in entity_ids]))
+        .where(AutomationRecoveryAction.entity_id.in_(entity_ids))
         .order_by(AutomationRecoveryAction.created_at.asc())
     ).scalars().all()
     recovery_actions = [

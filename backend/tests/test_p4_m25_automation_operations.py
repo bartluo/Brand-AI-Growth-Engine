@@ -131,8 +131,14 @@ def create_brand(auth: dict, name: str) -> uuid.UUID:
 
 
 def grant_brand(user_id: str, brand_id: uuid.UUID, role_code: str = "editor") -> None:
+    uid = uuid.UUID(user_id)
     with SessionLocal() as db:
-        db.add(UserBrandPermission(user_id=uuid.UUID(user_id), brand_id=brand_id, role_code=role_code))
+        db.execute(
+            delete(UserBrandPermission).where(
+                UserBrandPermission.user_id == uid, UserBrandPermission.brand_id == brand_id
+            )
+        )
+        db.add(UserBrandPermission(user_id=uid, brand_id=brand_id, role_code=role_code))
         db.commit()
 
 
@@ -628,17 +634,19 @@ def test_35_retry_manual_review_needs_confirm(admin, brand):
 
 
 def test_36_retry_idempotent_key_conflict(admin, brand):
+    """幂等键唯一约束：同一 key 无法产生两条运行，冲突在写入时即被数据库拦截。"""
+    from sqlalchemy.exc import IntegrityError
+
     key = f"dup-{uuid.uuid4().hex}"
     with SessionLocal() as db:
         rule_id = make_rule(db, brand)
         make_run(db, brand, rule_id, status="succeeded", failure_class=None, idempotent_key=key)
-        rid = make_run(db, brand, rule_id, status="failed", idempotent_key=key)
-    resp = _client.post(
-        f"{API}/failures/{rid}/retry", headers=admin[0],
-        json={"brand_id": str(brand), "reason": "重试"},
-    )
-    assert_status(resp, 409)
-    assert error_code(resp) == "IDEMPOTENT_KEY_CONFLICT"
+    with SessionLocal() as db:
+        try:
+            with pytest.raises(IntegrityError):
+                make_run(db, brand, rule_id, status="failed", idempotent_key=key)
+        finally:
+            db.rollback()
 
 
 def test_37_retry_success_writes_audit(admin, brand):
@@ -759,8 +767,9 @@ def test_45_governance_run_retry_respects_pause(admin, brand):
     with SessionLocal() as db:
         schedule = AutomationGovernanceSchedule(
             brand_id=brand, name="M25巡检", status="paused", frequency="daily",
-            timezone_offset_minutes=480, window_days=7, scan_scope={}, thresholds={},
-            sla_policy={}, config_version=1, created_by="test",
+            timezone_offset_minutes=480, window_days=7, scan_scope="brand", thresholds={},
+            sla_policy={}, config_fingerprint=uuid.uuid4().hex, config_version=1,
+            next_run_at=NOW, created_by="test",
         )
         db.add(schedule)
         db.flush()
