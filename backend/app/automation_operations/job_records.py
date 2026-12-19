@@ -79,12 +79,11 @@ def register_enqueue(
     if replaces_job_record_id is not None:
         previous = db.get(AutomationJobRecord, replaces_job_record_id)
         if previous is not None:
-            if previous.state not in JOB_TERMINAL_STATES and previous.state not in (
-                JOB_STATE_UNCERTAIN,
-                JOB_STATE_ENQUEUE_FAILED,
-            ):
+            # UNCERTAIN 属"结果不确定"，禁止盲目再入队：必须先 reconcile 或人工确认
+            # 转为终态（ENQUEUED / ABANDONED）后才能创建新 Job。
+            if previous.state not in JOB_TERMINAL_STATES and previous.state != JOB_STATE_ENQUEUE_FAILED:
                 raise JobRecordError(
-                    "上一次入队记录尚未进入终态，禁止创建重试 Job"
+                    "上一次入队记录尚未进入终态或结果不确定，禁止创建重试 Job"
                 )
             attempt_no = previous.attempt_no + 1
 

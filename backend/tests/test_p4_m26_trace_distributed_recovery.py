@@ -80,6 +80,11 @@ def _ensure_default_brand() -> None:
 @pytest.fixture(autouse=True)
 def _seed_brand_per_test():
     _ensure_default_brand()
+    # 其他测试可能留下未恢复的全局暂停：claim_runs 会据此跳过所有 run，破坏并发/fencing 用例
+    from app.models.growth_automation import GrowthAutomationPause
+    with SessionLocal() as db:
+        db.execute(delete(GrowthAutomationPause))
+        db.commit()
     yield
 
 
@@ -278,6 +283,9 @@ def make_event(
     retry_count: int = 0,
     trace_id: str | None = None,
 ):
+    # P4-M26：真实事件产生时必须建立追踪上下文；显式传 trace_id=None 可用于历史场景
+    if trace_id is None:
+        trace_id = f"trace-{uuid.uuid4().hex}"
     ev = GrowthAutomationEvent(
         event_type="content.published",
         brand_id=brand_id,
@@ -802,7 +810,7 @@ _CLAIM_SCRIPT = textwrap.dedent(
     ready_file.write_text(instance, encoding="utf-8")
     while not start_file.exists():
         time.sleep(0.02)
-    claimed = claim_runs(limit=20)
+    claimed = claim_runs(limit=200)
     with SessionLocal() as db:
         worker.beat(db, instance)
         db.commit()
@@ -935,7 +943,7 @@ def test_38_expired_lease_safely_recovered():
         row.lease_token = "old-lease"
         row.fencing_token = 5
         db.commit()
-    claimed = dispatcher.claim_runs(limit=20)
+    claimed = dispatcher.claim_runs(limit=200)
     assert run_id in claimed
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
@@ -957,7 +965,7 @@ def test_39_active_task_not_reclaimed():
             db, BRAND, rule_id, status="running",
             lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=120),
         )
-    claimed = dispatcher.claim_runs(limit=20)
+    claimed = dispatcher.claim_runs(limit=200)
     assert run_id not in claimed, "正在执行且租约未过期的任务不得被重复领取"
     with SessionLocal() as db:
         assert db.get(GrowthAutomationRun, run_id).status == "running"
@@ -993,7 +1001,7 @@ def test_41_claim_increments_fencing_token_monotonically():
             row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=10)
             row.status = "pending"
             db.commit()
-        assert run_id in dispatcher.claim_runs(limit=20)
+        assert run_id in dispatcher.claim_runs(limit=200)
         with SessionLocal() as db:
             tokens.append(db.get(GrowthAutomationRun, run_id).fencing_token)
     assert tokens == [1, 2, 3], f"fencing token 必须单调递增: {tokens}"
@@ -1003,14 +1011,14 @@ def test_42_stale_token_cannot_write():
     with SessionLocal() as db:
         rule_id = make_rule(db, BRAND)
         run_id = make_run(db, BRAND, rule_id, status="pending")
-    dispatcher.claim_runs(limit=20)
+    dispatcher.claim_runs(limit=200)
     with SessionLocal() as db:
         stale_token = db.get(GrowthAutomationRun, run_id).fencing_token
         row = db.get(GrowthAutomationRun, run_id)
         row.status = "pending"
         row.lease_expires_at = None
         db.commit()
-    dispatcher.claim_runs(limit=20)  # 第二个 Worker 接管 → token+1
+    dispatcher.claim_runs(limit=200)  # 第二个 Worker 接管 → token+1
     with SessionLocal() as db:
         outcome = dispatcher.execute_run(db, run_id, None, stale_token)
         assert outcome["result"] == "lease_lost"
@@ -1021,14 +1029,14 @@ def test_43_old_token_cannot_overwrite_new_result():
     with SessionLocal() as db:
         rule_id = make_rule(db, BRAND)
         run_id = make_run(db, BRAND, rule_id, status="pending")
-    dispatcher.claim_runs(limit=20)
+    dispatcher.claim_runs(limit=200)
     with SessionLocal() as db:
         old_token = db.get(GrowthAutomationRun, run_id).fencing_token
         row = db.get(GrowthAutomationRun, run_id)
         row.status = "pending"
         row.lease_expires_at = None
         db.commit()
-    dispatcher.claim_runs(limit=20)
+    dispatcher.claim_runs(limit=200)
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
         assert row.fencing_token == old_token + 1
@@ -1042,7 +1050,7 @@ def test_44_lease_renewal_checks_holder():
     with SessionLocal() as db:
         rule_id = make_rule(db, BRAND)
         run_id = make_run(db, BRAND, rule_id, status="pending")
-    dispatcher.claim_runs(limit=20)
+    dispatcher.claim_runs(limit=200)
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
         token, lease = row.fencing_token, row.lease_token
@@ -1055,7 +1063,7 @@ def test_45_complete_and_failure_verify_execution_right():
     with SessionLocal() as db:
         rule_id = make_rule(db, BRAND)
         run_id = make_run(db, BRAND, rule_id, status="pending")
-    dispatcher.claim_runs(limit=20)
+    dispatcher.claim_runs(limit=200)
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
         token, lease = row.fencing_token, row.lease_token
@@ -1076,14 +1084,14 @@ def test_46_concurrent_recovery_single_executor():
         row.lease_token = "dead-lease"
         row.fencing_token = 2
         db.commit()
-    dispatcher.claim_runs(limit=20)
+    dispatcher.claim_runs(limit=200)
     with SessionLocal() as db:
         first_token = db.get(GrowthAutomationRun, run_id).fencing_token
         row = db.get(GrowthAutomationRun, run_id)
         row.status = "running"
         row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=30)
         db.commit()
-    dispatcher.claim_runs(limit=20)
+    dispatcher.claim_runs(limit=200)
     with SessionLocal() as db:
         second_token = db.get(GrowthAutomationRun, run_id).fencing_token
         assert second_token == first_token + 1
@@ -1116,7 +1124,7 @@ def test_47_crash_release_skipped_when_taken_over():
 
 
 def _claim_one(run_id):
-    claimed = dispatcher.claim_runs(limit=20)
+    claimed = dispatcher.claim_runs(limit=200)
     assert run_id in claimed
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
@@ -1188,7 +1196,7 @@ def test_50_scenario_c_lease_recovered_after_claim():
         row = db.get(GrowthAutomationRun, run_id)
         row.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=30)
         db.commit()
-    claimed = dispatcher.claim_runs(limit=20)
+    claimed = dispatcher.claim_runs(limit=200)
     assert run_id in claimed
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
@@ -1278,7 +1286,7 @@ def test_53_scenario_f_forced_kill_blocks_stale_writer():
         )
         db.commit()
         assert worker.get_worker(db, iid)["state"] == worker.STATE_STALE
-    claimed = dispatcher.claim_runs(limit=20)
+    claimed = dispatcher.claim_runs(limit=200)
     assert run_id in claimed
     with SessionLocal() as db:
         row = db.get(GrowthAutomationRun, run_id)
@@ -1373,6 +1381,7 @@ def test_57_trace_marks_uncertain_record():
         rec = make_job_record(db, BRAND, trace_id=ctx.trace_id, state=JOB_STATE_PENDING)
         record_id = rec.id
         job_records.mark_enqueue_uncertain(record_id, "入队结果不确定")
+        db.expire_all()  # 跨 session 写入后刷新 identity map，模拟真实 API 新请求
         detail = traces.build_trace(db, trace_id=ctx.trace_id, brand_id=BRAND)
     assert detail["uncertain"] is True
     uncertain_nodes = [n for n in detail["nodes"] if n["kind"] == "arq_job" and n["uncertain"]]
@@ -1497,12 +1506,13 @@ def test_64_m24_paused_schedule_not_resumed_by_trace():
         run, _ = schedules.create_run(db, schedule, trigger="manual", requested_by="test")
         db.commit()
         trace_id = run.trace_id
+        schedule_id = schedule.id
     # 只读追踪不得改变巡检暂停/启用状态
     with SessionLocal() as db:
-        before = db.get(AutomationGovernanceSchedule, schedule.id).status
+        before = db.get(AutomationGovernanceSchedule, schedule_id).status
         traces.build_trace(db, trace_id=trace_id, brand_id=BRAND)
         db.commit()
-        after = db.get(AutomationGovernanceSchedule, schedule.id).status
+        after = db.get(AutomationGovernanceSchedule, schedule_id).status
         assert before == after
 
 
