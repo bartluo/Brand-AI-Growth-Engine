@@ -803,17 +803,16 @@ _CLAIM_SCRIPT = textwrap.dedent(
     start_file = Path(sys.argv[1])
     out_file = Path(sys.argv[2])
     ready_file = Path(sys.argv[3])
-    instance = worker.new_instance_id()
+    tracker = worker.get_tracker()
+    instance = tracker.instance_id
     with SessionLocal() as db:
-        worker.register_worker(db, instance)
-        db.commit()
+        tracker.register(db)
     ready_file.write_text(instance, encoding="utf-8")
     while not start_file.exists():
         time.sleep(0.02)
     claimed = claim_runs(limit=200)
     with SessionLocal() as db:
-        worker.beat(db, instance)
-        db.commit()
+        tracker.beat(db)
     out_file.write_text(
         json.dumps({"instance": instance, "claimed": [str(c) for c in claimed]}),
         encoding="utf-8",
