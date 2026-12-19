@@ -198,8 +198,16 @@ Tests       558 passed (558)
 
 | 项 | 值 |
 | --- | --- |
-| CI Run ID | `50452488280` |
-| 提交 | `d2d1ca9` |
+| 功能提交 CI Run ID | `50452488280` |
+| 功能提交 | `d2d1ca9` |
+| Job `Backend Tests (pytest)` | success |
+| Job `Database Migrations (Alembic + pgvector)` | success |
+| Job `Frontend Checks (tsc + Vitest + Next build)` | success |
+
+| 项 | 值 |
+| --- | --- |
+| 报告提交 CI Run ID | `50453301023` |
+| 报告提交 | `b2d2a61b7c4623b02a052ebe84c163d7856b8ae8` |
 | Job `Backend Tests (pytest)` | success |
 | Job `Database Migrations (Alembic + pgvector)` | success |
 | Job `Frontend Checks (tsc + Vitest + Next build)` | success |
@@ -215,4 +223,14 @@ Tests       558 passed (558)
 
 ## 十七、最终 HEAD
 
-见本报告所在提交，推送后确认该 HEAD 对应 CI 三个 Job 全部 success。
+| 提交 | 内容 | CI Run | 结果 |
+| --- | --- | --- | --- |
+| `eb35f1b` | 功能实现 + 66 项后端专项 + 17 项前端测试 | `50450749328` | 后端 8 项失败（已修） |
+| `94f8152` | 定点修复后端测试构造与链路审计查询 | `50451703577` | 前端 2 项失败（已修） |
+| `d2d1ca9` | 对齐前端测试断言与真实渲染文案 | `50452488280` | 三 Job 全部 success |
+| `b2d2a61` | 交付报告 | `50453301023` | 三 Job 全部 success |
+| `459a566` | 报告补充 CI 编号与最终 SHA | `50454503408` | 三 Job 全部 success |
+
+最终 HEAD：`459a566a00c2d08750f8b48d267a665b974f4bdf`，对应 CI Run `50454503408`，`Backend Tests (pytest)` / `Database Migrations (Alembic + pgvector)` / `Frontend Checks (tsc + Vitest + Next build)` 三个 Job 均为 success。
+
+本文件为交付报告，后续仅对报告正文的说明性更新不影响上述代码与测试状态。
