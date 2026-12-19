@@ -40,7 +40,7 @@ vi.mock("@/lib/api", () => ({
         },
         workers: { total: 2 },
         timeouts: { total_stale_running: 1 },
-        note: "不同实体分别统计，不相加",
+        note: "ARQ 队列任务 / Outbox 事件 / M17 运行实例 / M16 执行任务 / M24 巡检执行属于不同实体，分别统计，不做总量相加。",
       };
     }
     if (url.includes("/operations/outbox")) return outboxPayload();
@@ -333,8 +333,10 @@ describe("P4-M25 执行运维工作台", () => {
     await waitFor(() => expect(screen.getByTestId("operations-queues-json")).toBeTruthy());
     const raw = screen.getByTestId("operations-queues-json").textContent || "";
     expect(raw).toContain("arq_queue");
+    expect(raw).toContain("outbox_events");
     expect(raw).toContain("governance_runs");
-    expect(raw).not.toContain("\"total\"");
+    expect(raw).toContain("不做总量相加");
+    expect(Object.keys(JSON.parse(raw))).toEqual(["entities", "workers", "timeouts", "note"]);
   });
 
   it("Outbox 展示重试分布与最近投递失败", async () => {
@@ -358,7 +360,8 @@ describe("P4-M25 执行运维工作台", () => {
   it("死信任务列表可见", async () => {
     render(<GrowthAutomationOperationsPanel />);
     await waitFor(() => expect(screen.getByTestId("dead-letter-item")).toBeTruthy());
-    expect(screen.getByTestId("dead-letter-item").textContent).toContain("巡检执行");
+    expect(screen.getByTestId("dead-letter-item").textContent).toContain("governance_run");
+    expect(screen.getByTestId("dead-letter-item").textContent).toContain("失败 3 次");
   });
 
   it("选择失败任务后加载链路并展示强引用关联", async () => {
@@ -389,7 +392,7 @@ describe("P4-M25 执行运维工作台", () => {
     await waitFor(() => expect(screen.getByTestId("recovery-retry")).toBeTruthy());
     fireEvent.click(screen.getByTestId("recovery-retry"));
     await waitFor(() => expect(screen.getByTestId("recovery-error")).toBeTruthy());
-    expect(screen.getByTestId("recovery-error").textContent).toContain("请填写重试原因");
+    expect(screen.getByTestId("recovery-error").textContent).toContain("请填写重试原因（审计要求）");
     expect(state.retried).toBe(false);
     expect(urlCalls("/retry").length).toBe(0);
   });
