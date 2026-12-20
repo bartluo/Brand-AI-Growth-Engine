@@ -32,7 +32,8 @@ jobs:
   backend-tests:
     name: Backend Tests (pytest)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # P4-M28-R3：全量后端用例在 CI 机器上约需 17 分钟，原 15 分钟会在 ~86% 处被 Job 级超时切断。
+    timeout-minutes: 25
 
     services:
       postgres:
