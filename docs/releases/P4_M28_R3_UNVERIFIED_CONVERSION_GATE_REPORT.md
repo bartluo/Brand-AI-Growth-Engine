@@ -212,10 +212,17 @@ R3 修复在推送过程中经历三次提交，最终以 `9bb2e81` 作为功能
 
 ### 7.2 报告提交
 
-- 提交：`见下方最终 HEAD`（`docs(m28-r3): 补充未验证转化门禁交付报告`）
-- CI Run：见第 8 节
+- 提交：`637455274a1533c35b9dbbede01f9b3b34677281`（`docs(m28-r3): 补充未验证转化门禁交付报告`）
+- CI Run：`50612618013`
+
+| Job | 结果 |
+| --- | --- |
+| Backend Tests (pytest) | **success** |
+| Frontend Checks (tsc + Vitest + Next build) | **success** |
+| Database Migrations (Alembic + pgvector) | **success** |
 
 ## 8. 最终 HEAD
 
 - 功能提交：`9bb2e8177cfeb24476afe1bfa51866ca37d74171`（Run `50611364409`，三 Job success）
-- 报告提交：`见 CI Run`（三 Job success 后记录）
+- 报告提交：`637455274a1533c35b9dbbede01f9b3b34677281`（Run `50612618013`，三 Job success）
+- 最终 HEAD：`master`，两个提交的 CI 均为 Backend / Frontend / Database Migrations 三 Job success。
