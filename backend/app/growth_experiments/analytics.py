@@ -21,7 +21,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.growth_experiments.safety import detect_anomalies
+from app.growth_experiments.safety import CONVERSION_ZERO_BASIS, detect_anomalies
 from app.models import (
     GrowthExperiment,
     GrowthExperimentAssignment,
@@ -253,13 +253,39 @@ def analyze_experiment(
         data_quality = {"status": "not_computable", "reasons": ["没有任何曝光事件，无法计算转化率"]}
         reasons.append("没有任何曝光事件")
     else:
-        # 仅降级数据质量的异常才视为数据不充分；零转化提示（data_quality=False）不误判为缺失。
+        # 仅降级数据质量的异常才视为数据不充分；零转化提示不误判为缺失。
         degrading = [a for a in anomalies if a.get("data_quality", True)]
         if degrading:
             data_quality = {"status": "insufficient", "reasons": [a["message"] for a in degrading]}
             reasons.extend(a["message"] for a in degrading)
         else:
             data_quality = {"status": "sufficient", "reasons": []}
+
+    # P4-M28-R2-3：转化数据状态必须诚实反映"能否区分真实零转化与数据源缺失"。
+    # - zero_conversion：有曝光、有有效转化，数据确实非零，无需判定；
+    # - unverified：有曝光、有效转化为 0，但系统没有任何采集健康证据可区分两种情况；
+    # - no_exposure：没有有效曝光，转化率本身不可计算（None），不是"零转化"。
+    unverified_variants = [a for a in anomalies if a.get("conversion_state") == "unverified"]
+    if total_exposed == 0:
+        conversion_state = "no_exposure"
+        conversion_state_reason = "没有任何有效曝光，无法计算转化率，也不能据此判定转化数据是否存在"
+    elif unverified_variants:
+        conversion_state = "unverified"
+        conversion_state_reason = CONVERSION_ZERO_BASIS
+    else:
+        conversion_state = "observed"
+        conversion_state_reason = "观察窗口内存在有效转化事件，转化采集链路至少部分可用"
+    conversion_health = {
+        "state": conversion_state,
+        "basis": conversion_state_reason,
+        "zero_conversion_variants": [a["message"] for a in unverified_variants],
+        "verified_zero_conversion": False,
+        "data_source_missing_evidence": False,
+        "limitation": (
+            "系统未持久化被拒/被忽略/被过滤事件，也没有采集健康或数据源可用性信号；"
+            "因此无法把'有效转化为 0'判定为已证实的真实零转化，也无法判定为已证实的转化数据缺失"
+        ),
+    }
 
     # 证据完整度
     significant = [
@@ -294,6 +320,7 @@ def analyze_experiment(
         "generated_at": moment.isoformat(),
         "definitions": _definitions(experiment, window_start=window_start, window_end=window_end),
         "data_quality": data_quality,
+        "conversion_health": conversion_health,
         "overall": {
             "assigned_visitors": total_assigned,
             "exposed_visitors": total_exposed,

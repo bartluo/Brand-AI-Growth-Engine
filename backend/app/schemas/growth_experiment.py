@@ -77,10 +77,15 @@ class VariantUpdate(BaseModel):
 
 
 class AssignmentRequest(BaseModel):
+    """正式访客分配请求。
+
+    P4-M28-R2-2：不再接受 variant_id。变体只能由服务端稳定分组决定；
+    extra="forbid" 保证客户端一旦传入 variant_id 即被明确拒绝（422），不会静默忽略。
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     visitor_id: str = Field(min_length=1, max_length=200)
-    variant_id: uuid.UUID | None = None
     session_id: str | None = Field(default=None, max_length=200)
 
 

@@ -373,20 +373,22 @@ describe("P4-M28 /experiments 增长实验工作台", () => {
     expect(row.textContent).toContain("实验组 B");
   });
 
-  it("13. 手动分配访客提交 POST /{id}/assign 的访客与变体", async () => {
+  it("13. 手动分配访客提交 POST /{id}/assign 且不携带 variant_id", async () => {
     render(<ExperimentsPanel />);
     await waitForList();
     await openDetail();
     const form = screen.getByTestId("assignment-form");
     fireEvent.change(within(form).getByLabelText("访客 ID"), { target: { value: "visitor-2" } });
-    fireEvent.change(within(form).getByLabelText("目标变体"), { target: { value: "variant-b" } });
+    // 实验分组由服务端稳定计算，界面不再提供手工指定变体的入口
+    expect(within(form).queryByLabelText("目标变体")).toBeNull();
     fireEvent.click(within(form).getByTestId("assignment-submit"));
 
     await waitFor(() => {
       expect(state.calls.some((call) => call.url === `${API}/exp-1/assign` && call.method === "POST")).toBe(true);
     });
     const call = state.calls.find((item) => item.url === `${API}/exp-1/assign` && item.method === "POST");
-    expect(call?.body).toMatchObject({ visitor_id: "visitor-2", variant_id: "variant-b" });
+    expect(call?.body).toMatchObject({ visitor_id: "visitor-2" });
+    expect(call?.body).not.toHaveProperty("variant_id");
   });
 
   it("14. 数据充分时展示曝光转化看板、置信区间与证据完整度", async () => {

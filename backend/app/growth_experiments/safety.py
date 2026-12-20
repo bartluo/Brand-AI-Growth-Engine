@@ -19,6 +19,15 @@ MAX_CONTROL_COUNT = 1
 RATIO_DEVIATION_THRESHOLD = 0.05
 EXPOSURE_RATIO_THRESHOLD = 0.5
 
+# P4-M28-R2-3：曝光>0 且有效转化为 0 时的判定依据。
+# 现有 M14 第一方追踪与 M28 实验事件采集入口均不持久化被拒/被忽略/被过滤事件
+# （失败只出现在 HTTP 响应体，不留库、不留结构化日志），也缺少最后成功接收时间、
+# 拒收计数等健康字段，因此系统没有任何可验证的采集健康证据。
+CONVERSION_ZERO_BASIS = (
+    "现有采集链路不持久化被拒/被忽略事件，也不提供采集健康或数据源可用性信号；"
+    "曝光>0 且有效转化为 0 既无法证明真实零转化，也无法证明转化数据源缺失"
+)
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -153,9 +162,9 @@ def detect_anomalies(
     started_at: datetime | None,
     now: datetime,
     unassigned_exposures: int,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """实验异常预警：只提示，不自动修改配置、不宣布结果。"""
-    anomalies: list[dict[str, str]] = []
+    anomalies: list[dict[str, Any]] = []
     total_weight = sum(weights.values())
 
     for variant in variants:
@@ -195,14 +204,19 @@ def detect_anomalies(
             )
 
         if exposed_count > 0 and converted_count == 0:
+            # P4-M28-R2-3：曝光>0 且转化=0 只说明"没有有效转化事件"，不能证明采集链路正常，
+            # 也不能证明数据源缺失。当前 M14/M28 采集入口均不持久化被拒/被过滤事件，
+            # 因此既没有"链路健康"证据，也没有"链路失败"证据 → 诚实标记为 unverified。
             anomalies.append(
                 {
-                    "code": "CONVERSION_DATA_MISSING",
+                    "code": "CONVERSION_ZERO_UNVERIFIED",
                     "severity": "warning",
-                    # 零转化可能是真实零转化，也可能是转化数据源缺失；此处仅提示，不降级数据质量，
-                    # 避免把真实零转化误判为缺失数据。data_quality=False 表示不参与数据质量充分性判定。
+                    # 不降级数据质量：既不能断言真实零转化，也没有证据断言数据缺失。
+                    # 该提示只表达"转化数据状态未验证"，不构成数据完整性缺陷的证据。
                     "data_quality": False,
-                    "message": f"变体「{variant['name']}」已曝光 {exposed_count} 人但无转化事件：可能是真实零转化，也可能是转化数据源缺失，需结合业务与埋点判断",
+                    "conversion_state": "unverified",
+                    "basis": CONVERSION_ZERO_BASIS,
+                    "message": f"变体「{variant['name']}」已曝光 {exposed_count} 人但无有效转化事件：转化数据状态未验证（unverified），既不能确认为真实零转化，也不能确认为数据源缺失",
                 }
             )
 

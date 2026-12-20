@@ -798,9 +798,10 @@ def test_r1_anomaly_distinguishes_zero_conversion_from_missing(client, admin):
     # 有效曝光 10 = 目标样本量，且分配比例符合权重 -> 唯一异常为零转化提示
     assert result["overall"]["exposed_visitors"] == 10
     codes = [a["code"] for a in result["anomalies"]]
-    assert "CONVERSION_DATA_MISSING" in codes
-    # 零转化提示不降级数据质量：真实零转化不被误判为数据缺失
+    assert "CONVERSION_ZERO_UNVERIFIED" in codes
+    # 零转化提示不降级数据质量：既不断言真实零转化，也不臆断数据缺失
     assert result["data_quality"]["status"] == "sufficient"
+    assert result["conversion_health"]["state"] == "unverified"
     # 对照组与实验组转化率均为真实 0.0
     by_variant = {item["name"]: item for item in result["variants"]}
     assert by_variant["对照组"]["conversion_rate"] == 0.0

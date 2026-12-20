@@ -23,6 +23,7 @@ from app.growth_experiments import analytics as analytics_engine
 from app.growth_experiments import safety as safety_engine
 from app.growth_experiments.assignment import assign_visitor as _assign_visitor
 from app.growth_experiments.assignment import list_assignments as _list_assignments
+from app.growth_experiments.safety import CONVERSION_ZERO_BASIS
 from app.growth_performance import service as growth_performance_service
 from app.models import (
     GrowthCampaign,
@@ -562,12 +563,12 @@ def change_status(db: Session, auth: AuthContext, experiment_id: uuid.UUID, acti
 def assign_visitor(
     db: Session, auth: AuthContext, experiment_id: uuid.UUID, payload: dict[str, Any]
 ) -> dict[str, Any]:
+    """正式访客分配：变体只由服务端稳定分组决定，不传递客户端指定的 variant_id。"""
     return _assign_visitor(
         db,
         auth,
         experiment_id=experiment_id,
         visitor_id=payload["visitor_id"],
-        variant_id=payload.get("variant_id"),
         session_id=payload.get("session_id"),
         source="sdk",
     )
@@ -634,6 +635,10 @@ def _generate_result_snapshot(
         for variant in analysis["variants"]
     }
     limitations = list(analysis["data_quality"].get("reasons") or [])
+    # P4-M28-R2-3：转化数据状态无法区分真实零转化与数据源缺失时，必须在快照里明确声明限制。
+    conversion_health = analysis.get("conversion_health") or {}
+    if conversion_health.get("state") == "unverified":
+        limitations.append(conversion_health.get("limitation") or CONVERSION_ZERO_BASIS)
     limitations.append("结论基于观察窗口内的相关差异，不构成因果证明")
 
     winner_name = analysis["evidence"].get("winner_name")
@@ -655,6 +660,8 @@ def _generate_result_snapshot(
         data_completeness={
             "status": analysis["data_quality"]["status"],
             "reasons": analysis["data_quality"].get("reasons") or [],
+            "conversion_state": conversion_health.get("state"),
+            "conversion_basis": conversion_health.get("basis"),
         },
         limitations=limitations,
         conclusion=analysis["evidence"]["conclusion"],

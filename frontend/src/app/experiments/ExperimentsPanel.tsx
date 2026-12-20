@@ -219,7 +219,7 @@ export default function ExperimentsPanel() {
 
   const [variantForm, setVariantForm] = useState(EMPTY_VARIANT_FORM);
   const [editingVariantId, setEditingVariantId] = useState<string | null>(null);
-  const [assignForm, setAssignForm] = useState({ visitor_id: "", variant_id: "" });
+  const [assignForm, setAssignForm] = useState({ visitor_id: "" });
   const [reviewForm, setReviewForm] = useState({ decision: "adopt", note: "", result_id: "", create_growth_decision: true });
   const [reviewResult, setReviewResult] = useState<ReviewResponse | null>(null);
 
@@ -302,8 +302,7 @@ export default function ExperimentsPanel() {
     setAssignments(Array.isArray(assignmentsResult?.items) ? assignmentsResult.items : []);
     setAnalytics(analyticsResult);
     setResults(Array.isArray(resultsResult?.items) ? resultsResult.items : []);
-    const firstVariant = detailResult?.variants?.[0]?.id || "";
-    setAssignForm({ visitor_id: "", variant_id: firstVariant });
+    setAssignForm({ visitor_id: "" });
     setReviewForm((prev) => ({ ...prev, result_id: prev.result_id, create_growth_decision: true }));
     setDetailLoading(false);
   }, [handleApiError]);
@@ -427,7 +426,7 @@ export default function ExperimentsPanel() {
     try {
       const result = await apiFetch<Assignment>(`${API}/${encodeURIComponent(selectedId)}/assign`, {
         method: "POST",
-        body: JSON.stringify({ visitor_id: assignForm.visitor_id.trim(), variant_id: assignForm.variant_id || null }),
+        body: JSON.stringify({ visitor_id: assignForm.visitor_id.trim() }),
       });
       setAssignForm((prev) => ({ ...prev, visitor_id: "" }));
       // 未进入实验流量的访客不创建分配记录，需给出明确提示而非误报“已分配”
@@ -787,16 +786,10 @@ export default function ExperimentsPanel() {
                     onSubmit={(event) => { event.preventDefault(); void submitAssignment(); }}
                   >
                     <label className="text-sm">访客 ID
-                      <input aria-label="访客 ID" className="border rounded w-full p-2 mt-1" value={assignForm.visitor_id} onChange={(e) => setAssignForm({ ...assignForm, visitor_id: e.target.value })} required />
+                      <input aria-label="访客 ID" className="border rounded w-full p-2 mt-1" value={assignForm.visitor_id} onChange={(e) => setAssignForm({ visitor_id: e.target.value })} required />
                     </label>
-                    <label className="text-sm">目标变体
-                      <select aria-label="目标变体" className="border rounded w-full p-2 mt-1" value={assignForm.variant_id} onChange={(e) => setAssignForm({ ...assignForm, variant_id: e.target.value })}>
-                        <option value="">自动分流</option>
-                        {(activeExperiment.variants || []).map((variant) => (
-                          <option key={variant.id} value={variant.id}>{variant.name}</option>
-                        ))}
-                      </select>
-                    </label>
+                    {/* 变体只能由服务端稳定分组决定，不提供手工指定入口，避免污染 A/B 随机分配 */}
+                    <p className="text-xs text-gray-500">实验分组由服务端按实验盐值、访客 ID 与变体权重稳定计算，不支持手工指定变体。</p>
                     <button type="submit" className="bg-blue-600 text-white px-3 py-2 rounded text-sm" data-testid="assignment-submit">分配访客</button>
                   </form>
                 )}

@@ -540,29 +540,47 @@ def test_assign_deterministic_and_idempotent(client, admin):
     assert second.json()["created"] is False
 
 
-def test_assign_manual_variant_pinned_and_idempotent(client, admin):
+def test_assign_server_side_variant_and_idempotent(client, admin):
+    """P4-M28-R2-2：禁止调用方指定变体，分组由服务端稳定计算且重复请求幂等。"""
     auth, _ = admin
-    brand_id = create_brand(env, auth, "实验品牌-指定变体")
+    brand_id = create_brand(env, auth, "实验品牌-服务端分组")
     experiment = api_build_experiment(client, auth, brand_id)
     api_start(client, auth, experiment["id"])
     variants = db_variants(uuid.UUID(experiment["id"]))
     treatment = variants["实验组"]
+    control = variants["对照组"]
+    # P4-M28-R2-2：调用方不得指定变体，必须被明确拒绝（422），不得静默忽略
     resp = client.post(
         f"/api/v1/experiments/{experiment['id']}/assign",
         headers=auth,
         json={"visitor_id": "visitor-pin", "variant_id": str(treatment.id)},
     )
+    assert_status(resp, 422)
+    # 服务端按实验盐值 + 访客 ID + 权重自动分组
+    resp = client.post(
+        f"/api/v1/experiments/{experiment['id']}/assign",
+        headers=auth,
+        json={"visitor_id": "visitor-pin"},
+    )
     assert_status(resp, 200)
-    assert resp.json()["variant_id"] == str(treatment.id)
-    # 幂等：再次请求仍返回该变体，即使指定不同变体
-    control = variants["对照组"]
+    first = resp.json()
+    assert first["variant_id"] in (str(treatment.id), str(control.id))
+    assert first["created"] is True
+    # 幂等：重复请求返回同一变体，created=False；再次尝试指定变体仍被拒绝
+    resp = client.post(
+        f"/api/v1/experiments/{experiment['id']}/assign",
+        headers=auth,
+        json={"visitor_id": "visitor-pin"},
+    )
+    assert_status(resp, 200)
+    assert resp.json()["variant_id"] == first["variant_id"]
+    assert resp.json()["created"] is False
     resp = client.post(
         f"/api/v1/experiments/{experiment['id']}/assign",
         headers=auth,
         json={"visitor_id": "visitor-pin", "variant_id": str(control.id)},
     )
-    assert_status(resp, 200)
-    assert resp.json()["variant_id"] == str(treatment.id)
+    assert_status(resp, 422)
 
 
 def test_assign_different_experiments_independent(client, admin):
@@ -664,8 +682,9 @@ def test_assign_variant_not_in_experiment_rejected(client, admin):
         headers=auth,
         json={"visitor_id": "v-foreign", "variant_id": str(foreign_variant.id)},
     )
-    assert_status(resp, 404)
-    assert error_code(resp) == "VARIANT_NOT_FOUND"
+    # P4-M28-R2-2：正式分配接口不再接受调用方指定变体，越权/越组变体在请求校验层即被拒绝，
+    # 比原先的 VARIANT_NOT_FOUND(404) 更早拦截，且不会创建任何分配记录。
+    assert_status(resp, 422)
 
 
 def test_assign_brand_isolation(client, admin, other_admin):
@@ -1151,21 +1170,36 @@ def test_anomaly_exposure_missing(client, admin):
 def test_anomaly_conversion_missing(client, admin):
     auth, _ = admin
     brand_id = create_brand(env, auth, "实验品牌-转化缺失")
-    experiment = api_build_experiment(client, auth, brand_id, start_at=T0, end_at=T0 + timedelta(days=30))
+    # 目标样本量设为 10，排除样本不足等与零转化无关的降级因素
+    experiment = api_build_experiment(
+        client, auth, brand_id, start_at=T0, end_at=T0 + timedelta(days=30), target_sample_size=10
+    )
     api_start(client, auth, experiment["id"])
     variants = db_variants(uuid.UUID(experiment["id"]))
-    control = variants["对照组"]
+    eid = uuid.UUID(experiment["id"])
     with SessionLocal() as db:
-        db_assign(db, uuid.UUID(experiment["id"]), control.id, brand_id, "v1", T0)
-        db_event(
-            db, uuid.UUID(experiment["id"]), control.id, brand_id,
-            "v1", "experiment_exposure", "expo-v1", T0 + timedelta(minutes=1),
-        )
-        # 有曝光无转化 → CONVERSION_DATA_MISSING
+        # 两组各 5 人：均已分配且已曝光，唯一异常就是"有曝光无转化"
+        for name in ("对照组", "实验组"):
+            variant = variants[name]
+            for i in range(5):
+                visitor = f"v-{name}-{i}"
+                db_assign(db, eid, variant.id, brand_id, visitor, T0)
+                db_event(
+                    db, eid, variant.id, brand_id,
+                    visitor, "experiment_exposure", f"expo-{name}-{i}", T0 + timedelta(minutes=1),
+                )
+        # 有曝光无转化 → P4-M28-R2-3 诚实标记为 CONVERSION_ZERO_UNVERIFIED（不臆断数据缺失）
     resp = client.get(f"/api/v1/experiments/{experiment['id']}/analytics", headers=auth)
     assert_status(resp, 200)
-    codes = [item["code"] for item in resp.json()["anomalies"]]
-    assert "CONVERSION_DATA_MISSING" in codes
+    body = resp.json()
+    codes = [item["code"] for item in body["anomalies"]]
+    assert "CONVERSION_ZERO_UNVERIFIED" in codes
+    assert "CONVERSION_DATA_MISSING" not in codes
+    # 既不能断言真实零转化，也不能断言数据源缺失；且不因零转化降级数据质量。
+    assert body["conversion_health"]["state"] == "unverified"
+    assert body["conversion_health"]["verified_zero_conversion"] is False
+    assert body["conversion_health"]["data_source_missing_evidence"] is False
+    assert body["data_quality"]["status"] == "sufficient"
 
 
 # ============================================================
