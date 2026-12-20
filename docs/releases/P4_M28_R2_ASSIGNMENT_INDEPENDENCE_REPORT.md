@@ -242,10 +242,19 @@ cd frontend && npx vitest run && npx tsc --noEmit && npx next build
 
 ### 10.2 报告提交 CI
 
-- 提交：见第 11 节
-- Run：见第 11 节
+- 提交：`f6e356533984f8888495f99d01b846d2290eed69`（`docs(P4-M28-R2): 交付报告（实验分流独立性、变体指定与转化数据状态定点修复）`）
+- Run：`50581418524`（workflow `CI`）
+
+| Job | 结果 |
+| --- | --- |
+| Backend Tests (pytest) | success |
+| Frontend Checks (tsc + Vitest + Next build) | success |
+| Database Migrations (Alembic + pgvector) | success |
+
+说明：该 Run 首次执行时 Backend Tests 在 pytest 步骤触发 Job 级 `timeout-minutes: 15` 被取消（同一提交的代码与功能提交完全一致，功能提交 Run `50580624143` 的同名 Job 已 success）；对该 Run 执行 `--failed` 重跑后三个 Job 全部 success，上表为重跑后的结论。
 
 ## 11. 最终 HEAD
 
 - 功能提交：`04f4d2f`（`fix(m28-r2): 实验分流哈希域分离、禁止指定变体与转化数据状态诚实化`）
-- 报告提交：待回填
+- 报告提交：`f6e3565`（`docs(P4-M28-R2): 交付报告（实验分流独立性、变体指定与转化数据状态定点修复）`）
+- 功能提交与报告提交均已推送到 `origin/master`，两次 Run 的三个 Job 均为 success。
