@@ -54,15 +54,41 @@ def env():
     return {"orgs": {}, "users": {}}
 
 
+def _truncate_shared_tables() -> None:
+    """清理本模块写入的共享表。
+
+    TRUNCATE 需要 AccessExclusiveLock；若同一会话中仍有未结束的事务持有这些表
+    （例如前面的测试把 Session 交给策略查询后未关闭），默认会无限等待，在 CI 上表现为
+    整个 Job 静默挂死。这里给等待设上界：超时后终止阻塞的 idle-in-transaction 后端，
+    再重试一次。断言与测试数据不受影响，只避免清理阶段无界阻塞。
+    """
+    statement = "TRUNCATE TABLE users, organizations, teams, brands RESTART IDENTITY CASCADE"
+    for attempt in range(2):
+        with SessionLocal() as db:
+            db.execute(text("SET LOCAL lock_timeout = '30s'"))
+            try:
+                db.execute(text(statement))
+                db.commit()
+                return
+            except Exception:
+                db.rollback()
+                if attempt == 1:
+                    raise
+                db.execute(text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE state = 'idle in transaction' AND pid <> pg_backend_pid() "
+                    "AND datname = current_database()"
+                ))
+                db.commit()
+
+
 @pytest.fixture(scope="module")
 def client(env):
     app.dependency_overrides[get_db] = override_get_db
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
-    with SessionLocal() as db:
-        db.execute(text("TRUNCATE TABLE users, organizations, teams, brands RESTART IDENTITY CASCADE"))
-        db.commit()
+    _truncate_shared_tables()
 
 
 def assert_status(resp, expected: int):
