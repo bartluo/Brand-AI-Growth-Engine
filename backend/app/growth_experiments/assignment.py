@@ -1,11 +1,13 @@
-"""P4-M28 实验流量分配：稳定哈希分组 + 幂等记录。
+"""P4-M28 实验流量分配：稳定准入 + 稳定哈希分组 + 幂等记录。
 
 设计边界：
+- 准入依据 = sha256(实验盐值 | visitor_id) 映射到 [0,1)，与请求次数、时间无关，可复现；
+- 只有进入 traffic_fraction 范围的访客才分配变体；未进入的访客返回 excluded，不创建记录；
 - 分组依据 = sha256(实验盐值 | visitor_id)，与请求次数、时间无关，可复现；
-- 同一访客在同一实验中重复请求必须得到相同变体（唯一约束 + 幂等返回）；
-- 不同实验使用不同盐值，实验之间独立分组，避免互相污染；
-- 实验暂停、结束或取消后不再分配新流量；
-- 并发请求依赖 (experiment_id, visitor_id) 唯一约束，冲突时返回既有记录。
+- 同一访客在同一实验中重复请求必须得到相同结果（准入与变体），并发下依赖唯一约束稳定；
+- 不同实验使用不同盐值，准入与分组均独立，避免互相污染；
+- 已存在历史分配的访客优先幂等返回，调整 traffic_fraction 不改变既有访客实验组；
+- 实验暂停、结束或取消后不再分配新流量。
 """
 from __future__ import annotations
 
@@ -44,6 +46,24 @@ def assignment_key(salt: str, visitor_id: str) -> str:
     """稳定分组指纹：同一 (salt, visitor_id) 永远相同，不同实验盐值不同则分组独立。"""
     digest = hashlib.sha256(f"{salt}|{visitor_id}".encode("utf-8")).hexdigest()
     return digest[:32]
+
+
+def traffic_admitted(salt: str, visitor_id: str, traffic_fraction: float | None) -> bool:
+    """稳定流量准入判断：把盐值+访客的确定性指纹映射到 [0,1)，与请求时间/次数无关。
+
+    - 同一 (salt, visitor_id) 永远得到相同准入结果，可复现；
+    - 不同实验盐值不同，准入相互独立，互不污染；
+    - traffic_fraction 为 None 时视为全量（1.0），与历史行为向后兼容；
+    - 不使用请求时间或随机数，并发/重复请求结果一致。
+    """
+    fraction = 1.0 if traffic_fraction is None else float(traffic_fraction)
+    if fraction >= 1.0:
+        return True
+    if fraction <= 0.0:
+        return False
+    digest = hashlib.sha256(f"{salt}|{visitor_id}".encode("utf-8")).digest()
+    bucket = int.from_bytes(digest[:8], "big") / float(1 << 64)
+    return bucket < fraction
 
 
 def pick_variant(variants: list[GrowthExperimentVariant], salt: str, visitor_id: str) -> GrowthExperimentVariant:
@@ -101,12 +121,34 @@ def assign_visitor(
     source: str = "sdk",
     now: datetime | None = None,
 ) -> dict:
-    """分配一个访客到实验变体；幂等返回既有分配，并发下同样稳定。"""
+    """分配一个访客到实验变体；幂等返回既有分配，并发下同样稳定。
+
+    返回三种明确结果（通过 status 区分）：
+    - "assigned":  进入实验流量并完成变体分配（首次 created=True，幂等 created=False）；
+    - "excluded":  未进入实验流量（traffic_fraction 之外），不创建任何分配记录。
+    """
     moment = now or _now()
     experiment = _experiment_or_404(db, experiment_id)
     if not auth.can_access_brand(experiment.brand_id):
         raise ExperimentError(code="BRAND_FORBIDDEN", message="无权访问该品牌的实验", status_code=403)
     _ensure_runnable(experiment)
+
+    # 幂等优先：已有历史分配先返回，保证调整 traffic_fraction 不会改变既有访客的实验组，
+    # 也不会把已分配的访客重新排除出实验。
+    existing = db.scalar(
+        select(GrowthExperimentAssignment).where(
+            GrowthExperimentAssignment.experiment_id == experiment.id,
+            GrowthExperimentAssignment.visitor_id == visitor_id,
+        )
+    )
+    if existing is not None:
+        variant = _variant_or_404(db, experiment, existing.variant_id)
+        return _serialize(existing, variant.name, first=False)
+
+    # 稳定流量准入：未进入实验流量的访客不分配变体，也不创建记录。
+    # 判定只依赖 (实验盐值, visitor_id)，与请求时间/次数无关，可复现且实验间独立。
+    if not traffic_admitted(experiment.salt, visitor_id, experiment.traffic_fraction):
+        return _serialize_excluded(experiment, visitor_id)
 
     variants = list(
         db.scalars(
@@ -175,6 +217,24 @@ def _serialize(row: GrowthExperimentAssignment, variant_name: str, *, first: boo
         "status": "assigned",
         "assigned_at": row.assigned_at.isoformat() if row.assigned_at else None,
         "created": first,
+    }
+
+
+def _serialize_excluded(experiment: GrowthExperiment, visitor_id: str) -> dict:
+    """未进入实验流量的访客：明确返回 excluded，不创建分配记录。"""
+    return {
+        "id": None,
+        "experiment_id": str(experiment.id),
+        "variant_id": None,
+        "variant_name": None,
+        "visitor_id": visitor_id,
+        "session_id": None,
+        "assignment_key": None,
+        "source": None,
+        "status": "excluded",
+        "reason": "not_in_experiment",
+        "assigned_at": None,
+        "created": False,
     }
 
 

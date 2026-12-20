@@ -119,6 +119,11 @@ const STATUS_LABELS: Record<string, string> = {
   cancelled: "已取消",
 };
 
+const ASSIGNMENT_STATUS_LABELS: Record<string, string> = {
+  assigned: "已分配",
+  excluded: "未进入实验流量",
+};
+
 const EMPTY_CREATE_FORM = {
   brand_id: "",
   campaign_id: "",
@@ -420,12 +425,17 @@ export default function ExperimentsPanel() {
     if (!selectedId || !canWrite) return;
     setMessage("");
     try {
-      await apiFetch<Assignment>(`${API}/${encodeURIComponent(selectedId)}/assign`, {
+      const result = await apiFetch<Assignment>(`${API}/${encodeURIComponent(selectedId)}/assign`, {
         method: "POST",
         body: JSON.stringify({ visitor_id: assignForm.visitor_id.trim(), variant_id: assignForm.variant_id || null }),
       });
       setAssignForm((prev) => ({ ...prev, visitor_id: "" }));
-      setMessage("访客已分配");
+      // 未进入实验流量的访客不创建分配记录，需给出明确提示而非误报“已分配”
+      setMessage(
+        result?.status === "excluded"
+          ? "该访客未进入实验流量（not_in_experiment），未创建实验分组"
+          : "访客已分配",
+      );
       await loadDetail(selectedId);
     } catch (error) {
       handleApiError(error, setDetailError);
@@ -803,7 +813,7 @@ export default function ExperimentsPanel() {
                           <tr key={assignment.id} className="border-t" data-testid={`assignment-row-${assignment.id}`}>
                             <td className="p-2">{assignment.visitor_id || "—"}</td>
                             <td className="p-2">{assignment.variant_name || assignment.variant_id || "—"}</td>
-                            <td className="p-2">{assignment.status || "assigned"}</td>
+                            <td className="p-2">{ASSIGNMENT_STATUS_LABELS[assignment.status || "assigned"] || assignment.status || "assigned"}</td>
                             <td className="p-2">{assignment.assigned_at || "—"}</td>
                           </tr>
                         ))}
@@ -859,7 +869,7 @@ export default function ExperimentsPanel() {
                               <td className="p-2">{formatNumber(variant.assigned_visitors)}</td>
                               <td className="p-2">{formatNumber(variant.exposed_visitors)}</td>
                               <td className="p-2">{formatNumber(variant.converted_visitors)}</td>
-                              <td className="p-2">{formatRate(variant.conversion_rate)}</td>
+                              <td className="p-2" data-testid={`analytics-rate-${variant.variant_id}`}>{variant.conversion_rate === null || variant.conversion_rate === undefined ? "未采集" : formatRate(variant.conversion_rate)}</td>
                               <td className="p-2">{formatRate(variant.absolute_difference)}</td>
                               <td className="p-2">{formatRate(variant.relative_lift)}</td>
                               <td className="p-2">{formatCI(variant.confidence_interval_95)}</td>

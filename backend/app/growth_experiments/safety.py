@@ -199,7 +199,10 @@ def detect_anomalies(
                 {
                     "code": "CONVERSION_DATA_MISSING",
                     "severity": "warning",
-                    "message": f"变体「{variant['name']}」已曝光 {exposed_count} 人但转化数据为空",
+                    # 零转化可能是真实零转化，也可能是转化数据源缺失；此处仅提示，不降级数据质量，
+                    # 避免把真实零转化误判为缺失数据。data_quality=False 表示不参与数据质量充分性判定。
+                    "data_quality": False,
+                    "message": f"变体「{variant['name']}」已曝光 {exposed_count} 人但无转化事件：可能是真实零转化，也可能是转化数据源缺失，需结合业务与埋点判断",
                 }
             )
 

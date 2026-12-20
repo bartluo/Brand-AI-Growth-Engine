@@ -208,7 +208,7 @@ def exp_payload(brand_id: uuid.UUID, **overrides) -> dict:
         "target_metrics": ["conversion_rate"],
         "guardrail_metrics": [],
         "target_sample_size": 1000,
-        "traffic_fraction": 0.1,
+        "traffic_fraction": 1.0,
         "observation_window_minutes": 10080,
     }
     payload.update(overrides)
@@ -725,6 +725,9 @@ def test_exposure_event_idempotent(client, admin):
     experiment = api_build_experiment(client, auth, brand_id)
     api_start(client, auth, experiment["id"])
     variant = db_variants(uuid.UUID(experiment["id"]))["对照组"]
+    # 曝光必须绑定真实分配：先为访客分配对照组，再验证事件幂等
+    with SessionLocal() as db:
+        db_assign(db, uuid.UUID(experiment["id"]), variant.id, brand_id, "visitor-e", T0)
     payload = {
         "tracking_key": key,
         "events": [
@@ -1070,14 +1073,17 @@ def test_analytics_statistics_boundary_zero_control(client, admin):
         visitors={"c1": "control", "t1": "treatment", "t2": "treatment"},
         start_at=T0, end_at=T0 + timedelta(days=30),
     )
-    # 对照组 0 转化 → 相对提升为 None，不伪造
+    # 对照组有曝光但 0 转化 → 转化率是真实 0.0（M28-R1 口径：不把零转化当成数据缺失）；
+    # 对照组为 0 时相对提升仍为 None，不伪造。
     resp = client.get(f"/api/v1/experiments/{experiment['id']}/analytics", headers=auth)
     assert_status(resp, 200)
     body = resp.json()
     control_metrics = next(
         item for item in body["variants"] if item["variant_id"] == str(control.id)
     )
-    assert control_metrics["conversion_rate"] is None
+    assert control_metrics["exposed_visitors"] > 0
+    assert control_metrics["converted_visitors"] == 0
+    assert control_metrics["conversion_rate"] == 0.0
     for item in body["variants"]:
         if item["is_control"]:
             assert item["relative_lift"] is None

@@ -1,12 +1,13 @@
 """P4-M28 实验转化分析。
 
 统计口径（必须在结果中显式说明）：
-- 分母：有效曝光访客（experiment_exposure 事件按 visitor_id 去重）；
-- 分子：观察窗口内发生 experiment_conversion 的去重访客；
+- 分母：有效曝光访客（存在真实分配且曝光变体与分配变体一致，experiment_exposure 按 visitor_id 去重）；
+- 分子：观察窗口内发生 experiment_conversion 的去重访客（仅限真实分配且有效曝光，转化变体须与分配变体一致）；
 - 按访客去重：同一访客同一变体多次曝光只计 1 次曝光访客；
 - 转化窗口：优先 [start_at, end_at]；否则从 started_at 起观察窗口分钟数；否则全部事件；
-- 跨会话转化：同一访客任意会话的转化事件均计入；
-- 重复曝光：不重复计数；缺失/异常数据以 data_quality 状态与原因显式表达，不伪造零值。
+- 跨会话转化：同一访客任意会话的转化事件均计入，但必须归属同一实验分配访客；
+- 重复曝光：不重复计数；缺失/异常数据以 data_quality 状态与原因显式表达；
+- 零转化：有效曝光 > 0 且转化 = 0 时转化率返回 0.0（真实零转化），仅无有效曝光时返回 None。
 
 相关性与因果边界：统计结果只描述观察窗口内的相关差异，不构成因果证明；
 样本不足、数据不完整或分组异常时返回证据不足，不宣布胜出。
@@ -152,26 +153,43 @@ def analyze_experiment(
         and (window_end is None or _as_utc(row.event_time) <= window_end)
     ]
 
+    # 访客 -> 真实分配变体（只有分配记录属于本实验有效变体才算）
+    assigned_variant_by_visitor: dict[str, str] = {}
+    for row in assignment_rows:
+        vid = str(row.variant_id)
+        if vid in assigned_by_variant:
+            assigned_variant_by_visitor[row.visitor_id] = vid
+
     exposed_by_variant: dict[str, set[str]] = {str(variant.id): set() for variant in variant_rows}
     for row in exposure_rows:
-        if str(row.variant_id) in exposed_by_variant:
-            exposed_by_variant[str(row.variant_id)].add(row.visitor_id)
+        vid = str(row.variant_id)
+        if vid in exposed_by_variant and assigned_variant_by_visitor.get(row.visitor_id) == vid:
+            # 有效曝光：访客真实分配的变体必须与曝光变体一致
+            exposed_by_variant[vid].add(row.visitor_id)
 
     converted_by_variant: dict[str, set[str]] = {str(variant.id): set() for variant in variant_rows}
     for row in conversions_in_window:
-        if str(row.variant_id) in converted_by_variant:
-            converted_by_variant[str(row.variant_id)].add(row.visitor_id)
+        vid = str(row.variant_id)
+        if vid not in converted_by_variant:
+            continue
+        # 转化分子只统计：真实分配变体与转化变体一致，且该访客存在有效曝光。
+        # 跨会话转化保留（同一访客多次转化只计一次），但必须归属同一实验分配访客。
+        if assigned_variant_by_visitor.get(row.visitor_id) != vid:
+            continue
+        if row.visitor_id not in exposed_by_variant.get(vid, set()):
+            continue
+        converted_by_variant[vid].add(row.visitor_id)
 
     exposed = {key: len(value) for key, value in exposed_by_variant.items()}
     converted = {key: len(value) for key, value in converted_by_variant.items()}
 
-    # 曝光与分配链路一致性：曝光访客未出现在分配记录中的数量
-    assigned_visitor_set = {row.visitor_id for row in assignment_rows}
+    # 曝光与分配链路一致性：曝光访客未出现在分配记录中，或曝光变体与分配变体不一致
     unassigned_exposures = sum(
-        1 for row in exposure_rows if row.visitor_id not in assigned_visitor_set
+        1 for row in exposure_rows
+        if assigned_variant_by_visitor.get(row.visitor_id) != str(row.variant_id)
     )
 
-    total_assigned = len(assigned_visitor_set)
+    total_assigned = len(assigned_variant_by_visitor)
     total_exposed = len(set().union(*exposed_by_variant.values())) if exposed_by_variant else 0
     total_converted = len(set().union(*converted_by_variant.values())) if converted_by_variant else 0
 
@@ -234,11 +252,14 @@ def analyze_experiment(
     if total_exposed == 0:
         data_quality = {"status": "not_computable", "reasons": ["没有任何曝光事件，无法计算转化率"]}
         reasons.append("没有任何曝光事件")
-    elif anomalies:
-        data_quality = {"status": "insufficient", "reasons": [a["message"] for a in anomalies]}
-        reasons.extend(a["message"] for a in anomalies)
     else:
-        data_quality = {"status": "sufficient", "reasons": []}
+        # 仅降级数据质量的异常才视为数据不充分；零转化提示（data_quality=False）不误判为缺失。
+        degrading = [a for a in anomalies if a.get("data_quality", True)]
+        if degrading:
+            data_quality = {"status": "insufficient", "reasons": [a["message"] for a in degrading]}
+            reasons.extend(a["message"] for a in degrading)
+        else:
+            data_quality = {"status": "sufficient", "reasons": []}
 
     # 证据完整度
     significant = [
@@ -292,9 +313,14 @@ def analyze_experiment(
 
 
 def _rate(converted: int | None, exposed: int | None) -> float | None:
-    if not converted or not exposed or exposed == 0:
+    """转化率口径：有效曝光为 0 时返回 None（数据缺失，无法计算）；有曝光但零转化返回 0.0（真实零转化）。
+
+    零转化必须被识别为真实的 0.0，而不是被当作缺失数据（None）。
+    """
+    if not exposed or exposed <= 0:
         return None
-    return round(converted / exposed, 6)
+    conv = converted or 0
+    return round(conv / exposed, 6)
 
 
 def _conversion_window(experiment: GrowthExperiment, now: datetime) -> tuple[datetime | None, datetime | None]:
@@ -310,13 +336,13 @@ def _conversion_window(experiment: GrowthExperiment, now: datetime) -> tuple[dat
 
 def _definitions(experiment: GrowthExperiment, *, window_start=None, window_end=None) -> dict[str, Any]:
     return {
-        "denominator": "有效曝光访客（experiment_exposure 按 visitor_id 去重）",
-        "numerator": "观察窗口内发生 experiment_conversion 的去重访客",
+        "denominator": "有效曝光访客（存在真实分配且曝光变体与分配变体一致，按 visitor_id 去重）",
+        "numerator": "观察窗口内发生 experiment_conversion 的去重访客（仅限真实分配且有效曝光，转化变体须与分配变体一致）",
         "dedup": "按 visitor_id 去重，同一访客多次曝光/转化只计一次",
         "conversion_window": f"[{window_start.isoformat() if window_start else '—'}, {window_end.isoformat() if window_end else '—'}]",
         "duplicate_exposure": "同一访客同一变体多次曝光不重复计数",
-        "cross_session_conversion": "同一访客任意会话的转化事件均计入",
-        "missing_data": "以 data_quality 状态与 reasons 显式表达，不伪造零值",
+        "cross_session_conversion": "同一访客任意会话的转化事件均计入，但必须归属同一实验分配访客",
+        "missing_data": "以 data_quality 状态与 reasons 显式表达，不伪造零值；零转化返回 0.0 而非 None",
         "causality": "统计结果只描述观察窗口内的相关差异，不构成因果证明",
         "target_metrics": experiment.target_metrics or [],
         "guardrail_metrics": experiment.guardrail_metrics or [],

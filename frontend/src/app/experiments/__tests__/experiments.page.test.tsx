@@ -31,6 +31,7 @@ const state = vi.hoisted(() => ({
   } as Row,
   created: null as Row | null,
   updated: null as Row | null,
+  assignResult: null as Row | null,
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -68,7 +69,7 @@ vi.mock("@/lib/api", () => ({
       if (resource === "analytics") return state.analytics;
       if (resource === "results") return { items: state.results };
       if (resource === "validate") return state.validate;
-      if (resource === "assign") return { id: "assignment-new", ...(body || {}) };
+      if (resource === "assign") return { id: "assignment-new", ...(body || {}), ...(state.assignResult || {}) };
       if (resource === "review") return state.review;
       if (["start", "pause", "resume", "complete"].includes(resource || "")) {
         return { id, status: resource };
@@ -508,5 +509,58 @@ describe("P4-M28 /experiments 增长实验工作台", () => {
     expect(screen.queryByTestId("variant-form")).toBeNull();
     expect(screen.queryByTestId("review-form")).toBeNull();
     expect(screen.getByTestId("experiment-detail-name")).toBeTruthy();
+  });
+
+  it("23. 访客未进入实验流量时提示 not_in_experiment 且不误报已分配", async () => {
+    state.assignResult = { id: null, status: "excluded", reason: "not_in_experiment", variant_id: null };
+    render(<ExperimentsPanel />);
+    await waitForList();
+    await openDetail();
+    const form = screen.getByTestId("assignment-form");
+    fireEvent.change(within(form).getByLabelText("访客 ID"), { target: { value: "visitor-x" } });
+    fireEvent.click(within(form).getByTestId("assignment-submit"));
+
+    await waitFor(() => {
+      expect(state.calls.some((call) => call.url === `${API}/exp-1/assign` && call.method === "POST")).toBe(true);
+    });
+    await waitFor(() => expect(screen.getByTestId("experiment-message")).toBeTruthy());
+    const message = screen.getByTestId("experiment-message").textContent || "";
+    expect(message).toContain("未进入实验流量");
+    expect(message).not.toContain("访客已分配");
+  });
+
+  it("24. 零转化率展示为 0.0%，无有效曝光展示为未采集", async () => {
+    state.analytics = {
+      ...analyticsRow(),
+      overall: { assigned_visitors: 40, exposed_visitors: 40, converted_visitors: 0, conversion_rate: 0.0 },
+      variants: [
+        {
+          variant_id: "variant-a", name: "对照组 A", is_control: true,
+          assigned_visitors: 20, exposed_visitors: 20, converted_visitors: 0, conversion_rate: 0.0,
+          absolute_difference: null, relative_lift: null, confidence_interval_95: null, p_value: null,
+        },
+        {
+          variant_id: "variant-b", name: "实验组 B", is_control: false,
+          assigned_visitors: 20, exposed_visitors: 0, converted_visitors: 0, conversion_rate: null,
+          absolute_difference: null, relative_lift: null, confidence_interval_95: null, p_value: null,
+        },
+      ],
+      evidence: { sufficient: true, reasons: [], winner: null, conclusion: "两组转化率均为零" },
+    };
+    render(<ExperimentsPanel />);
+    await waitForList();
+    await openDetail();
+    await waitFor(() => expect(screen.getByTestId("analytics-metrics")).toBeTruthy());
+    // 零转化率必须显示 0.0%，而非数据缺失
+    expect(screen.getByTestId("analytics-metrics").textContent).toContain("0.0%");
+    const comparison = screen.getByTestId("variant-comparison");
+    const controlRow = screen.getByTestId("analytics-variant-variant-a");
+    const treatmentRow = screen.getByTestId("analytics-variant-variant-b");
+    // 对照组：有曝光、零转化 -> 0.0%
+    expect(controlRow.textContent).toContain("0.0%");
+    // 实验组：无有效曝光 -> 转化率缺失（未采集），不显示为 0.0%
+    expect(treatmentRow.textContent).toContain("未采集");
+    expect(treatmentRow.textContent).not.toContain("0.0%");
+    expect(comparison).toBeTruthy();
   });
 });

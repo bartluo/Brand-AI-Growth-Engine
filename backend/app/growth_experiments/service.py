@@ -819,13 +819,25 @@ def ingest_events(db: Session, *, tracking_key: str, items: list[dict[str, Any]]
             continue
 
         event_type = item["event_type"]
+        visitor_id = (item.get("visitor_id") or "").strip()[:200]
+
+        # 状态校验（曝光仅运行中；转化在运行/暂停/已完成均可；排除不限定）
+        if event_type == "experiment_exposure" and experiment.status != "running":
+            rejected += 1
+            results.append({"status": "rejected", "reason": "experiment_not_running", "event_id": item.get("event_id")})
+            continue
+        if event_type == "experiment_conversion" and experiment.status not in ("running", "paused", "completed"):
+            rejected += 1
+            results.append({"status": "rejected", "reason": "experiment_not_running", "event_id": item.get("event_id")})
+            continue
+
         variant = None
+        submitted_variant_id = item.get("variant_id")
         if event_type == "experiment_exclusion":
-            variant_id = item.get("variant_id")
-            if variant_id is not None:
+            if submitted_variant_id is not None:
                 variant = db.scalar(
                     select(GrowthExperimentVariant).where(
-                        GrowthExperimentVariant.id == variant_id,
+                        GrowthExperimentVariant.id == submitted_variant_id,
                         GrowthExperimentVariant.experiment_id == experiment.id,
                     )
                 )
@@ -834,14 +846,13 @@ def ingest_events(db: Session, *, tracking_key: str, items: list[dict[str, Any]]
                     results.append({"status": "rejected", "reason": "variant_not_found", "event_id": item.get("event_id")})
                     continue
         else:
-            variant_id = item.get("variant_id")
-            if variant_id is None:
+            if submitted_variant_id is None:
                 rejected += 1
                 results.append({"status": "rejected", "reason": "variant_required", "event_id": item.get("event_id")})
                 continue
             variant = db.scalar(
                 select(GrowthExperimentVariant).where(
-                    GrowthExperimentVariant.id == variant_id,
+                    GrowthExperimentVariant.id == submitted_variant_id,
                     GrowthExperimentVariant.experiment_id == experiment.id,
                     GrowthExperimentVariant.brand_id == brand_id,
                 )
@@ -851,14 +862,29 @@ def ingest_events(db: Session, *, tracking_key: str, items: list[dict[str, Any]]
                 results.append({"status": "rejected", "reason": "variant_not_found", "event_id": item.get("event_id")})
                 continue
 
-        if event_type == "experiment_exposure" and experiment.status != "running":
-            rejected += 1
-            results.append({"status": "rejected", "reason": "experiment_not_running", "event_id": item.get("event_id")})
-            continue
-        if event_type == "experiment_conversion" and experiment.status not in ("running", "paused", "completed"):
-            rejected += 1
-            results.append({"status": "rejected", "reason": "experiment_not_running", "event_id": item.get("event_id")})
-            continue
+        # --- 分配绑定：曝光/转化/排除必须来自该实验中真实分配过的访客 ---
+        # 禁止无分配访客提交事件；禁止通过客户端 variant_id 改写访客实验组身份。
+        if event_type in ("experiment_exposure", "experiment_conversion", "experiment_exclusion"):
+            if not visitor_id:
+                rejected += 1
+                results.append({"status": "rejected", "reason": "visitor_required", "event_id": item.get("event_id")})
+                continue
+            assignment = db.scalar(
+                select(GrowthExperimentAssignment).where(
+                    GrowthExperimentAssignment.experiment_id == experiment.id,
+                    GrowthExperimentAssignment.visitor_id == visitor_id,
+                    GrowthExperimentAssignment.brand_id == brand_id,
+                )
+            )
+            if assignment is None:
+                rejected += 1
+                results.append({"status": "rejected", "reason": "assignment_not_found", "event_id": item.get("event_id")})
+                continue
+            # 提交的变体必须与访客真实分配一致（排除事件若携带变体也须一致）
+            if variant is not None and variant.id != assignment.variant_id:
+                rejected += 1
+                results.append({"status": "rejected", "reason": "variant_mismatch", "event_id": item.get("event_id")})
+                continue
 
         event_time = item.get("event_time") or now
         if event_time.tzinfo is None:
@@ -870,7 +896,7 @@ def ingest_events(db: Session, *, tracking_key: str, items: list[dict[str, Any]]
             variant_id=variant.id if variant else None,
             brand_id=brand_id,
             event_type=event_type,
-            visitor_id=(item.get("visitor_id") or "").strip()[:200],
+            visitor_id=visitor_id,
             session_id=(item.get("session_id") or "").strip()[:200] or None,
             event_id=(item.get("event_id") or "").strip()[:200],
             config_version=experiment.current_version,
