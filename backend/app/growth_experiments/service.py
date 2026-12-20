@@ -662,6 +662,9 @@ def _generate_result_snapshot(
             "reasons": analysis["data_quality"].get("reasons") or [],
             "conversion_state": conversion_health.get("state"),
             "conversion_basis": conversion_health.get("basis"),
+            # P4-M28-R3：快照与分析接口共用同一 evidence，避免出现分析未验证而快照仍保存胜出结论
+            "evidence_sufficient": analysis["evidence"]["sufficient"],
+            "winner": analysis["evidence"]["winner"],
         },
         limitations=limitations,
         conclusion=analysis["evidence"]["conclusion"],

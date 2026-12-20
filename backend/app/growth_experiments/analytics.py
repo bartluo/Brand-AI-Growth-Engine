@@ -281,6 +281,8 @@ def analyze_experiment(
         "zero_conversion_variants": [a["message"] for a in unverified_variants],
         "verified_zero_conversion": False,
         "data_source_missing_evidence": False,
+        # P4-M28-R3：只有 observed 才允许统计显著性转化为胜出结论
+        "eligible_for_winner": conversion_state == "observed",
         "limitation": (
             "系统未持久化被拒/被忽略/被过滤事件，也没有采集健康或数据源可用性信号；"
             "因此无法把'有效转化为 0'判定为已证实的真实零转化，也无法判定为已证实的转化数据缺失"
@@ -297,22 +299,43 @@ def analyze_experiment(
         key=lambda item: item["absolute_difference"],
         reverse=True,
     )
+    # P4-M28-R3：转化采集状态未验证时，统计显著性不能作为胜出证据。
+    # 统计量本身（曝光、转化、转化率、p_value、置信区间）照常保留，只是不可采纳。
+    conversion_verified = conversion_state == "observed"
     sufficient = (
-        data_quality["status"] == "sufficient"
+        conversion_verified
+        and data_quality["status"] == "sufficient"
         and total_exposed >= (experiment.target_sample_size or 0)
         and any(item["p_value"] is not None for item in variant_metrics if not item["is_control"])
     )
     evidence_reasons = list(reasons)
+    if conversion_state == "unverified":
+        evidence_reasons.append(
+            "转化采集状态未验证（unverified）：存在有效曝光但零转化的变体，系统没有采集健康证据"
+            "区分真实零转化与转化数据缺失，不能可靠宣布实验胜出"
+        )
+    elif conversion_state == "no_exposure":
+        evidence_reasons.append("没有任何有效曝光，无法计算转化率，不能宣布实验胜出")
     if not sufficient:
         evidence_reasons.append("样本量不足或数据不完整，不足以支撑统计结论")
-    winner = winners[0]["variant_id"] if winners else None
+    # 未验证/无曝光时强制清空胜出者，即使 p_value < 0.05 也不得绕过
+    winner = winners[0]["variant_id"] if (winners and sufficient) else None
     winner_name = next((item["name"] for item in variant_metrics if item["variant_id"] == winner), None) if winner else None
-    if winners:
+    if not sufficient:
+        if conversion_state == "unverified":
+            conclusion = (
+                "证据不足：转化采集状态未验证，不能可靠宣布实验胜出。"
+                "各变体的曝光、转化与转化率已按实际数据保留，"
+                "p 值与置信区间仅描述当前观测，不构成可采纳的胜出证据。"
+            )
+        elif conversion_state == "no_exposure":
+            conclusion = "证据不足：没有任何有效曝光，无法计算转化率，不能据此宣布胜出或结论。"
+        else:
+            conclusion = "证据不足：样本量不足或数据不完整，不能据此宣布胜出或结论。"
+    elif winner is not None:
         conclusion = f"在观察窗口内，实验组「{winner_name}」转化率与对照组存在显著相关差异（p<0.05）。该差异为观察相关，不构成因果证明，是否采纳需结合业务判断。"
-    elif sufficient:
-        conclusion = "观察窗口内未发现变体间显著差异（p≥0.05）。该结论仅描述当前观察窗口内的数据，不构成因果证明。"
     else:
-        conclusion = "证据不足：样本量不足或数据不完整，不能据此宣布胜出或结论。"
+        conclusion = "观察窗口内未发现变体间显著差异（p≥0.05）。该结论仅描述当前观察窗口内的数据，不构成因果证明。"
 
     return {
         "experiment_id": str(experiment.id),
