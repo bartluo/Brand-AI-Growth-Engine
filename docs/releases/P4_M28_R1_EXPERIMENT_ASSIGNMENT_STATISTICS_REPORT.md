@@ -198,15 +198,17 @@ M28 原有测试模块在自身 teardown 中 `TRUNCATE brands`，而 `conftest.p
 
 ### 8.2 报告提交 CI
 
-- 提交：`<!-- REPORT_SHA -->`
-- Run：`<!-- REPORT_RUN -->`
+- 提交：`d0612be5089114320ce5e7b5c4fb876dcc64dbc9`（`docs(P4-M28-R1): 交付报告（实验分流与统计口径定点修复）`）
+- Run：`50565781358`（workflow `CI`）
 
 | Job | 结果 |
 | --- | --- |
-| Backend Tests (pytest) | <!-- J1 --> |
-| Frontend Checks (tsc + Vitest + Next build) | <!-- J2 --> |
-| Database Migrations (Alembic + pgvector) | <!-- J3 --> |
+| Backend Tests (pytest) | success |
+| Frontend Checks (tsc + Vitest + Next build) | success |
+| Database Migrations (Alembic + pgvector) | success |
 
 ## 9. 最终 HEAD
 
-功能提交：`9d3292c`（`fix(m28-r1): 实验分流与统计口径定点修复`）。
+- 功能提交：`9d3292c`（`fix(m28-r1): 实验分流与统计口径定点修复`）
+- 报告提交：`d0612be`（`docs(P4-M28-R1): 交付报告（实验分流与统计口径定点修复）`）
+- 功能提交与报告提交均已推送到 `origin/master`，两次 Run 的三个 Job 均为 success。
