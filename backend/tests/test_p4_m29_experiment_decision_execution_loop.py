@@ -1186,3 +1186,23 @@ def test_eligibility_unknown_decision_404(client, admin):
     auth, _ = admin
     resp = client.get(f"{API}/decisions/{uuid.uuid4()}/eligibility", headers=auth)
     assert_status(resp, 404)
+
+
+def test_effect_review_repeated_request_is_idempotent(client, admin):
+    """同一任务重复提交复盘：返回既有复盘，不产生第二条记录。"""
+    auth, _ = admin
+    brand_id = create_brand(auth, "M29 品牌-复盘幂等")
+    task_id, _, _ = _completed_task_with_evidence(client, auth, brand_id)
+    _finish_task(client, auth, task_id)
+
+    first = client.post(f"{API}/tasks/{task_id}/effect-review", headers=auth, json={"window_days": 7})
+    assert_status(first, 200)
+    second = client.post(f"{API}/tasks/{task_id}/effect-review", headers=auth, json={"window_days": 7})
+    assert_status(second, 200)
+    assert second.json()["id"] == first.json()["id"]
+
+    listed = client.get(f"{API}/effect-reviews?brand_id={brand_id}&task_id={task_id}", headers=auth)
+    assert_status(listed, 200)
+    body = listed.json()
+    items = body.get("items") or body
+    assert len(items) == 1
