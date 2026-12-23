@@ -278,7 +278,15 @@ Ruff / Mypy 说明：仓库未纳入 Ruff/Mypy 配置与 CI Job，默认规则�
 
 ### 8.5 P4-M29-R1 报告提交
 
-待回填 CI Run ID 与三 Job 实际结果（见第 11 节最终 HEAD）。
+报告提交 `c2140c1`（`docs(m29-r1): 更新 P4-M29-R1 交付报告`）对应 CI Run `51369385680`，三个 Job：
+
+| Job | 结果 | 起止（UTC） |
+| --- | --- | --- |
+| Backend Tests (pytest) | **success** | `15:30:21` → `15:37:17` |
+| Frontend Checks (tsc + Vitest + Next build) | **success** | `15:30:25` → `15:31:31` |
+| Database Migrations (Alembic + pgvector) | **success** | `15:30:21` → `15:31:18` |
+
+回填提交记录最终 HEAD 与上述 CI 结果；其自身 CI 亦须三 Job success。
 
 ## 9. 已知限制与遗留事项
 
@@ -305,7 +313,9 @@ Ruff / Mypy 说明：仓库未纳入 Ruff/Mypy 配置与 CI Job，默认规则�
 - M29 回填提交：`0227e65a21ba558829c35319b328d9928e68489e`（Run `51348190475`，三 Job success）
 - R1 功能修复提交：`57d0107`（Run `51366507400`，三 Job success）
 - R1 测试补强提交：`36970e6`（Run `51366507400`，三 Job success）
-- 最终 HEAD：以 `master` 上本次 R1 报告/回填终态提交为终态；R1 功能、测试补强、报告三次 Run 均为 Backend / Frontend / Database Migrations 三 Job success。
+- R1 报告提交：`c2140c1`（Run `51369385680`，三 Job success）
+- R1 回填提交：以 `master` 上本次回填提交为最新终态；R1 功能修复、测试补强、报告、回填各次 CI Run 均为 Backend / Frontend / Database Migrations 三 Job success。
+- 验收基线：`0227e65a21ba558829c35319b328d9928e68489e` → R1 终态（仅变更执行效果复盘观测窗口起点、相关注释/API/模型/报告说明及回归测试，未触碰 M28 分组统计与胜出门禁、M29 复核/决策/计划/任务状态机、迁移 `0037` 与 M15/M16 语义）。
 
 ## 12. P4-M29-R1 定点修复：执行效果复盘观测窗口起点
 
