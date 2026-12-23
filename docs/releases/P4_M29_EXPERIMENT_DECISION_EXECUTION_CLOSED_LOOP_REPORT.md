@@ -97,9 +97,13 @@ M15 的决策模型、M16 的计划/任务/历史模型、M28 的实验分组/�
 
 `POST /tasks/{id}/effect-review`（仅 `completed` 任务，否则 409 `TASK_NOT_COMPLETED`；必须已绑定证据，否则 409 `EVIDENCE_NOT_LINKED`）：
 
-- 基线：取**不可变快照**的 `overall` 指标（执行前冻结区间）。
-- 观测窗口：自 `snapshot.created_at` 起 `window_days`（1–90），口径与基线一致，两段互不重叠。
-- 转化口径：分母为窗口内 `experiment_exposure` 去重访客，分子为**同一批访客**在窗口内的 `experiment_conversion` 去重数。
+- 基线：取**不可变快照**的 `overall` 指标（执行前冻结区间），不重新计算或修改快照。
+- 观测窗口：自**任务实际完成时间** `task.completed_at` 起 `window_days`（1–90），
+  即 `[task.completed_at, task.completed_at + window_days)`；快照创建到任务完成之间的事件不计入执行后观测。
+  任务状态为 `completed` 但缺少 `completed_at` 时返回 409 `TASK_COMPLETED_AT_MISSING`，
+  不允许退回 `snapshot.created_at` 或当前时间。
+- 转化口径：分母为窗口内 `experiment_exposure` 去重访客，分子为**同一批访客**在窗口内的 `experiment_conversion` 去重数；
+  事件边界为 `event_time >= task.completed_at` 且 `event_time < window_end`。
 - 状态与结论：
 
 | 条件 | status | outcome |
@@ -110,7 +114,8 @@ M15 的决策模型、M16 的计划/任务/历史模型、M28 的实验分组/�
 | 可计算且下降超过阈值 | `computed` | `failure` |
 | 可计算但变化在阈值内 | `computed` | `no_significant_change` |
 
-每条复盘写入 `data_source`、`metric_definitions`、`observation_window_start/end`、`causality_boundary`（明确「相关变化，不构成因果证明」）与 `limitations`；结果可追溯 `result_snapshot_id` / `experiment_id` / `task_id` / `growth_decision_id` / `execution_plan_id`。缺数据不伪造指标。
+每条复盘写入 `data_source`、`metric_definitions`、`observation_window_start/end`（起点为实际任务完成时间）、
+`observed_metrics.task_completed_at`、`causality_boundary`（明确「相关变化，不构成因果证明」）与 `limitations`；结果可追溯 `result_snapshot_id` / `experiment_id` / `task_id` / `growth_decision_id` / `execution_plan_id`。缺数据不伪造指标。
 
 ### 3.7 M29-5 前端工作台
 
@@ -175,7 +180,7 @@ M15 的决策模型、M16 的计划/任务/历史模型、M28 的实验分组/�
 
 | 项 | 用例数 | 失败/错误/跳过 | 结果 |
 | --- | --- | --- | --- |
-| M29 专项（真实 PostgreSQL + 真实 FastAPI） | 21 | 0 / 0 / 0 | **全部通过** |
+| M29 专项（真实 PostgreSQL + 真实 FastAPI，含 R1 新增 4 项） | 25 | 0 / 0 / 0 | **全部通过** |
 | M13 SEO 优化 | 15 | 0 / 0 / 0 | 全部通过 |
 | M14 追踪 | 18 | 0 / 0 / 0 | 全部通过 |
 | M15 增长表现 | 21 | 0 / 0 / 0 | 全部通过 |
@@ -187,7 +192,7 @@ M15 的决策模型、M16 的计划/任务/历史模型、M28 的实验分组/�
 | M28-R1 分流统计 | 14 | 0 / 0 / 0 | 全部通过 |
 | M28-R2 分组独立 | 16 | 0 / 0 / 0 | 全部通过 |
 | M28-R3 未验证转化门禁 | 9 | 0 / 0 / 0 | 全部通过 |
-| 后端全量 `pytest tests` | 1518 | 0 / 0 / 3 skipped（既有） | **通过，退出码 0** |
+| 后端全量 `pytest tests`（含 R1 新增 4 项） | 1523 | 0 / 0 / 3 skipped（既有） | **通过，退出码 0** |
 | 前端全量 `npm run test:unit` | 615 / 25 文件 | 0 失败 | **全部通过** |
 | `tsc --noEmit` | — | — | **通过** |
 | `next build` | — | — | **成功** |
@@ -256,6 +261,25 @@ Ruff / Mypy 说明：仓库未纳入 Ruff/Mypy 配置与 CI Job，默认规则�
 | Frontend Checks (tsc + Vitest + Next build) | **success** | `13:35:13` → `13:36:28` |
 | Database Migrations (Alembic + pgvector) | **success** | `13:35:14` → `13:36:12` |
 
+### 8.4 P4-M29-R1 功能修复与测试补强提交
+
+| 提交 | 内容 | CI Run | 结果 |
+| --- | --- | --- | --- |
+| `57d0107`（`fix(m29-r1): 执行效果复盘观测窗口起点改为任务实际完成时间`） | R1-1 窗口起点修复 + R1-2 注释/API/模型口径更新 | `51366507400` | **三 Job 全部 success** |
+| `36970e6`（`test(m29-r1): 补充观测窗口时间边界真实 PostgreSQL 回归测试`） | R1-3 新增 4 项时间边界回归用例并加固既有用例 | 同上 `51366507400` | **三 Job 全部 success** |
+
+`51366507400` 三个 Job：
+
+| Job | 结果 | 起止（UTC） |
+| --- | --- | --- |
+| Backend Tests (pytest) | **success** | `15:17:01` → `15:24:40` |
+| Frontend Checks (tsc + Vitest + Next build) | **success** | `15:17:01` → `15:18:09` |
+| Database Migrations (Alembic + pgvector) | **success** | `15:17:17` → `15:18:19` |
+
+### 8.5 P4-M29-R1 报告提交
+
+待回填 CI Run ID 与三 Job 实际结果（见第 11 节最终 HEAD）。
+
 ## 9. 已知限制与遗留事项
 
 1. **M15/M16 既有 Ruff/Mypy 债**：`growth_performance/service.py` 中 `_safe_normalize` 未定义、多处宽泛 `except` 等为历史遗留，属已关闭模块，本阶段未改动；建议后续阶段单独立项清理。
@@ -275,7 +299,75 @@ Ruff / Mypy 说明：仓库未纳入 Ruff/Mypy 配置与 CI Job，默认规则�
 
 ## 11. 最终 HEAD
 
-- 功能提交：`cbcfe20dba3771757391996fbf7ef1f1514e9f57`（Run `51338782051`，三 Job success）
-- 测试补强提交：`5b5ce8e`（Run `51343461936`，三 Job success）
-- 报告提交：`cfa0e4f`（Run `51345272679`，三 Job success）
-- 最终 HEAD：以 `master` 上本次回填提交为终态；功能、测试补强、报告三次 Run 均为 Backend / Frontend / Database Migrations 三 Job success。
+- M29 功能提交：`cbcfe20dba3771757391996fbf7ef1f1514e9f57`（Run `51338782051`，三 Job success）
+- M29 测试补强提交：`5b5ce8e`（Run `51343461936`，三 Job success）
+- M29 报告提交：`cfa0e4f`（Run `51345272679`，三 Job success）
+- M29 回填提交：`0227e65a21ba558829c35319b328d9928e68489e`（Run `51348190475`，三 Job success）
+- R1 功能修复提交：`57d0107`（Run `51366507400`，三 Job success）
+- R1 测试补强提交：`36970e6`（Run `51366507400`，三 Job success）
+- 最终 HEAD：以 `master` 上本次 R1 报告/回填终态提交为终态；R1 功能、测试补强、报告三次 Run 均为 Backend / Frontend / Database Migrations 三 Job success。
+
+## 12. P4-M29-R1 定点修复：执行效果复盘观测窗口起点
+
+授权基线 HEAD：`0227e65a21ba558829c35319b328d9928e68489e`。
+
+### 12.1 修复前的时间窗口错误
+
+[service.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/growth_experiment_effect/service.py) 中 `create_effect_review()` 原实现为：
+
+```python
+window_start = snapshot.created_at or task.completed_at or _now()
+```
+
+以实验结果快照创建时间作为执行后观测窗口起点。但快照创建之后仍可能经过人工复核、增长决策审批、执行计划审批与实际任务执行，
+快照创建时间不等于执行完成时间。因此快照创建后、任务完成前产生的曝光/转化事件会被计入执行后观测指标，导致复盘结果失真。
+
+### 12.2 修复后的时间窗口定义
+
+- 观测窗口起点：`window_start = task.completed_at`（任务实际完成时间），必须存在；
+  任务状态为 `completed` 但 `completed_at` 为空时返回 409 `TASK_COMPLETED_AT_MISSING`，
+  不允许退回 `snapshot.created_at` 或 `_now()`。
+- 窗口结束：`window_end = window_start + timedelta(days=window_days)`（`window_days` 1–90）。
+- 事件边界：`event_time >= task.completed_at` 且 `event_time < window_end`；
+  快照创建到任务完成之间的事件不计入执行后观测。
+- 基线：执行前冻结的不可变实验结果快照，只读复制，不重算、不修改。
+- 归因边界：复盘只描述观察窗口内的相关变化，不构成因果证明。
+- 追溯信息：`observation_window_start` / `observation_window_end` 写入任务完成时间及其窗口终点，
+  `observed_metrics.task_completed_at` 显式记录实际任务完成时间；`limitations` 增加时间边界说明。
+- 口径一致：基线（`baseline_metrics`）与执行后观测（`observed_metrics`）均为窗口内新曝光去重访客为分母、
+  同一批访客中的去重转化访客为分子。
+
+同步更新了服务注释、[schemas/growth_experiment_effect.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/schemas/growth_experiment_effect.py)、
+[routers/growth_experiment_effect.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/routers/growth_experiment_effect.py) 的 API 说明、
+[models/growth_experiment_effect.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/models/growth_experiment_effect.py) 的模型说明及本报告，
+删除了「从快照固化时间开始观察执行后效果」的错误表述。
+
+### 12.3 新增测试及真实测试结果
+
+在 [test_p4_m29_experiment_decision_execution_loop.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/tests/test_p4_m29_experiment_decision_execution_loop.py)
+新增 4 项真实 PostgreSQL + 真实 FastAPI 回归用例，并强化既有复盘用例的窗口断言（未删除测试、未新增 skip、未放宽断言）：
+
+| 用例 | 覆盖要求 |
+| --- | --- |
+| `test_r1_effect_review_excludes_events_before_task_completion` | R1-3-1 执行前事件排除：快照创建后、任务完成前 50 曝光/25 转化必须全部排除；任务完成后 100 曝光/20 转化（含重复事件）计入并验证访客去重；基线仍取快照 |
+| `test_r1_effect_review_task_completion_boundary` | R1-3-2 任务完成边界：`event_time == completed_at` 计入，`completed_at - 1us` 排除 |
+| `test_r1_effect_review_window_end_boundary` | R1-3-3 窗口结束边界：`event_time == window_end` 排除，`window_end - 1us` 计入 |
+| `test_r1_effect_review_rejects_missing_completed_at` | R1-3-4 缺少完成时间：`completed` 任务清空 `completed_at` 后复盘返回 409 `TASK_COMPLETED_AT_MISSING`，不落库、不兜底 |
+| `test_effect_review_repeated_request_is_idempotent`（加固） | R1-3-5 原有幂等：重复复盘返回同一记录，数据库计数为 1 |
+| `test_effect_review_same_basis_and_outcome` / `test_effect_review_insufficient_when_exposure_without_conversion`（适配） | R1-3-6 原有口径：事件改为任务完成后写入，继续验证访客去重、曝光分母、转化分子、零转化 `insufficient` 与 baseline/observed 口径一致 |
+
+本地真实 PostgreSQL（pgvector/pgvector:pg16）+ 真实 FastAPI 执行结果（取自 `--junitxml`）：
+
+| 项 | 用例数 | 失败/错误/跳过 | 结果 |
+| --- | --- | --- | --- |
+| M29 专项及 R1 新增 | 25 | 0 / 0 / 0 | **全部通过** |
+| M16 增长执行 + M28 原有/R1/R2/R3 回归 | 110 | 0 / 0 / 0 | **全部通过** |
+| 后端全量 `pytest tests` | 1523 | 0 / 0 / 3 skipped（既有） | **通过，退出码 0** |
+| 前端 `tsc --noEmit` / `npm run test:unit`（615 / 25 文件） / `npm run build` | — | 0 失败 | **全部通过** |
+| Alembic 单 head `0037` + 独立库 upgrade/downgrade base/再 upgrade head | — | — | **全部通过** |
+| Ruff（`E4,E7,E9,F`，本次新增/修改 5 文件） | — | — | **无告警** |
+| Mypy（`--follow-imports=silent`，本次修改 4 个源码文件） | — | — | **无错误** |
+
+### 12.4 R1 提交与 CI
+
+见第 8.4 节。
