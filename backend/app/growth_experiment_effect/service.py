@@ -10,14 +10,18 @@
   reject / continue / inconclusive 分别进入不同处理分支，不产生胜出型任务；
 - 幂等：同一决策重复转计划由 (decision_id, plan_name) 与幂等键双重保护；
   任务证据由 (task_id, result_snapshot_id) 唯一约束兜底；
-- 复盘只描述观察窗口内的相关变化，不构成因果证明；缺数据显式 unavailable /
+- 执行效果复盘：基线是执行前冻结的实验结果快照（只读副本，不重算、不修改）；
+  观测是任务实际完成时间之后的实验事件；观测窗口为任务完成时间至指定窗口结束时间，
+  快照创建到任务完成之间的事件不计入执行后观测；基线与观测指标同口径
+  （窗口内新曝光访客为分母、其中去重转化访客为分子）；
+  复盘只描述观察窗口内的相关变化，不构成因果证明；缺数据显式 unavailable /
   insufficient，不伪造任何指标；
 - 不自动发布、不自动投放、不自动调整预算，也不绕过审批。
 """
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -70,10 +74,6 @@ ELIGIBILITY_LABELS = {
 
 class ClosedLoopError(AppError):
     """M29 闭环业务错误（带稳定错误码，便于前端区分状态）。"""
-
-
-def _now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _actor(auth: AuthContext) -> str:
@@ -441,7 +441,9 @@ def _conversion_metrics(
     """与 M28 分析同口径重算：窗口内新曝光访客为分母，其中去重转化访客为分子。
 
     分母限定「窗口内首次曝光」的访客，分子限定同一批访客的转化，
-    避免把基线期访客的转化混入执行后观测，保证前后两段口径一致且互不重复。
+    避免把基线期或快照创建到任务完成之间的事件混入执行后观测，
+    保证前后两段口径一致且事件区间互不重复。
+    事件边界为 event_time >= window_start 且 event_time < window_end。
     """
     exposed_ids = select(GrowthExperimentEvent.visitor_id).where(
         GrowthExperimentEvent.experiment_id == experiment.id,
@@ -479,13 +481,23 @@ def _conversion_metrics(
 def create_effect_review(
     db: Session, auth: AuthContext, task_id: uuid.UUID, payload: dict[str, Any]
 ) -> dict[str, Any]:
-    """执行完成后复盘：执行前基线来自不可变快照，执行后按同一口径重算。"""
+    """执行完成后复盘：基线为执行前冻结的实验结果快照，观测为任务完成后的实验事件。
+
+    观测窗口从任务实际完成时间开始（[task.completed_at, task.completed_at + window_days)），
+    快照创建到任务完成之间的事件不计入执行后观测；复盘只描述相关变化，不构成因果证明。
+    """
     task = execution_service._task_or_404(db, auth, task_id)
     _brand_ok(db, auth, task.brand_id)
     if task.status != "completed":
         raise ClosedLoopError(
             code="TASK_NOT_COMPLETED",
             message="只有已完成的任务才能生成效果复盘",
+            status_code=409,
+        )
+    if task.completed_at is None:
+        raise ClosedLoopError(
+            code="TASK_COMPLETED_AT_MISSING",
+            message="任务已完成但缺少实际完成时间，无法确定观测窗口起点",
             status_code=409,
         )
     existing = db.scalar(
@@ -526,18 +538,22 @@ def create_effect_review(
     }
     definitions = dict(analysis.get("definitions") or {})
 
-    # 观测窗口从「快照固化时间」起算：基线数据正是该快照冻结的事件区间，
-    # 窗口向后不重叠地覆盖执行后新增事件，保证前后两段口径一致且互不重复。
-    window_start = snapshot.created_at or task.completed_at or _now()
+    # 观测窗口从任务实际完成时间起算：快照创建之后、任务完成之前仍可能发生
+    # 人工复核、决策审批、计划审批与实际执行，这些事件不计入执行后观测。
+    # 事件边界为 event_time >= task.completed_at 且 event_time < window_end；
+    # 基线仍是执行前冻结的不可变快照，不重新计算或修改。
+    window_start = task.completed_at
     window_days = int(payload.get("window_days") or 7)
     window_end = window_start + timedelta(days=window_days)
 
     # 数据可用性检查：事件缺失 → unavailable；曝光为 0 → insufficient
     observed = _conversion_metrics(db, experiment, window_start=window_start, window_end=window_end)
+    observed["task_completed_at"] = window_start.isoformat()
     status = "computed"
     limitations: list[str] = [
         "复盘只描述观察窗口内的相关变化，不构成因果证明",
         "执行后观测仅覆盖该实验的事件流，不代表全渠道整体效果",
+        "快照创建到任务完成之间的事件不计入执行后观测",
     ]
     if observed["exposed_visitors"] == 0:
         status = "unavailable"

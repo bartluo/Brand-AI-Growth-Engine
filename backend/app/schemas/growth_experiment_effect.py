@@ -34,7 +34,7 @@ class TaskEvidenceLinkRequest(BaseModel):
 
 
 class EffectReviewRequest(BaseModel):
-    """执行效果复盘参数；观测窗口从快照时间起算。"""
+    """执行效果复盘参数；观测窗口从任务实际完成时间起算。"""
 
     model_config = ConfigDict(extra="forbid")
 

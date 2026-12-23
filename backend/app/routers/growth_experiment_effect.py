@@ -78,6 +78,12 @@ def create_effect_review(
     payload: schemas.EffectReviewRequest,
     db=Depends(get_db),
 ):
+    """生成执行效果复盘（幂等）。
+
+    基线为执行前冻结的实验结果快照；观测为任务实际完成时间之后的实验事件；
+    观测窗口为任务完成时间至指定窗口结束时间，快照创建到任务完成之间的事件不计入
+    执行后观测；复盘只描述相关变化，不构成因果证明。
+    """
     return service.create_effect_review(
         db, get_auth_context(request), task_id, payload.model_dump()
     )
