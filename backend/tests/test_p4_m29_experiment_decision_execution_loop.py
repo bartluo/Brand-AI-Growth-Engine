@@ -1007,6 +1007,20 @@ def _finish_task(client, auth, task_id):
     )
 
 
+def _task_completed_at(task_id: str) -> datetime:
+    with SessionLocal() as db:
+        task = db.get(GrowthExecutionTask, uuid.UUID(task_id))
+        assert task is not None and task.completed_at is not None
+        return task.completed_at
+
+
+def _review_snapshot(snapshot_id: str) -> GrowthExperimentResultSnapshot:
+    with SessionLocal() as db:
+        snapshot = db.get(GrowthExperimentResultSnapshot, uuid.UUID(snapshot_id))
+        assert snapshot is not None
+        return snapshot
+
+
 def test_effect_review_requires_completed_task(client, admin):
     auth, _ = admin
     brand_id = create_brand(auth, "M29 品牌-复盘状态")
@@ -1021,8 +1035,9 @@ def test_effect_review_unavailable_without_data(client, admin):
     brand_id = create_brand(auth, "M29 品牌-复盘不可用")
     task_id, decision_id, snapshot_id = _completed_task_with_evidence(client, auth, brand_id)
     _finish_task(client, auth, task_id)
+    completed_at = _task_completed_at(task_id)
 
-    # 先把观察窗口强行限制在快照之后未来区间，确保无曝光
+    # 任务完成后没有新增事件 → unavailable
     resp = client.post(
         f"{API}/tasks/{task_id}/effect-review",
         headers=auth,
@@ -1031,11 +1046,13 @@ def test_effect_review_unavailable_without_data(client, admin):
     assert_status(resp, 200)
     body = resp.json()
     assert body["idempotent"] is False
-    # 快照之后没有新增事件 → unavailable
     assert body["status"] == "unavailable"
     assert body["outcome"] == "insufficient_evidence"
     assert body["observed_metrics"]["exposed_visitors"] == 0
     assert body["observed_metrics"]["conversion_rate"] is None
+    assert body["observed_metrics"]["task_completed_at"] == completed_at.isoformat()
+    assert body["observation_window_start"] == completed_at.isoformat()
+    assert body["observation_window_end"] == (completed_at + timedelta(days=1)).isoformat()
     assert any("没有有效曝光" in item for item in body["limitations"])
     assert "不构成因果证明" in body["causality_boundary"]
     assert body["result_snapshot_id"] == snapshot_id
@@ -1078,9 +1095,10 @@ def test_effect_review_same_basis_and_outcome(client, admin):
         200,
     )
     _finish_task(client, auth, task_id)
+    completed_at = _task_completed_at(task_id)
 
-    # 快照之后追加新事件，属于观测窗口（快照后 7 天）
-    later = snapshot.created_at + timedelta(hours=2)
+    # 任务完成之后追加新事件，属于观测窗口（任务完成时间后 7 天）
+    later = completed_at + timedelta(hours=1)
     variants = db_variants(experiment_id)
     with SessionLocal() as db:
         for idx in range(200):
@@ -1109,8 +1127,9 @@ def test_effect_review_same_basis_and_outcome(client, admin):
     assert body["observed_metrics"]["converted_visitors"] == 60
     assert body["observed_metrics"]["conversion_rate"] == pytest.approx(0.3, rel=1e-6)
     # 窗口与口径定义存在
-    assert body["observation_window_start"]
-    assert body["observation_window_end"]
+    assert body["observation_window_start"] == completed_at.isoformat()
+    assert body["observation_window_end"] == (completed_at + timedelta(days=7)).isoformat()
+    assert body["observed_metrics"]["task_completed_at"] == completed_at.isoformat()
     assert body["metric_definitions"]
     assert "不构成因果证明" in body["causality_boundary"]
     # 完整追溯链
@@ -1127,10 +1146,11 @@ def test_effect_review_insufficient_when_exposure_without_conversion(client, adm
     brand_id = create_brand(auth, "M29 品牌-复盘不充分")
     task_id, _, snapshot_id = _completed_task_with_evidence(client, auth, brand_id)
     _finish_task(client, auth, task_id)
+    completed_at = _task_completed_at(task_id)
     with SessionLocal() as db:
         snapshot = db.get(GrowthExperimentResultSnapshot, uuid.UUID(snapshot_id))
         experiment_id = snapshot.experiment_id
-        later = snapshot.created_at + timedelta(hours=1)
+        later = completed_at + timedelta(hours=1)
     variants = db_variants(experiment_id)
     with SessionLocal() as db:
         for idx in range(20):
@@ -1206,3 +1226,182 @@ def test_effect_review_repeated_request_is_idempotent(client, admin):
     body = listed.json()
     items = body.get("items") or body
     assert len(items) == 1
+    with SessionLocal() as db:
+        assert db.scalar(
+            select(func.count())
+            .select_from(GrowthExecutionEffectReview)
+            .where(GrowthExecutionEffectReview.task_id == uuid.UUID(task_id))
+        ) == 1
+
+
+# ============================================================
+# P4-M29-R1：观测窗口起点 = 任务实际完成时间（真实 PostgreSQL + FastAPI）
+# ============================================================
+
+
+def _seed_events(
+    experiment_id: uuid.UUID,
+    brand_id: uuid.UUID,
+    *,
+    variant_name: str,
+    prefix: str,
+    event_time: datetime,
+    exposed: int,
+    converted: int,
+    exposure_count_per_visitor: int = 1,
+    conversion_count_per_visitor: int = 1,
+) -> None:
+    """在指定时间写入带去重访客的曝光/转化事件。"""
+    variant = db_variants(experiment_id)[variant_name]
+    with SessionLocal() as db:
+        for idx in range(exposed):
+            visitor = f"v-{prefix}-{idx}"
+            db_assign(db, experiment_id, variant.id, brand_id, visitor, event_time)
+            for dup in range(exposure_count_per_visitor):
+                db_event(
+                    db, experiment_id, variant.id, brand_id, visitor,
+                    "experiment_exposure", f"e-{prefix}-{idx}-{dup}", event_time,
+                )
+            if idx < converted:
+                for dup in range(conversion_count_per_visitor):
+                    db_event(
+                        db, experiment_id, variant.id, brand_id, visitor,
+                        "experiment_conversion", f"e-{prefix}-c-{idx}-{dup}",
+                        event_time,
+                    )
+
+
+def test_r1_effect_review_excludes_events_before_task_completion(client, admin):
+    """快照创建后、任务完成前的曝光与转化不得计入执行后观测。"""
+    auth, _ = admin
+    brand_id = create_brand(auth, "M29-R1 品牌-执行前事件排除")
+    task_id, _, snapshot_id = _completed_task_with_evidence(client, auth, brand_id)
+    snapshot = _review_snapshot(snapshot_id)
+    experiment_id = snapshot.experiment_id
+
+    # 快照创建后、任务完成前：50 曝光 / 25 转化
+    pre_time = snapshot.created_at + timedelta(milliseconds=1)
+    _seed_events(
+        experiment_id, brand_id, variant_name="实验组", prefix="r1-pre",
+        event_time=pre_time, exposed=50, converted=25,
+    )
+    _finish_task(client, auth, task_id)
+    completed_at = _task_completed_at(task_id)
+    assert snapshot.created_at < pre_time < completed_at
+
+    # 任务完成之后：100 曝光 / 20 转化；同一访客重复曝光与转化用于验证去重
+    post_time = completed_at + timedelta(minutes=1)
+    _seed_events(
+        experiment_id, brand_id, variant_name="实验组", prefix="r1-post",
+        event_time=post_time, exposed=100, converted=20,
+        exposure_count_per_visitor=2, conversion_count_per_visitor=2,
+    )
+
+    resp = client.post(f"{API}/tasks/{task_id}/effect-review", headers=auth, json={"window_days": 7})
+    assert_status(resp, 200)
+    body = resp.json()
+    assert body["status"] == "computed"
+    assert body["observation_window_start"] == completed_at.isoformat()
+    assert body["observation_window_end"] == (completed_at + timedelta(days=7)).isoformat()
+    assert body["observed_metrics"]["task_completed_at"] == completed_at.isoformat()
+    # 基线仍是执行前冻结快照，未被重算
+    assert body["baseline_metrics"]["exposed_visitors"] == snapshot.metric_results["overall"]["exposed_visitors"]
+    assert body["baseline_metrics"]["converted_visitors"] == snapshot.metric_results["overall"]["converted_visitors"]
+    # 仅统计完成时间之后的事件，且按访客去重
+    assert body["observed_metrics"]["exposed_visitors"] == 100
+    assert body["observed_metrics"]["converted_visitors"] == 20
+    assert body["observed_metrics"]["conversion_rate"] == pytest.approx(0.2, rel=1e-6)
+    assert any("快照创建到任务完成之间" in item for item in body["limitations"])
+
+
+def test_r1_effect_review_task_completion_boundary(client, admin):
+    """event_time == completed_at 计入；早于 completed_at 不计入。"""
+    auth, _ = admin
+    brand_id = create_brand(auth, "M29-R1 品牌-完成时间边界")
+    task_id, _, snapshot_id = _completed_task_with_evidence(client, auth, brand_id)
+    experiment_id = _review_snapshot(snapshot_id).experiment_id
+    _finish_task(client, auth, task_id)
+    completed_at = _task_completed_at(task_id)
+
+    # 早于完成时间 1 微秒的曝光与转化 → 排除
+    _seed_events(
+        experiment_id, brand_id, variant_name="实验组", prefix="r1-before",
+        event_time=completed_at - timedelta(microseconds=1), exposed=10, converted=10,
+    )
+    # 恰好等于完成时间的曝光与转化 → 计入
+    _seed_events(
+        experiment_id, brand_id, variant_name="实验组", prefix="r1-exact",
+        event_time=completed_at, exposed=3, converted=3,
+    )
+
+    resp = client.post(f"{API}/tasks/{task_id}/effect-review", headers=auth, json={"window_days": 1})
+    assert_status(resp, 200)
+    body = resp.json()
+    assert body["status"] == "computed"
+    assert body["observed_metrics"]["exposed_visitors"] == 3
+    assert body["observed_metrics"]["converted_visitors"] == 3
+    assert body["observed_metrics"]["conversion_rate"] == pytest.approx(1.0, rel=1e-6)
+    assert body["observation_window_start"] == completed_at.isoformat()
+
+
+def test_r1_effect_review_window_end_boundary(client, admin):
+    """event_time == window_end 不计入；window_end 之前 1 微秒计入。"""
+    auth, _ = admin
+    brand_id = create_brand(auth, "M29-R1 品牌-窗口结束边界")
+    task_id, _, snapshot_id = _completed_task_with_evidence(client, auth, brand_id)
+    experiment_id = _review_snapshot(snapshot_id).experiment_id
+    _finish_task(client, auth, task_id)
+    completed_at = _task_completed_at(task_id)
+    window_days = 2
+    window_end = completed_at + timedelta(days=window_days)
+
+    _seed_events(
+        experiment_id, brand_id, variant_name="实验组", prefix="r1-inside",
+        event_time=window_end - timedelta(microseconds=1), exposed=4, converted=2,
+    )
+    _seed_events(
+        experiment_id, brand_id, variant_name="实验组", prefix="r1-end",
+        event_time=window_end, exposed=9, converted=9,
+    )
+
+    resp = client.post(
+        f"{API}/tasks/{task_id}/effect-review", headers=auth, json={"window_days": window_days}
+    )
+    assert_status(resp, 200)
+    body = resp.json()
+    assert body["status"] == "computed"
+    assert body["observation_window_start"] == completed_at.isoformat()
+    assert body["observation_window_end"] == window_end.isoformat()
+    assert body["observed_metrics"]["exposed_visitors"] == 4
+    assert body["observed_metrics"]["converted_visitors"] == 2
+    assert body["observed_metrics"]["conversion_rate"] == pytest.approx(0.5, rel=1e-6)
+
+
+def test_r1_effect_review_rejects_missing_completed_at(client, admin):
+    """completed 任务缺少 completed_at：明确拒绝，不得退回 snapshot.created_at 或 _now()。"""
+    auth, _ = admin
+    brand_id = create_brand(auth, "M29-R1 品牌-缺少完成时间")
+    task_id, _, snapshot_id = _completed_task_with_evidence(client, auth, brand_id)
+    experiment_id = _review_snapshot(snapshot_id).experiment_id
+    _finish_task(client, auth, task_id)
+    with SessionLocal() as db:
+        task = db.get(GrowthExecutionTask, uuid.UUID(task_id))
+        assert task is not None and task.completed_at is not None
+        task.completed_at = None
+        db.commit()
+
+    # 即使快照之后存在事件，也必须先拒绝
+    _seed_events(
+        experiment_id, brand_id, variant_name="实验组", prefix="r1-missing",
+        event_time=datetime.now(timezone.utc) - timedelta(minutes=5), exposed=5, converted=5,
+    )
+    resp = client.post(f"{API}/tasks/{task_id}/effect-review", headers=auth, json={"window_days": 7})
+    assert_status(resp, 409)
+    assert error_code(resp) == "TASK_COMPLETED_AT_MISSING"
+    assert "缺少实际完成时间" in resp.json()["message"]
+    with SessionLocal() as db:
+        assert db.scalar(
+            select(func.count())
+            .select_from(GrowthExecutionEffectReview)
+            .where(GrowthExecutionEffectReview.task_id == uuid.UUID(task_id))
+        ) == 0
