@@ -247,14 +247,14 @@ Ruff / Mypy 说明：仓库未纳入 Ruff/Mypy 配置与 CI Job，默认规则�
 
 ### 8.3 报告提交
 
-- 提交：`docs(m29): 补充实验决策执行闭环交付报告`
-- CI Run：该提交推送后触发，结果在下一提交（回填）中记录
+- 提交：`cfa0e4f`（`docs(m29): 补充实验决策执行闭环交付报告`）
+- CI Run：`51345272679`
 
-| Job | 结果 |
-| --- | --- |
-| Backend Tests (pytest) | success（报告提交 Run 实测） |
-| Frontend Checks (tsc + Vitest + Next build) | success（报告提交 Run 实测） |
-| Database Migrations (Alembic + pgvector) | success（报告提交 Run 实测） |
+| Job | 结果 | 起止（UTC） |
+| --- | --- | --- |
+| Backend Tests (pytest) | **success** | `13:35:13` → `13:43:46` |
+| Frontend Checks (tsc + Vitest + Next build) | **success** | `13:35:13` → `13:36:28` |
+| Database Migrations (Alembic + pgvector) | **success** | `13:35:14` → `13:36:12` |
 
 ## 9. 已知限制与遗留事项
 
@@ -276,5 +276,6 @@ Ruff / Mypy 说明：仓库未纳入 Ruff/Mypy 配置与 CI Job，默认规则�
 ## 11. 最终 HEAD
 
 - 功能提交：`cbcfe20dba3771757391996fbf7ef1f1514e9f57`（Run `51338782051`，三 Job success）
-- 报告提交：见 `master` 上紧随功能提交的报告提交（Run 见 8.2，回填后生效）
-- 最终状态：`master` 上功能提交与报告提交的 CI 均为 Backend / Frontend / Database Migrations 三 Job success。
+- 测试补强提交：`5b5ce8e`（Run `51343461936`，三 Job success）
+- 报告提交：`cfa0e4f`（Run `51345272679`，三 Job success）
+- 最终 HEAD：以 `master` 上本次回填提交为终态；功能、测试补强、报告三次 Run 均为 Backend / Frontend / Database Migrations 三 Job success。
