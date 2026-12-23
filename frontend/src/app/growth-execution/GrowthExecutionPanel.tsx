@@ -9,6 +9,9 @@ import { getCurrentPayload, payloadCanAction } from "@/lib/auth";
 import { useBrands } from "@/components/use-brands";
 import { EmptyState, ErrorState, LoadingState } from "@/components/states";
 
+// P4-M29：实验决策 → 执行计划 → 任务证据 → 效果复盘闭环接口
+const CLOSED_LOOP_API = "/api/v1/growth-experiment-effect";
+
 type Labels = {
   plan_status: Record<string, string>;
   task_status: Record<string, string>;
@@ -214,6 +217,47 @@ type LinksPayload = {
   notes: string[];
 };
 
+// P4-M29：执行任务 → 实验快照 → 效果复盘
+type TaskEvidence = {
+  id: string;
+  task_id: string;
+  execution_plan_id: string;
+  growth_decision_id: string;
+  experiment_id: string;
+  result_snapshot_id: string;
+  snapshot_version: number;
+  experiment_version: number;
+  evidence_state: "sufficient" | "insufficient";
+  review_decision: string | null;
+  linked_by: string;
+  created_at: string;
+};
+
+type EffectReview = {
+  id: string;
+  task_id: string;
+  status: "computed" | "unavailable" | "insufficient";
+  outcome: "success" | "failure" | "no_significant_change" | "evidence_insufficient";
+  outcome_label: string;
+  baseline_metrics: Record<string, unknown>;
+  observed_metrics: Record<string, unknown>;
+  metric_definitions: Record<string, unknown>;
+  observation_window_start: string;
+  observation_window_end: string;
+  data_source: string;
+  causality_boundary: string;
+  limitations: string[];
+  conclusion: string;
+  reviewed_by: string;
+  created_at: string;
+};
+
+const EFFECT_STATUS_LABELS: Record<string, string> = {
+  computed: "已计算",
+  unavailable: "数据不可用",
+  insufficient: "证据不足",
+};
+
 type TabKey = "overview" | "plans" | "board" | "mine" | "links" | "history";
 
 const TABS: Array<{ key: TabKey; label: string }> = [
@@ -327,6 +371,14 @@ export default function GrowthExecutionPanel() {
 
   const [links, setLinks] = useState<LinksPayload | null>(null);
   const [linkTaskId, setLinkTaskId] = useState("");
+  // P4-M29 闭环：任务证据与效果复盘
+  const [taskEvidence, setTaskEvidence] = useState<TaskEvidence[]>([]);
+  const [effectReview, setEffectReview] = useState<EffectReview | null>(null);
+  const [evidenceLoading, setEvidenceLoading] = useState(false);
+  const [evidenceError, setEvidenceError] = useState("");
+  const [effectMessage, setEffectMessage] = useState("");
+  const [effectSubmitting, setEffectSubmitting] = useState(false);
+  const [effectWindowDays, setEffectWindowDays] = useState("7");
   const [historyPlan, setHistoryPlan] = useState<PlanRow | null>(null);
   const [historyTask, setHistoryTask] = useState<TaskRow | null>(null);
 
@@ -624,6 +676,10 @@ export default function GrowthExecutionPanel() {
 
   const openLinks = async (taskId: string) => {
     setMessage("");
+    setTaskEvidence([]);
+    setEffectReview(null);
+    setEvidenceError("");
+    setEffectMessage("");
     if (!taskId) {
       setLinks(null);
       return;
@@ -633,6 +689,50 @@ export default function GrowthExecutionPanel() {
       setLinks(data);
     } catch (err) {
       setMessage(`关联信息加载失败：${errorMessage(err)}`);
+    }
+    void loadTaskEvidence(taskId);
+  };
+
+  // P4-M29：读取任务绑定的实验证据快照与已有复盘结果（均由服务端校验品牌归属）
+  const loadTaskEvidence = async (taskId: string) => {
+    setEvidenceLoading(true);
+    setEvidenceError("");
+    try {
+      const [evidence, reviews] = await Promise.all([
+        apiFetch<{ items?: TaskEvidence[] }>(`${CLOSED_LOOP_API}/tasks/${taskId}/evidence`),
+        apiFetch<{ items?: EffectReview[] }>(`${CLOSED_LOOP_API}/effect-reviews?task_id=${taskId}`),
+      ]);
+      setTaskEvidence(Array.isArray(evidence?.items) ? evidence.items : []);
+      const items = Array.isArray(reviews?.items) ? reviews.items : [];
+      setEffectReview(items.length > 0 ? items[0] : null);
+    } catch (err) {
+      setEvidenceError(`实验证据加载失败：${errorMessage(err)}`);
+    } finally {
+      setEvidenceLoading(false);
+    }
+  };
+
+  // P4-M29：提交效果复盘。缺少数据时后端返回 unavailable/insufficient，前端只如实展示。
+  const submitEffectReview = async () => {
+    if (!linkTaskId || effectSubmitting) return;
+    const days = Number(effectWindowDays);
+    if (!Number.isFinite(days) || days < 1 || days > 90) {
+      setEffectMessage("观测窗口需为 1-90 天");
+      return;
+    }
+    setEffectSubmitting(true);
+    setEffectMessage("");
+    try {
+      const review = await apiFetch<EffectReview>(`${CLOSED_LOOP_API}/tasks/${linkTaskId}/effect-review`, {
+        method: "POST",
+        body: JSON.stringify({ window_days: days }),
+      });
+      setEffectReview(review);
+      setEffectMessage(`效果复盘已生成：${review.outcome_label}`);
+    } catch (err) {
+      setEffectMessage(`效果复盘失败：${errorMessage(err)}`);
+    } finally {
+      setEffectSubmitting(false);
     }
   };
 
@@ -765,7 +865,15 @@ export default function GrowthExecutionPanel() {
             <select
               className="input w-48"
               value={brandId}
-              onChange={(event) => setBrandId(event.target.value)}
+              onChange={(event) => {
+                // P4-M29：切换品牌必须清理上一品牌的关联与证据/复盘数据，避免串品牌展示
+                setBrandId(event.target.value);
+                setLinks(null);
+                setLinkTaskId("");
+                setTaskEvidence([]);
+                setEffectReview(null);
+                setEffectMessage("");
+              }}
               aria-label="选择品牌"
             >
               {brands.map((brand) => (
@@ -1431,6 +1539,91 @@ export default function GrowthExecutionPanel() {
                   </>
                 ) : (
                   <p className="text-xs text-slate-400">未关联决策</p>
+                )}
+              </div>
+
+              <div className="card space-y-2" data-testid="task-evidence-card">
+                <h2 className="text-sm font-semibold">实验证据与效果复盘</h2>
+                {evidenceError && (
+                  <ErrorState message={evidenceError} onRetry={() => void loadTaskEvidence(linkTaskId)} />
+                )}
+                {evidenceLoading && <LoadingState label="实验证据加载中…" />}
+                {!evidenceLoading && !evidenceError && taskEvidence.length === 0 && (
+                  <EmptyState
+                    label="该任务尚未绑定实验证据"
+                    hint="只有从实验决策创建的计划任务才能追溯实验快照"
+                  />
+                )}
+                {!evidenceLoading && taskEvidence.length > 0 && (
+                  <ul className="space-y-1 text-xs text-slate-600" data-testid="task-evidence-list">
+                    {taskEvidence.map((item) => (
+                      <li key={item.id} className="rounded border border-slate-100 p-2">
+                        实验 {item.experiment_id} · 快照 {item.result_snapshot_id} v{item.snapshot_version}
+                        {" · "}实验版本 v{item.experiment_version}
+                        <div className="text-slate-500">
+                          证据状态：{item.evidence_state === "sufficient" ? "充分" : "不足"}
+                          {" · "}复核结论：{item.review_decision || "—"}
+                          {" · "}关联人 {item.linked_by} · {formatDate(item.created_at)}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <label>
+                    观测窗口（天）
+                    <input
+                      className="input w-20 ml-1"
+                      aria-label="观测窗口天数"
+                      value={effectWindowDays}
+                      onChange={(event) => setEffectWindowDays(event.target.value)}
+                    />
+                  </label>
+                  <button
+                    className="btn-ghost"
+                    disabled={effectSubmitting || taskEvidence.length === 0}
+                    data-testid="effect-review-submit"
+                    onClick={() => void submitEffectReview()}
+                  >
+                    {effectSubmitting ? "复盘中…" : effectReview ? "重新复盘" : "生成效果复盘"}
+                  </button>
+                </div>
+                {effectMessage && (
+                  <p className="text-xs text-slate-600" data-testid="effect-review-message">{effectMessage}</p>
+                )}
+
+                {effectReview && (
+                  <div className="space-y-1 text-xs" data-testid="effect-review-panel">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className="rounded border border-slate-200 px-2 py-0.5"
+                        data-testid="effect-review-status"
+                      >{EFFECT_STATUS_LABELS[effectReview.status] || effectReview.status}</span>
+                      <span
+                        className="rounded border border-slate-200 px-2 py-0.5"
+                        data-testid="effect-review-outcome"
+                      >{effectReview.outcome_label}</span>
+                    </div>
+                    <p data-testid="effect-review-conclusion">{effectReview.conclusion}</p>
+                    <p className="text-slate-500">
+                      观测窗口：{formatDate(effectReview.observation_window_start)} →{" "}
+                      {formatDate(effectReview.observation_window_end)} · 数据来源：{effectReview.data_source}
+                    </p>
+                    <pre className="max-h-40 overflow-auto rounded bg-slate-50 p-2 text-[11px]">
+                      {JSON.stringify({ baseline: effectReview.baseline_metrics, observed: effectReview.observed_metrics, definitions: effectReview.metric_definitions }, null, 2)}
+                    </pre>
+                    <p className="text-[11px] text-slate-500" data-testid="effect-review-causality">
+                      {effectReview.causality_boundary}
+                    </p>
+                    {effectReview.limitations.length > 0 && (
+                      <ul className="list-disc pl-4 text-slate-500">
+                        {effectReview.limitations.map((item) => (
+                          <li key={item}>{item}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
                 )}
               </div>
 

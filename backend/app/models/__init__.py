@@ -148,6 +148,10 @@ from app.models.growth_experiment import (
     GrowthExperimentVariant,
     GrowthExperimentVersion,
 )
+from app.models.growth_experiment_effect import (
+    GrowthExecutionEffectReview,
+    GrowthExecutionEvidence,
+)
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -215,4 +219,6 @@ __all__ = [
     "GrowthExperimentAssignment", "GrowthExperimentEvent",
     "GrowthExperimentResultSnapshot", "GrowthExperimentReview",
     "GrowthExperimentHistory",
+    # P4-M29 实验结果采纳与增长执行闭环
+    "GrowthExecutionEvidence", "GrowthExecutionEffectReview",
 ]

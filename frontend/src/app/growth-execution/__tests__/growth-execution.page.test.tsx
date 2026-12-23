@@ -16,6 +16,10 @@ const state = vi.hoisted(() => ({
     { id: "brand-1", name: "测试品牌" },
     { id: "brand-2", name: "第二品牌" },
   ],
+  // P4-M29 闭环：任务证据与效果复盘
+  taskEvidence: [] as Array<Record<string, unknown>>,
+  effectReview: null as Record<string, unknown> | null,
+  effectReviewError: "",
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -30,7 +34,17 @@ vi.mock("@/lib/api", () => ({
       if (state.failOverview) throw new Error("500: 执行服务异常");
       return overviewPayload();
     }
-    if (/\/api\/v1\/growth-execution\/tasks\/task-1\/links/.test(url)) return linksPayload();
+    if (/\/api\/v1\/growth-execution\/tasks\/[^/?]+\/links/.test(url)) return linksPayload();
+    if (/\/api\/v1\/growth-experiment-effect\/tasks\/[^/]+\/evidence$/.test(url)) {
+      return { items: state.taskEvidence };
+    }
+    if (url.includes("/api/v1/growth-experiment-effect/effect-reviews")) {
+      return { items: state.effectReview ? [state.effectReview] : [] };
+    }
+    if (/\/api\/v1\/growth-experiment-effect\/tasks\/[^/]+\/effect-review$/.test(url)) {
+      if (state.effectReviewError) throw new Error(state.effectReviewError);
+      return state.effectReview;
+    }
     if (/\/api\/v1\/growth-execution\/tasks\/[^/?]+\/(claim|start|assign|block|resume|complete|cancel)/.test(url)) {
       return { ok: true };
     }
@@ -586,6 +600,18 @@ describe("P4-M16 增长执行工作台", () => {
     const brandSelect = screen.getByLabelText("选择品牌") as HTMLSelectElement;
     expect(brandSelect.value).toBe("brand-2");
   });
+  it("切换品牌后清理任务证据与效果复盘", async () => {
+    state.taskEvidence = [evidenceRow()];
+    state.effectReview = effectReviewRow();
+    await openLinksTab();
+    await waitFor(() => expect(screen.getByTestId("task-evidence-list")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("effect-review-submit"));
+    await waitFor(() => expect(screen.getByTestId("effect-review-panel")).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText("选择品牌"), { target: { value: "brand-2" } });
+    await waitFor(() => expect(screen.queryByTestId("task-evidence-list")).toBeNull());
+    expect(screen.queryByTestId("effect-review-panel")).toBeNull();
+  });
 });
 
 // 任务看板分组标题在空列时也需要渲染（避免静默丢失状态列）
@@ -601,5 +627,131 @@ describe("任务看板分组", () => {
     expect(screen.getByText(/^阻塞（/)).toBeTruthy();
     expect(screen.getByText(/^待审核（/)).toBeTruthy();
     expect(screen.getByText(/^已完成（/)).toBeTruthy();
+  });
+});
+
+// P4-M29：执行任务 → 实验快照证据 → 效果复盘
+function evidenceRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "evidence-1",
+    task_id: "task-1",
+    execution_plan_id: "plan-1",
+    growth_decision_id: "decision-1",
+    experiment_id: "exp-1",
+    result_snapshot_id: "result-1",
+    snapshot_version: 1,
+    experiment_version: 1,
+    evidence_state: "sufficient",
+    review_decision: "adopt",
+    linked_by: "user:1",
+    created_at: "2026-12-19T12:00:00Z",
+    ...overrides,
+  };
+}
+
+function effectReviewRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "review-1",
+    task_id: "task-1",
+    status: "computed",
+    outcome: "success",
+    outcome_label: "执行后指标提升",
+    baseline_metrics: { exposed_visitors: 950, converted_visitors: 120, conversion_rate: 0.1263 },
+    observed_metrics: { exposed_visitors: 800, converted_visitors: 140, conversion_rate: 0.175 },
+    metric_definitions: { conversion_rate: "转化访客 / 曝光访客" },
+    observation_window_start: "2026-12-19T12:00:00Z",
+    observation_window_end: "2026-12-26T12:00:00Z",
+    data_source: "growth_experiment_event",
+    causality_boundary: "观察窗口内的相关变化，不构成因果证明",
+    limitations: ["窗口内无对照组"],
+    conclusion: "执行后转化率高于执行前基线",
+    reviewed_by: "user:1",
+    created_at: "2026-12-26T12:00:00Z",
+    ...overrides,
+  };
+}
+
+async function openLinksTab() {
+  render(<GrowthExecutionPanel />);
+  await screen.findByText("执行计划总数");
+  // 进入「跨模块执行关联」并选中任务，触发真实的 links + 证据 + 复盘加载
+  fireEvent.click(screen.getByText("跨模块执行关联"));
+  fireEvent.change(await screen.findByLabelText("选择执行任务"), { target: { value: "task-1" } });
+  await screen.findByTestId("task-evidence-card");
+}
+
+describe("P4-M29 执行任务证据与效果复盘", () => {
+  it("加载任务证据使用真实闭环接口并展示实验快照来源", async () => {
+    state.taskEvidence = [evidenceRow()];
+    state.effectReview = null;
+    await openLinksTab();
+
+    await waitFor(() => expect(screen.getByTestId("task-evidence-list")).toBeTruthy());
+    expect(state.calls.some((call) => call.url === "/api/v1/growth-experiment-effect/tasks/task-1/evidence")).toBe(true);
+    const text = screen.getByTestId("task-evidence-list").textContent || "";
+    expect(text).toContain("result-1");
+    expect(text).toContain("exp-1");
+    expect(text).toContain("证据状态：充分");
+  });
+
+  it("无证据任务展示空状态且不展示复盘结果", async () => {
+    state.taskEvidence = [];
+    state.effectReview = null;
+    await openLinksTab();
+    await waitFor(() => expect(screen.getByTestId("task-evidence-card").textContent).toContain("尚未绑定实验证据"));
+    expect(screen.queryByTestId("effect-review-panel")).toBeNull();
+  });
+
+  it("提交复盘请求携带观测窗口并展示计算口径与因果边界", async () => {
+    state.taskEvidence = [evidenceRow()];
+    state.effectReview = effectReviewRow();
+    await openLinksTab();
+    await waitFor(() => expect(screen.getByTestId("task-evidence-list")).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText("观测窗口天数"), { target: { value: "14" } });
+    fireEvent.click(screen.getByTestId("effect-review-submit"));
+
+    await waitFor(() => expect(screen.getByTestId("effect-review-panel")).toBeTruthy());
+    const call = state.calls.find((item) => item.url === "/api/v1/growth-experiment-effect/tasks/task-1/effect-review");
+    expect(call?.method).toBe("POST");
+    expect(call?.body).toEqual({ window_days: 14 });
+    expect(screen.getByTestId("effect-review-causality").textContent).toContain("不构成因果证明");
+    expect(screen.getByTestId("effect-review-panel").textContent).toContain("growth_experiment_event");
+  });
+
+  it("数据不可用时如实展示不可用状态", async () => {
+    state.taskEvidence = [evidenceRow()];
+    state.effectReview = effectReviewRow({
+      status: "unavailable",
+      outcome: "evidence_insufficient",
+      outcome_label: "数据不可用",
+      observed_metrics: null,
+      conclusion: "观测窗口内没有曝光数据，无法计算效果",
+    });
+    await openLinksTab();
+    await waitFor(() => expect(screen.getByTestId("task-evidence-list")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("effect-review-submit"));
+    await waitFor(() => expect(screen.getByTestId("effect-review-status").textContent).toContain("数据不可用"));
+    expect(screen.getByTestId("effect-review-outcome").textContent).toContain("数据不可用");
+  });
+
+  it("复盘失败展示错误提示", async () => {
+    state.taskEvidence = [evidenceRow()];
+    state.effectReviewError = "任务尚未完成，不能复盘";
+    await openLinksTab();
+    await waitFor(() => expect(screen.getByTestId("task-evidence-list")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("effect-review-submit"));
+    await waitFor(() => expect(screen.getByTestId("effect-review-message").textContent).toContain("任务尚未完成"));
+  });
+
+  it("切换品牌清理上一品牌的任务证据与复盘数据", async () => {
+    state.taskEvidence = [evidenceRow()];
+    state.effectReview = effectReviewRow();
+    await openLinksTab();
+    await waitFor(() => expect(screen.getByTestId("effect-review-panel")).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText("选择品牌"), { target: { value: "brand-2" } });
+    await waitFor(() => expect(screen.queryByTestId("effect-review-panel")).toBeNull());
+    expect(screen.queryByTestId("task-evidence-list")).toBeNull();
   });
 });

@@ -608,6 +608,8 @@ def list_results(db: Session, auth: AuthContext, experiment_id: uuid.UUID) -> di
                 "conclusion": row.conclusion,
                 "recommendation": row.recommendation,
                 "review_decision": row.review_decision,
+                "decided_by": row.decided_by,
+                "decided_at": row.decided_at.isoformat() if row.decided_at else None,
                 "growth_decision_id": str(row.growth_decision_id) if row.growth_decision_id else None,
                 "created_at": row.created_at.isoformat() if row.created_at else None,
             }
@@ -681,10 +683,61 @@ def _generate_result_snapshot(
     return snapshot
 
 
+def _review_evidence_binding(
+    experiment: GrowthExperiment,
+    snapshot: GrowthExperimentResultSnapshot,
+    *,
+    decision: str,
+    actor: str,
+    decided_at: datetime,
+    note: str,
+    idempotency_key: str | None,
+) -> dict[str, Any]:
+    """P4-M29-1：复核决策与不可变快照之间的证据绑定。
+
+    只从快照（不可变）读取证据状态，不允许调用方传入或被后续实验数据改写。
+    """
+    analysis = snapshot.metric_results or {}
+    evidence = analysis.get("evidence") or {}
+    conversion = analysis.get("conversion_health") or {}
+    completeness = snapshot.data_completeness or {}
+    sufficient = bool(
+        evidence.get("sufficient") and completeness.get("evidence_sufficient", evidence.get("sufficient"))
+    )
+    return {
+        "experiment_id": str(experiment.id),
+        "experiment_version": experiment.current_version,
+        "result_snapshot_id": str(snapshot.id),
+        "result_version": snapshot.version,
+        "snapshot_status": snapshot.status,
+        "snapshot_created_at": snapshot.created_at.isoformat() if snapshot.created_at else None,
+        "conversion_state": conversion.get("state") or completeness.get("conversion_state"),
+        "evidence_sufficient": sufficient,
+        "evidence_winner": evidence.get("winner"),
+        "data_quality_status": (analysis.get("data_quality") or {}).get("status"),
+        "review_decision": decision,
+        "reviewed_by": actor,
+        "reviewed_at": decided_at.isoformat(),
+        "review_note": note,
+        "idempotency_key": idempotency_key,
+        "conclusion": snapshot.conclusion,
+        "recommendation": snapshot.recommendation,
+        "limitations": list(snapshot.limitations or []),
+        "metric_results": analysis,
+    }
+
+
 def review_experiment(
     db: Session, auth: AuthContext, experiment_id: uuid.UUID, payload: dict[str, Any]
 ) -> dict[str, Any]:
-    """人工复核结论；可选关联 GrowthDecision，绝不自动发布/投放/扣款。"""
+    """人工复核结论；可选关联 GrowthDecision，绝不自动发布/投放/扣款。
+
+    P4-M29-1 约束：
+    - 复核必须绑定一个真实存在、属于本实验与本品牌的结果快照；
+    - 决策证据全部来自不可变快照，后续实验数据变化不得改写历史依据；
+    - 同一快照 + 相同复核请求 + 相同幂等键重复提交时返回既有结果（幂等）；
+    - 不同幂等键或不同复核结论的重复提交被拒绝，避免同一快照产生多个互斥结论。
+    """
     experiment = _experiment_or_404(db, auth, experiment_id)
     if experiment.status != "completed":
         raise ExperimentError(code="EXPERIMENT_NOT_COMPLETED", message="只有已完成的实验才能进行结论复核", status_code=409)
@@ -692,19 +745,28 @@ def review_experiment(
     if decision not in REVIEW_DECISIONS:
         raise ExperimentError(code="INVALID_REVIEW_DECISION", message="复核决策必须为 adopt / reject / continue / inconclusive", status_code=422)
 
+    # 复核时重新校验快照归属：快照必须同时属于本实验与本品牌
     if payload.get("result_id") is not None:
         snapshot = db.scalar(
             select(GrowthExperimentResultSnapshot).where(
                 GrowthExperimentResultSnapshot.id == payload["result_id"],
-                GrowthExperimentResultSnapshot.experiment_id == experiment.id,
             )
         )
         if snapshot is None:
             raise ExperimentError(code="RESULT_NOT_FOUND", message="结果快照不存在或不属于该实验", status_code=404)
+        if snapshot.experiment_id != experiment.id:
+            raise ExperimentError(code="RESULT_NOT_FOUND", message="结果快照不存在或不属于该实验", status_code=404)
+        if snapshot.brand_id != experiment.brand_id:
+            raise ExperimentError(
+                code="CROSS_BRAND_SNAPSHOT", message="结果快照不属于当前品牌，禁止跨品牌复核", status_code=403
+            )
     else:
         snapshot = db.scalar(
             select(GrowthExperimentResultSnapshot)
-            .where(GrowthExperimentResultSnapshot.experiment_id == experiment.id)
+            .where(
+                GrowthExperimentResultSnapshot.experiment_id == experiment.id,
+                GrowthExperimentResultSnapshot.brand_id == experiment.brand_id,
+            )
             .order_by(GrowthExperimentResultSnapshot.version.desc())
         )
         if snapshot is None:
@@ -713,12 +775,58 @@ def review_experiment(
     actor = _actor(auth)
     note = (payload.get("note") or "").strip()
     create_decision_flag = bool(payload.get("create_growth_decision", True))
+    idempotency_key = (payload.get("idempotency_key") or "").strip() or None
+
+    # 幂等：同一快照的既有复核请求按“结论 + 是否建决策 + 幂等键”判定重复
+    existing = list(
+        db.scalars(
+            select(GrowthExperimentReview)
+            .where(
+                GrowthExperimentReview.experiment_id == experiment.id,
+                GrowthExperimentReview.result_id == snapshot.id,
+            )
+            .order_by(GrowthExperimentReview.created_at.asc())
+        ).all()
+    )
+    if existing:
+        first = existing[0]
+        if first.decision == decision and first.create_growth_decision == create_decision_flag:
+            first_key = (first.payload or {}).get("idempotency_key")
+            if idempotency_key is None or first_key in (None, idempotency_key):
+                url = (
+                    f"/growth-performance?decision_id={first.growth_decision_id}"
+                    if first.growth_decision_id
+                    else None
+                )
+                return {
+                    "id": str(first.id),
+                    "experiment_id": str(experiment.id),
+                    "result_id": str(snapshot.id),
+                    "decision": first.decision,
+                    "status": experiment.status,
+                    "growth_decision_id": str(first.growth_decision_id) if first.growth_decision_id else None,
+                    "growth_decision_url": url,
+                    "created_at": first.created_at.isoformat() if first.created_at else None,
+                    "idempotent": True,
+                }
+        raise ExperimentError(
+            code="REVIEW_ALREADY_DECIDED",
+            message=f"该结果快照已复核为「{first.decision}」，同一快照不允许重复提交不同复核结论",
+            status_code=409,
+        )
+
+    decided_at = _now()
+    binding = _review_evidence_binding(
+        experiment, snapshot, decision=decision, actor=actor,
+        decided_at=decided_at, note=note, idempotency_key=idempotency_key,
+    )
     growth_decision_id = None
     decision_type = REVIEW_DECISION_TYPES.get(decision, "investigate_data")
 
     if create_decision_flag:
-        analysis = snapshot.metric_results or {}
-        evidence = analysis.get("evidence") or {}
+        evidence_payload = dict(binding)
+        evidence_payload.pop("metric_results", None)
+        evidence_payload["metric_results"] = binding["metric_results"]
         decision_row = growth_performance_service.create_decision(
             db,
             auth,
@@ -730,23 +838,16 @@ def review_experiment(
                 "target_label": experiment.name,
                 "recommendation": f"实验「{experiment.name}」结论：{snapshot.conclusion}；建议：{snapshot.recommendation}",
                 "priority": "medium",
-                "confidence": "sufficient" if evidence.get("sufficient") else "insufficient",
-                "evidence_snapshot": {
-                    "experiment_id": str(experiment.id),
-                    "result_version": snapshot.version,
-                    "conclusion": snapshot.conclusion,
-                    "recommendation": snapshot.recommendation,
-                    "review_decision": decision,
-                    "metric_results": analysis,
-                },
+                "confidence": "sufficient" if binding["evidence_sufficient"] else "insufficient",
+                "evidence_snapshot": evidence_payload,
                 "reasoning": note or f"人工复核决策：{decision}",
                 "proposed_budget_change": None,
                 "proposed_budget_currency": None,
             },
+            commit=False,
         )
         growth_decision_id = decision_row.get("id")
 
-    now = _now()
     review = GrowthExperimentReview(
         experiment_id=experiment.id,
         brand_id=experiment.brand_id,
@@ -759,6 +860,8 @@ def review_experiment(
         payload={
             "result_version": snapshot.version,
             "growth_decision_id": str(growth_decision_id) if growth_decision_id else None,
+            "idempotency_key": idempotency_key,
+            "evidence_binding": {k: v for k, v in binding.items() if k != "metric_results"},
         },
     )
     db.add(review)
@@ -766,7 +869,7 @@ def review_experiment(
     snapshot.review_decision = decision
     snapshot.decided_by = actor
     snapshot.decision_note = note
-    snapshot.decided_at = now
+    snapshot.decided_at = decided_at
     if growth_decision_id is not None:
         snapshot.growth_decision_id = growth_decision_id
 
@@ -776,7 +879,10 @@ def review_experiment(
         note=f"人工复核：{decision}",
         payload={
             "result_version": snapshot.version,
+            "result_snapshot_id": str(snapshot.id),
             "growth_decision_id": str(growth_decision_id) if growth_decision_id else None,
+            "evidence_sufficient": binding["evidence_sufficient"],
+            "idempotency_key": idempotency_key,
         },
     )
     db.flush()
@@ -790,6 +896,9 @@ def review_experiment(
         "growth_decision_id": str(growth_decision_id) if growth_decision_id else None,
         "growth_decision_url": url,
         "created_at": review.created_at.isoformat() if review.created_at else None,
+        "idempotent": False,
+        "evidence_sufficient": binding["evidence_sufficient"],
+        "conversion_state": binding["conversion_state"],
     }
 
 

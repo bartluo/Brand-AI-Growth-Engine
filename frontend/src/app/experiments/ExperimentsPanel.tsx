@@ -7,6 +7,8 @@ import { useBrands } from "@/components/use-brands";
 import { EmptyState, ErrorState, LoadingState, MetricCard } from "@/components/states";
 
 const API = "/api/v1/experiments";
+// P4-M29：实验决策 → 执行计划闭环接口
+const CLOSED_LOOP_API = "/api/v1/growth-experiment-effect";
 
 type Variant = {
   id: string;
@@ -86,6 +88,10 @@ type ResultSnapshot = {
   limitations?: string[];
   conclusion?: string | null;
   recommendation?: string | null;
+  review_decision?: string | null;
+  decided_by?: string | null;
+  decided_at?: string | null;
+  growth_decision_id?: string | null;
   created_at: string;
 };
 
@@ -106,6 +112,54 @@ type ReviewResponse = {
   growth_decision_id?: string | null;
   decision_id?: string | null;
   growth_decision_url?: string | null;
+  idempotent?: boolean;
+};
+
+// P4-M29 闭环：决策可创建性评估
+type DecisionCandidate = {
+  id: string;
+  decision_type: string;
+  decision_status: string;
+  target_label: string;
+  recommendation: string;
+  confidence: string;
+  priority: string;
+  experiment_id?: string | null;
+  result_snapshot_id?: string | null;
+  review_decision?: string | null;
+  evidence_sufficient?: boolean | null;
+  conversion_state?: string | null;
+  created_at?: string | null;
+};
+
+type Eligibility = {
+  decision_id: string;
+  decision_status: string;
+  experiment_id: string;
+  result_snapshot_id: string;
+  result_version: number;
+  experiment_version: number;
+  review_decision: string;
+  evidence_state: "sufficient" | "insufficient";
+  conversion_state?: string | null;
+  eligibility: "eligible" | "observe" | "investigate" | "not_adopted" | "evidence_insufficient";
+  eligibility_label: string;
+  can_create_plan: boolean;
+  reasons: string[];
+};
+
+const ELIGIBILITY_TONE: Record<string, string> = {
+  eligible: "bg-green-50 text-green-700 border-green-200",
+  observe: "bg-amber-50 text-amber-700 border-amber-200",
+  investigate: "bg-amber-50 text-amber-700 border-amber-200",
+  not_adopted: "bg-gray-100 text-gray-700 border-gray-200",
+  evidence_insufficient: "bg-red-50 text-red-700 border-red-200",
+};
+
+const CONVERSION_STATE_LABELS: Record<string, string> = {
+  observed: "已观测转化",
+  unverified: "转化采集未验证",
+  no_exposure: "无有效曝光",
 };
 
 type StatusFilter = "" | "draft" | "scheduled" | "running" | "paused" | "completed" | "cancelled";
@@ -212,6 +266,23 @@ export default function ExperimentsPanel() {
   const [resultsError, setResultsError] = useState("");
   const [validation, setValidation] = useState<string>("");
 
+  // P4-M29 闭环：该品牌来自实验复核的增长决策 + 可创建性评估
+  const [candidates, setCandidates] = useState<DecisionCandidate[]>([]);
+  const [candidatesLoading, setCandidatesLoading] = useState(false);
+  const [candidatesError, setCandidatesError] = useState("");
+  const [eligibilities, setEligibilities] = useState<Record<string, Eligibility>>({});
+  const [planSubmittingId, setPlanSubmittingId] = useState<string | null>(null);
+  const [planMessage, setPlanMessage] = useState("");
+  const [planFormDecisionId, setPlanFormDecisionId] = useState<string | null>(null);
+  const [planForm, setPlanForm] = useState({
+    plan_name: "",
+    objective: "",
+    execution_scope: "content",
+    priority: "high",
+    expected_result: "",
+    verification_metrics: "conversion_rate",
+  });
+
   const [showCreate, setShowCreate] = useState(false);
   const [createForm, setCreateForm] = useState(EMPTY_CREATE_FORM);
   const [editing, setEditing] = useState(false);
@@ -230,6 +301,49 @@ export default function ExperimentsPanel() {
     }
     setMessageState(errorMessage(error));
   }, []);
+
+  // P4-M29：加载该品牌来自实验复核的决策，并逐条获取服务端可创建性评估。
+  // 切换品牌时先清空旧数据，避免展示上一品牌残留。
+  const loadClosedLoop = useCallback(async (targetBrandId: string | null) => {
+    setCandidates([]);
+    setEligibilities({});
+    setPlanFormDecisionId(null);
+    if (!targetBrandId) return;
+    setCandidatesLoading(true);
+    setCandidatesError("");
+    try {
+      const data = await apiFetch<{ items?: DecisionCandidate[] }>(
+        `${CLOSED_LOOP_API}/candidates?brand_id=${encodeURIComponent(targetBrandId)}`,
+      );
+      const items = Array.isArray(data?.items) ? data.items : [];
+      setCandidates(items);
+      const evaluated = await Promise.all(
+        items.map(async (item) => {
+          try {
+            const eligibility = await apiFetch<Eligibility>(
+              `${CLOSED_LOOP_API}/decisions/${encodeURIComponent(item.id)}/eligibility`,
+            );
+            return [item.id, eligibility] as const;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const map: Record<string, Eligibility> = {};
+      for (const entry of evaluated) {
+        if (entry) map[entry[0]] = entry[1];
+      }
+      setEligibilities(map);
+    } catch (error) {
+      handleApiError(error, setCandidatesError);
+    } finally {
+      setCandidatesLoading(false);
+    }
+  }, [handleApiError]);
+
+  useEffect(() => {
+    void loadClosedLoop(brandId ?? null);
+  }, [brandId, loadClosedLoop]);
 
   const loadExperiments = useCallback(async () => {
     setLoading(true);
@@ -462,6 +576,61 @@ export default function ExperimentsPanel() {
     }
   }, [canWrite, handleApiError, loadDetail, reviewForm, selectedId]);
 
+  // P4-M29：从已批准 + 已采纳 + 证据充分的实验决策创建待审批执行计划。
+  // 前端只负责展示服务端可创建性评估；是否允许创建、是否绕过审批一律由后端决定。
+  const submitPlanFromDecision = useCallback(async () => {
+    if (!planFormDecisionId || !canWrite || planSubmittingId) return;
+    const eligibility = eligibilities[planFormDecisionId];
+    if (!eligibility?.can_create_plan) return;
+    if (!planForm.plan_name.trim() || !planForm.objective.trim() || !planForm.execution_scope.trim()) {
+      setPlanMessage("计划名称、目标与执行范围均为必填");
+      return;
+    }
+    setPlanSubmittingId(planFormDecisionId);
+    setPlanMessage("");
+    try {
+      const metrics = planForm.verification_metrics
+        .split(",")
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0);
+      const response = await apiFetch<{ plan?: { id: string; plan_name: string; status: string } }>(
+        `${CLOSED_LOOP_API}/decisions/${encodeURIComponent(planFormDecisionId)}/plan`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            plan_name: planForm.plan_name.trim(),
+            objective: planForm.objective.trim(),
+            execution_scope: planForm.execution_scope,
+            priority: planForm.priority,
+            expected_result: planForm.expected_result.trim(),
+            verification_metrics: metrics,
+          }),
+        },
+      );
+      const plan = response?.plan;
+      setPlanMessage(
+        plan
+          ? `已创建待审批执行计划：${plan.plan_name}（状态：${plan.status}）`
+          : "已创建待审批执行计划",
+      );
+      setPlanFormDecisionId(null);
+      await loadClosedLoop(brandId ?? null);
+    } catch (error) {
+      handleApiError(error, setPlanMessage);
+    } finally {
+      setPlanSubmittingId(null);
+    }
+  }, [
+    brandId,
+    canWrite,
+    eligibilities,
+    handleApiError,
+    loadClosedLoop,
+    planForm,
+    planFormDecisionId,
+    planSubmittingId,
+  ]);
+
   // 详情优先：列表行不含变体/版本等细节，选择详情而非列表行，避免变体表与分配表单拿不到数据
   const activeExperiment = detail ?? experiments.find((item) => item.id === selectedId);
   const decisionId = reviewResult?.growth_decision_id || reviewResult?.decision_id;
@@ -621,6 +790,159 @@ export default function ExperimentsPanel() {
           </table>
         </div>
       )}
+
+              <div className="bg-white border rounded p-4 space-y-3" data-testid="closed-loop-section">
+                <h3 className="font-semibold">决策与执行闭环</h3>
+                <p className="text-xs text-gray-500">
+                  实验快照 → 人工复核 → 增长决策 → 待审批执行计划 → 执行任务 → 效果复盘。
+                  统计显著不等于业务决策；unverified / no_exposure / 证据不足的结果不得创建胜出型执行计划。
+                </p>
+                {candidatesError && (
+                  <ErrorState
+                    message={`决策候选加载失败：${candidatesError}`}
+                    onRetry={() => void loadClosedLoop(brandId ?? null)}
+                  />
+                )}
+                {candidatesLoading && (
+                  <div data-testid="closed-loop-loading">
+                    <LoadingState label="正在加载决策候选…" />
+                  </div>
+                )}
+                {!candidatesLoading && !candidatesError && candidates.length === 0 && (
+                  <div data-testid="closed-loop-empty">
+                    <EmptyState
+                      label="暂无来自实验复核的增长决策"
+                      hint="在下方完成实验复核并创建增长决策后，这里会显示可进入执行闭环的决策。"
+                    />
+                  </div>
+                )}
+                {!candidatesLoading && candidates.length > 0 && (
+                  <div className="space-y-2" data-testid="closed-loop-list">
+                    {candidates.map((item) => {
+                      const eligibility = eligibilities[item.id];
+                      const tone = eligibility
+                        ? ELIGIBILITY_TONE[eligibility.eligibility] || "bg-gray-100 text-gray-700 border-gray-200"
+                        : "bg-gray-100 text-gray-700 border-gray-200";
+                      return (
+                        <div
+                          key={item.id}
+                          className="border rounded p-3 text-sm space-y-1"
+                          data-testid={`closed-loop-row-${item.id}`}
+                        >
+                          <div className="flex flex-wrap items-center gap-2 justify-between">
+                            <div className="font-medium" data-testid={`closed-loop-label-${item.id}`}>
+                              {item.target_label || "—"}
+                            </div>
+                            <span
+                              className={`px-2 py-1 rounded border text-xs ${tone}`}
+                              data-testid={`closed-loop-eligibility-${item.id}`}
+                            >
+                              {eligibility?.eligibility_label || "评估中"}
+                            </span>
+                          </div>
+                          <div className="text-gray-600" data-testid={`closed-loop-decision-${item.id}`}>
+                            决策类型：{item.decision_type} · 状态：{item.decision_status} · 置信度：{item.confidence}
+                            {" · "}转化采集状态：
+                            {CONVERSION_STATE_LABELS[item.conversion_state || ""] || item.conversion_state || "—"}
+                          </div>
+                          <div className="text-xs text-gray-500">
+                            复核结论：{item.review_decision || "—"}
+                            {item.evidence_sufficient === false ? " · 证据不足" : ""}
+                          </div>
+                          {eligibility && eligibility.reasons.length > 0 && (
+                            <ul className="text-xs text-gray-600 list-disc ml-5" data-testid={`closed-loop-reasons-${item.id}`}>
+                              {eligibility.reasons.map((reason) => (
+                                <li key={reason}>{reason}</li>
+                              ))}
+                            </ul>
+                          )}
+                          {!eligibility?.can_create_plan && (
+                            <div className="text-xs text-red-600" data-testid={`closed-loop-blocked-${item.id}`}>
+                              {item.decision_status !== "approved"
+                                ? "审批待处理：决策尚未批准，暂不能创建执行计划"
+                                : "当前结论不允许创建执行计划"}
+                            </div>
+                          )}
+                          <div className="flex flex-wrap gap-2 items-center">
+                            <a
+                              className="text-blue-700 underline text-xs"
+                              href={`/growth-performance?decision_id=${encodeURIComponent(item.id)}`}
+                              data-testid={`closed-loop-open-${item.id}`}
+                            >查看增长决策</a>
+                            {eligibility?.can_create_plan && canWrite && (
+                              <button
+                                type="button"
+                                className="border rounded px-2 py-1 text-xs"
+                                disabled={planSubmittingId !== null}
+                                data-testid={`closed-loop-plan-toggle-${item.id}`}
+                                onClick={() => {
+                                  setPlanMessage("");
+                                  setPlanFormDecisionId(item.id);
+                                  setPlanForm((prev) => ({
+                                    ...prev,
+                                    plan_name: `执行：${item.target_label || "实验结论"}`,
+                                    objective: item.recommendation || "把实验结论转化为执行任务",
+                                  }));
+                                }}
+                              >创建待审批执行计划</button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {planMessage && (
+                  <div className="bg-blue-50 text-blue-700 p-3 rounded text-sm" data-testid="closed-loop-message">
+                    {planMessage}
+                  </div>
+                )}
+                {planFormDecisionId && canWrite && (
+                  <form
+                    className="border rounded p-3 space-y-2"
+                    data-testid="closed-loop-plan-form"
+                    onSubmit={(event) => { event.preventDefault(); void submitPlanFromDecision(); }}
+                  >
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      <label className="text-sm">计划名称
+                        <input aria-label="计划名称" className="border rounded w-full p-2 mt-1" value={planForm.plan_name} onChange={(e) => setPlanForm({ ...planForm, plan_name: e.target.value })} />
+                      </label>
+                      <label className="text-sm">执行范围
+                        <select aria-label="执行范围" className="border rounded w-full p-2 mt-1" value={planForm.execution_scope} onChange={(e) => setPlanForm({ ...planForm, execution_scope: e.target.value })}>
+                          <option value="content">内容</option>
+                          <option value="seo">SEO</option>
+                          <option value="campaign">活动</option>
+                          <option value="distribution">分发</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label className="text-sm block">目标
+                      <textarea aria-label="计划目标" className="border rounded w-full p-2 mt-1" value={planForm.objective} onChange={(e) => setPlanForm({ ...planForm, objective: e.target.value })} />
+                    </label>
+                    <label className="text-sm block">预期结果
+                      <textarea aria-label="预期结果" className="border rounded w-full p-2 mt-1" value={planForm.expected_result} onChange={(e) => setPlanForm({ ...planForm, expected_result: e.target.value })} />
+                    </label>
+                    <label className="text-sm block">验证指标（逗号分隔）
+                      <input aria-label="验证指标" className="border rounded w-full p-2 mt-1" value={planForm.verification_metrics} onChange={(e) => setPlanForm({ ...planForm, verification_metrics: e.target.value })} />
+                    </label>
+                    <div className="flex gap-2">
+                      <button
+                        type="submit"
+                        className="bg-blue-600 text-white px-3 py-2 rounded text-sm disabled:opacity-50"
+                        disabled={planSubmittingId !== null}
+                        data-testid="closed-loop-plan-submit"
+                      >{planSubmittingId ? "提交中…" : "创建待审批计划"}</button>
+                      <button
+                        type="button"
+                        className="border rounded px-3 py-2 text-sm"
+                        data-testid="closed-loop-plan-cancel"
+                        onClick={() => setPlanFormDecisionId(null)}
+                      >取消</button>
+                    </div>
+                  </form>
+                )}
+              </div>
+
 
       {selectedId && (
         <div className="space-y-4" data-testid="experiment-detail">

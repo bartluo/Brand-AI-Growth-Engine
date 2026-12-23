@@ -9,6 +9,8 @@ import ExperimentsPanel from "../ExperimentsPanel";
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
 const API = "/api/v1/experiments";
+// P4-M29 闭环接口
+const LOOP_API = "/api/v1/growth-experiment-effect";
 
 type Call = { url: string; method: string; body?: Record<string, unknown> };
 type Row = Record<string, unknown>;
@@ -32,7 +34,25 @@ const state = vi.hoisted(() => ({
   created: null as Row | null,
   updated: null as Row | null,
   assignResult: null as Row | null,
+  // P4-M29 闭环
+  loopCandidates: [] as Row[],
+  loopEligibility: {} as Record<string, Row>,
+  loopCandidatesError: "",
+  loopPlan: { plan: { id: "plan-1", plan_name: "执行：实验组 B", status: "pending_approval" } } as Row,
+  // 当前品牌，用于验证切换品牌时清理闭环旧数据
+  brandId: "brand-1",
 }));
+
+// 品牌来源与真实 useBrands 同构（数据仍来自 /api/v1/brands），只暴露可切换的当前品牌。
+vi.mock("@/components/use-brands", async () => {
+  const React = await import("react");
+  return {
+    useBrands: () => {
+      const [brandId, setBrandId] = React.useState(state.brandId);
+      return { brands: [], brandId, setBrandId, loading: false, error: "", reload: () => {} };
+    },
+  };
+});
 
 vi.mock("@/lib/api", () => ({
   apiFetch: vi.fn(async (url: string, options?: { method?: string; body?: string }) => {
@@ -41,13 +61,34 @@ vi.mock("@/lib/api", () => ({
     state.calls.push({ url, method, body });
 
     if (url.startsWith("/api/v1/brands")) {
-      return { items: [{ id: "brand-1", name: "测试品牌" }], total: 1 };
+      return {
+        items: [
+          { id: "brand-1", name: "测试品牌" },
+          { id: "brand-2", name: "第二品牌" },
+        ],
+        total: 2,
+      };
     }
     if (url.startsWith(`${API}?`)) {
       if (state.listForbidden) throw Object.assign(new Error("无访问权限"), { status: 403 });
       if (state.listError) throw new Error(state.listError);
       return { items: state.list, total: state.list.length, page: 1, page_size: 20 };
     }
+    if (url.startsWith(`${LOOP_API}/candidates`)) {
+      if (state.loopCandidatesError) throw new Error(state.loopCandidatesError);
+      // 第二个品牌返回独立的空候选，用于验证切换品牌后旧决策被清理
+      if (url.includes("brand_id=brand-2")) return { items: [], total: 0 };
+      return { items: state.loopCandidates, total: state.loopCandidates.length };
+    }
+    const eligibilityMatch = url.match(/^\/api\/v1\/growth-experiment-effect\/decisions\/([^/]+)\/eligibility$/);
+    if (eligibilityMatch) {
+      const id = eligibilityMatch[1];
+      const row = state.loopEligibility[id];
+      if (!row) throw Object.assign(new Error("not found"), { status: 404 });
+      return row;
+    }
+    const planMatch = url.match(/^\/api\/v1\/growth-experiment-effect\/decisions\/([^/]+)\/plan$/);
+    if (planMatch && method === "POST") return state.loopPlan;
     if (url === API && method === "POST") {
       state.created = body || null;
       return { ...(body || {}), id: "exp-new", status: "draft" };
@@ -201,6 +242,11 @@ beforeEach(() => {
   };
   state.created = null;
   state.updated = null;
+  state.loopCandidates = [];
+  state.loopEligibility = {};
+  state.loopCandidatesError = "";
+  state.loopPlan = { plan: { id: "plan-1", plan_name: "执行：实验组 B", status: "pending_approval" } };
+  state.brandId = "brand-1";
   localStorage.clear();
   loginAs("super_admin");
 });
@@ -564,5 +610,197 @@ describe("P4-M28 /experiments 增长实验工作台", () => {
     expect(treatmentRow.textContent).toContain("未采集");
     expect(treatmentRow.textContent).not.toContain("0.0%");
     expect(comparison).toBeTruthy();
+  });
+});
+
+// P4-M29：实验结果 → 人工复核 → 增长决策 → 待审批执行计划
+function candidateRow(overrides: Row = {}): Row {
+  return {
+    id: "decision-1",
+    decision_type: "experiment_adopt",
+    decision_status: "approved",
+    target_label: "首页推荐位实验 · 实验组 B",
+    recommendation: "采纳实验组 B 的排序策略",
+    confidence: "high",
+    priority: "high",
+    experiment_id: "exp-1",
+    result_snapshot_id: "result-1",
+    review_decision: "adopt",
+    evidence_sufficient: true,
+    conversion_state: "observed",
+    created_at: "2026-12-19T12:00:00Z",
+    ...overrides,
+  };
+}
+
+function eligibilityRow(overrides: Row = {}): Row {
+  return {
+    decision_id: "decision-1",
+    decision_status: "approved",
+    experiment_id: "exp-1",
+    result_snapshot_id: "result-1",
+    result_version: 1,
+    experiment_version: 1,
+    review_decision: "adopt",
+    evidence_state: "sufficient",
+    conversion_state: "observed",
+    eligibility: "eligible",
+    eligibility_label: "可创建待审批执行计划",
+    can_create_plan: true,
+    reasons: [],
+    ...overrides,
+  };
+}
+
+describe("P4-M29 /experiments 决策与执行闭环", () => {
+  it("25. 闭环候选来自真实接口，并展示服务端可创建性评估", async () => {
+    state.loopCandidates = [candidateRow()];
+    state.loopEligibility = { "decision-1": eligibilityRow() };
+    render(<ExperimentsPanel />);
+    await waitForList();
+    await waitFor(() => expect(screen.getByTestId("closed-loop-row-decision-1")).toBeTruthy());
+
+    const listCall = state.calls.find((call) => call.url.startsWith(`${LOOP_API}/candidates`));
+    expect(listCall?.method).toBe("GET");
+    expect(listCall?.url).toContain("brand_id=brand-1");
+    expect(state.calls.some((call) => call.url === `${LOOP_API}/decisions/decision-1/eligibility`)).toBe(true);
+
+    expect(screen.getByTestId("closed-loop-eligibility-decision-1").textContent).toContain("可创建待审批执行计划");
+    expect(screen.getByTestId("closed-loop-decision-decision-1").textContent).toContain("已观测转化");
+  });
+
+  it("26. 未批准决策展示审批待处理且不提供创建计划入口", async () => {
+    state.loopCandidates = [candidateRow({ decision_status: "draft" })];
+    state.loopEligibility = {
+      "decision-1": eligibilityRow({
+        decision_status: "draft",
+        eligibility: "observe",
+        eligibility_label: "待审批",
+        can_create_plan: false,
+        reasons: ["决策尚未批准"],
+      }),
+    };
+    render(<ExperimentsPanel />);
+    await waitForList();
+    await waitFor(() => expect(screen.getByTestId("closed-loop-row-decision-1")).toBeTruthy());
+
+    expect(screen.getByTestId("closed-loop-blocked-decision-1").textContent).toContain("审批待处理");
+    expect(screen.queryByTestId("closed-loop-plan-toggle-decision-1")).toBeNull();
+  });
+
+  it("27. 证据不足决策不展示创建计划按钮", async () => {
+    state.loopCandidates = [candidateRow({ conversion_state: "unverified", evidence_sufficient: false })];
+    state.loopEligibility = {
+      "decision-1": eligibilityRow({
+        eligibility: "evidence_insufficient",
+        eligibility_label: "证据不足，不可创建执行计划",
+        evidence_state: "insufficient",
+        can_create_plan: false,
+        reasons: ["转化采集未验证"],
+      }),
+    };
+    render(<ExperimentsPanel />);
+    await waitForList();
+    await waitFor(() => expect(screen.getByTestId("closed-loop-row-decision-1")).toBeTruthy());
+
+    expect(screen.getByTestId("closed-loop-eligibility-decision-1").textContent).toContain("证据不足");
+    expect(screen.getByTestId("closed-loop-reasons-decision-1").textContent).toContain("转化采集未验证");
+    expect(screen.queryByTestId("closed-loop-plan-toggle-decision-1")).toBeNull();
+  });
+
+  it("28. 从可采纳决策创建待审批执行计划并提交完整计划要素", async () => {
+    state.loopCandidates = [candidateRow()];
+    state.loopEligibility = { "decision-1": eligibilityRow() };
+    render(<ExperimentsPanel />);
+    await waitForList();
+    await waitFor(() => expect(screen.getByTestId("closed-loop-plan-toggle-decision-1")).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId("closed-loop-plan-toggle-decision-1"));
+    const form = await waitFor(() => screen.getByTestId("closed-loop-plan-form"));
+    fireEvent.change(within(form).getByLabelText("执行范围"), { target: { value: "content" } });
+    fireEvent.change(within(form).getByLabelText("验证指标"), { target: { value: "conversion_rate, bounce_rate" } });
+    fireEvent.click(within(form).getByTestId("closed-loop-plan-submit"));
+
+    await waitFor(() => {
+      expect(state.calls.some((call) => call.url === `${LOOP_API}/decisions/decision-1/plan` && call.method === "POST")).toBe(true);
+    });
+    const call = state.calls.find((item) => item.url === `${LOOP_API}/decisions/decision-1/plan`);
+    expect(call?.body?.plan_name).toBeTruthy();
+    expect(call?.body?.objective).toBeTruthy();
+    expect(call?.body?.execution_scope).toBe("content");
+    expect(call?.body?.verification_metrics).toEqual(["conversion_rate", "bounce_rate"]);
+    // 前端不得自行指定决策或品牌等授权资源
+    expect(call?.body).not.toHaveProperty("decision_id");
+    expect(call?.body).not.toHaveProperty("brand_id");
+
+    await waitFor(() => expect(screen.getByTestId("closed-loop-message").textContent).toContain("待审批执行计划"));
+  });
+
+  it("29. 重复点击创建计划不产生重复请求", async () => {
+    state.loopCandidates = [candidateRow()];
+    state.loopEligibility = { "decision-1": eligibilityRow() };
+    render(<ExperimentsPanel />);
+    await waitForList();
+    await waitFor(() => expect(screen.getByTestId("closed-loop-plan-toggle-decision-1")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("closed-loop-plan-toggle-decision-1"));
+    const form = await waitFor(() => screen.getByTestId("closed-loop-plan-form"));
+    const submit = within(form).getByTestId("closed-loop-plan-submit");
+    fireEvent.click(submit);
+    fireEvent.click(submit);
+    fireEvent.submit(form);
+
+    await waitFor(() => expect(screen.getByTestId("closed-loop-message")).toBeTruthy());
+    const planCalls = state.calls.filter((call) => call.url === `${LOOP_API}/decisions/decision-1/plan`);
+    expect(planCalls.length).toBe(1);
+  });
+
+  it("30. 候选加载失败展示错误提示并可重试", async () => {
+    state.loopCandidatesError = "候选服务暂不可用";
+    render(<ExperimentsPanel />);
+    await waitForList();
+    await waitFor(() => expect(screen.getByTestId("closed-loop-section").textContent).toContain("候选服务暂不可用"));
+
+    state.loopCandidatesError = "";
+    state.loopCandidates = [candidateRow()];
+    state.loopEligibility = { "decision-1": eligibilityRow() };
+    const retry = within(screen.getByTestId("closed-loop-section")).getAllByRole("button").find((item) => item.textContent?.includes("重试"));
+    expect(retry).toBeTruthy();
+    fireEvent.click(retry as HTMLElement);
+    await waitFor(() => expect(screen.getByTestId("closed-loop-row-decision-1")).toBeTruthy());
+  });
+
+  it("31. 无决策时展示空状态", async () => {
+    render(<ExperimentsPanel />);
+    await waitForList();
+    await waitFor(() => expect(screen.getByTestId("closed-loop-empty")).toBeTruthy());
+  });
+
+  it("32. 只读角色不展示创建计划入口", async () => {
+    loginAs("viewer");
+    state.loopCandidates = [candidateRow()];
+    state.loopEligibility = { "decision-1": eligibilityRow() };
+    render(<ExperimentsPanel />);
+    await waitForList();
+    await waitFor(() => expect(screen.getByTestId("closed-loop-row-decision-1")).toBeTruthy());
+    expect(screen.queryByTestId("closed-loop-plan-toggle-decision-1")).toBeNull();
+  });
+
+  it("33. 切换品牌后清理上一品牌的决策候选与计划表单", async () => {
+    state.loopCandidates = [candidateRow()];
+    state.loopEligibility = { "decision-1": eligibilityRow() };
+    const view = render(<ExperimentsPanel />);
+    await waitForList();
+    await waitFor(() => expect(screen.getByTestId("closed-loop-row-decision-1")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("closed-loop-plan-toggle-decision-1"));
+    await waitFor(() => expect(screen.getByTestId("closed-loop-plan-form")).toBeTruthy());
+
+    // 切换到第二个品牌：候选接口返回空，且旧决策/表单必须立刻消失
+    state.brandId = "brand-2";
+    view.rerender(<ExperimentsPanel key="brand-2" />);
+    await waitFor(() => expect(screen.queryByTestId("closed-loop-row-decision-1")).toBeNull());
+    await waitFor(() => expect(screen.getByTestId("closed-loop-empty")).toBeTruthy());
+    expect(screen.queryByTestId("closed-loop-plan-form")).toBeNull();
+    expect(state.calls.some((call) => call.url.includes(`${LOOP_API}/candidates`) && call.url.includes("brand_id=brand-2"))).toBe(true);
+    state.brandId = "brand-1";
   });
 });

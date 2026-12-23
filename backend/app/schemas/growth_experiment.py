@@ -117,6 +117,8 @@ class ReviewRequest(BaseModel):
     note: str = Field(default="", max_length=5000)
     result_id: uuid.UUID | None = None
     create_growth_decision: bool = True
+    # P4-M29-1：同一快照的重复复核请求幂等键（可选；缺省时按结论判定重复）
+    idempotency_key: str | None = Field(default=None, max_length=120)
 
 
 class PrivacyDeleteVisitor(BaseModel):

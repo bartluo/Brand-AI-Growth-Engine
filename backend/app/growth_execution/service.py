@@ -693,6 +693,12 @@ def _owner_condition(auth: AuthContext, owner: str, column: Any) -> Any:
 
 
 def create_plan(db: Session, auth: AuthContext, payload: dict[str, Any]) -> dict[str, Any]:
+    """从已批准决策创建执行计划（draft，仍需 submit 走审批）。
+
+    P4-M29：允许调用方通过 `_commit=False` 复用本函数，以便在同一事务内
+    追加实验闭环的关联历史；默认行为与 M16 完全一致。
+    """
+    commit = bool(payload.pop("_commit", True))
     brand_id = resolve_brand(db, auth, payload["brand_id"])
     decision = _decision_or_404(db, auth, payload["decision_id"])
     if decision.brand_id != brand_id:
@@ -757,8 +763,11 @@ def create_plan(db: Session, auth: AuthContext, payload: dict[str, Any]) -> dict
     if payload.get("apply_template", True):
         created_tasks = _materialize_template(db, auth, row, decision)
 
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
     task_payload = _task_rows_payload(db, auth, created_tasks) if created_tasks else []
     plan_payload = _plan_rows_payload(db, auth, [row])[0]
     return {

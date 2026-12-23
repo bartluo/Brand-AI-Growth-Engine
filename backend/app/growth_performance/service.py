@@ -1937,7 +1937,9 @@ def list_decisions(
     }
 
 
-def create_decision(db: Session, auth: AuthContext, payload: dict[str, Any]) -> dict[str, Any]:
+def create_decision(
+    db: Session, auth: AuthContext, payload: dict[str, Any], *, commit: bool = True
+) -> dict[str, Any]:
     brand_id = resolve_brand(db, auth, payload["brand_id"])
     if payload.get("generate"):
         begin, finish = default_range(payload.get("date_from"), payload.get("date_to"))
@@ -1990,8 +1992,10 @@ def create_decision(db: Session, auth: AuthContext, payload: dict[str, Any]) -> 
         note="人工创建决策草稿",
         payload={"evidence_snapshot": evidence},
     )
-    db.commit()
-    db.refresh(row)
+    # P4-M29-1：实验复核在同事务内追加复核记录，由调用方统一提交
+    if commit:
+        db.commit()
+        db.refresh(row)
     return serialize_decision(row)
 
 
