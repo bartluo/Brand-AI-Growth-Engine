@@ -69,7 +69,7 @@ def get_experiment_health(
     result = health_service.evaluate_health(
         db, experiment, window_minutes=window_minutes, actor=str(auth.user_id or auth.api_key_id or "system")
     )
-    last_inspection = inspection_service.last_inspection_at(db, experiment.brand_id)
+    last_inspection = inspection_service.last_inspection_at(db, experiment.brand_id, experiment.id)
     result["last_inspection_at"] = last_inspection.isoformat() if last_inspection else None
     result["unresolved_anomaly_count"] = db.scalar(
         select(func.count(GrowthExperimentAnomaly.id)).where(
@@ -287,9 +287,18 @@ def trigger_manual_inspection(
     payload: schemas.ManualInspectionRequest,
     db=Depends(get_db),
 ):
-    """授权范围内手动触发一次巡检（只做监控，不改变实验生命周期）。"""
+    """授权范围内手动触发一次巡检（只做监控，不改变实验生命周期）。
+
+    幂等键按 Header `Idempotency-Key` 优先、请求体 `idempotency_key` 次之；
+    两者均缺省时由服务端按调用者/品牌/实验/60 秒窗口生成。
+    """
     auth = get_auth_context(request)
+    idempotency_key = request.headers.get("Idempotency-Key") or payload.idempotency_key
     result = inspection_service.manual_inspection(
-        db, auth, brand_id=payload.brand_id, experiment_id=payload.experiment_id
+        db,
+        auth,
+        brand_id=payload.brand_id,
+        experiment_id=payload.experiment_id,
+        idempotency_key=idempotency_key,
     )
     return result

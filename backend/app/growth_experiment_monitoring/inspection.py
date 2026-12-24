@@ -35,6 +35,11 @@ logger = logging.getLogger(__name__)
 INSPECTION_LEASE_SECONDS = 900
 DEFAULT_SLOT_MINUTES = 15
 INSPECTABLE_EXPERIMENT_STATUSES = ("running", "paused")
+# 调用方未传 Idempotency-Key 时的服务端幂等窗口（秒）与调用者范围
+MANUAL_IDEMPOTENCY_WINDOW_SECONDS = 60
+MANUAL_IDEMPOTENCY_KEY_MAX_LENGTH = 120
+SUCCESSFUL_INSPECTION_STATUSES = ("succeeded", "succeeded_with_anomalies", "insufficient_data")
+IN_PROGRESS_INSPECTION_STATUSES = ("pending", "running")
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -354,6 +359,78 @@ def run_due_inspections(
     return {"status": "completed", "enqueued": enqueued, "claimed": len(ids), "executed": executed, "failed": failed}
 
 
+def _manual_idempotency_key(
+    raw_key: str | None,
+    *,
+    brand_id: uuid.UUID,
+    experiment_id: uuid.UUID | None,
+    actor: str,
+    now: datetime,
+) -> tuple[str, datetime]:
+    """把调用方幂等键或服务端时间窗口映射为数据库唯一键。"""
+    cleaned = (raw_key or "").strip()
+    if cleaned:
+        if len(cleaned) > MANUAL_IDEMPOTENCY_KEY_MAX_LENGTH or any(c in cleaned for c in ("\x00", "\n", "\r")):
+            raise MonitoringError("INVALID_IDEMPOTENCY_KEY", "幂等键格式无效", 400)
+        return f"manual:client:{cleaned}", now
+    window = int(now.timestamp()) // MANUAL_IDEMPOTENCY_WINDOW_SECONDS
+    slot_at = datetime.fromtimestamp(window * MANUAL_IDEMPOTENCY_WINDOW_SECONDS, tz=UTC)
+    return f"manual:auto:{actor}:{brand_id}:{experiment_id or 'all'}:{window}", slot_at
+
+
+def _replay_result(run: GrowthExperimentInspectionRun, *, in_progress: bool = False) -> dict[str, Any]:
+    result = serialize_run(run)
+    result["idempotent_replay"] = True
+    if in_progress:
+        result["in_progress"] = True
+    return result
+
+
+def _claim_and_execute_manual(
+    db: Session,
+    run: GrowthExperimentInspectionRun,
+    *,
+    now: datetime,
+    replay: bool = False,
+) -> dict[str, Any]:
+    """通过既有租约领取并执行巡检；领取失败时返回处理中状态而非重复建单。"""
+    claimed = claim_runs(db, now=now, worker_id="manual-inspection", limit=1, run_ids=[run.id])
+    if run.id not in claimed:
+        current = db.get(GrowthExperimentInspectionRun, run.id)
+        if current is not None and current.status in IN_PROGRESS_INSPECTION_STATUSES:
+            return _replay_result(current, in_progress=True)
+        raise MonitoringError("INSPECTION_CLAIM_FAILED", "巡检任务领取失败，请重试", 409)
+    result = execute_run(db, run.id, worker_id="manual-inspection", now=now)
+    result["idempotent_replay"] = replay
+    return result
+
+
+def _reuse_existing_manual(
+    db: Session,
+    run: GrowthExperimentInspectionRun,
+    *,
+    brand_id: uuid.UUID,
+    experiment_id: uuid.UUID | None,
+    now: datetime,
+) -> dict[str, Any]:
+    """复用既有巡检记录：校验作用域、遵守租约与重试上限，绝不新建第二条记录。"""
+    if run.brand_id != brand_id or run.experiment_id != experiment_id:
+        raise MonitoringError("IDEMPOTENCY_KEY_CONFLICT", "幂等键已被其他品牌或实验使用", 409)
+    if run.status in IN_PROGRESS_INSPECTION_STATUSES:
+        return _replay_result(run, in_progress=True)
+    if run.status == "failed":
+        lease_expires = _as_utc(run.lease_expires_at)
+        lease_expired = lease_expires is None or lease_expires <= now
+        if run.attempts < run.max_attempts and lease_expired:
+            run.status = "pending"
+            run.lease_token = None
+            run.lease_expires_at = None
+            run.worker_id = None
+            db.commit()
+            return _claim_and_execute_manual(db, run, now=now, replay=True)
+    return _replay_result(run)
+
+
 def manual_inspection(
     db: Session,
     auth: AuthContext,
@@ -361,8 +438,14 @@ def manual_inspection(
     brand_id: uuid.UUID,
     experiment_id: uuid.UUID | None = None,
     now: datetime | None = None,
+    idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    """授权范围内手动触发一次巡检（只做监控，不改变实验状态）。"""
+    """授权范围内手动触发一次巡检（只做监控，不改变实验状态）。
+
+    幂等键优先来自调用方 Header `Idempotency-Key`（或请求体），否则按
+    `调用者 + 品牌 + 实验 + 60 秒窗口` 生成服务端幂等键；数据库唯一约束
+    `(brand_id, idempotency_key)` 与事务内咨询锁共同防护并发重复请求。
+    """
     now = _as_utc(now) or datetime.now(UTC)
     if not auth.can_access_brand(brand_id):
         raise MonitoringError("BRAND_FORBIDDEN", "无权访问该品牌", 403)
@@ -373,31 +456,66 @@ def manual_inspection(
         experiment = db.get(GrowthExperiment, experiment_id)
         if experiment is None or experiment.brand_id != brand_id:
             raise MonitoringError("CROSS_BRAND_EXPERIMENT", "实验不存在或不属于该品牌", 404)
+
+    key, slot_at = _manual_idempotency_key(
+        idempotency_key,
+        brand_id=brand_id,
+        experiment_id=experiment_id,
+        actor=_actor(auth),
+        now=now,
+    )
+    # 跨品牌/跨实验的同一调用方幂等键串行校验，避免唯一约束按品牌分桶导致键被不同品牌复用
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtext(key))))
+    existing = db.scalar(
+        select(GrowthExperimentInspectionRun).where(
+            GrowthExperimentInspectionRun.idempotency_key == key
+        )
+    )
+    if existing is not None:
+        return _reuse_existing_manual(
+            db, existing, brand_id=brand_id, experiment_id=experiment_id, now=now
+        )
+
     run = GrowthExperimentInspectionRun(
         brand_id=brand_id,
         experiment_id=experiment_id,
-        slot_at=now,
-        idempotency_key=f"manual:{brand_id}:{experiment_id or 'all'}:{uuid.uuid4().hex}",
+        slot_at=slot_at,
+        idempotency_key=key,
         trigger="manual",
         status="pending",
         requested_by=_actor(auth),
         rule_version=MONITORING_RULE_VERSION,
     )
-    db.add(run)
-    db.commit()
-    claimed = claim_runs(db, now=now, worker_id="manual-inspection", limit=1, run_ids=[run.id])
-    if run.id not in claimed:
-        raise MonitoringError("INSPECTION_CLAIM_FAILED", "巡检任务领取失败，请重试", 409)
-    return execute_run(db, run.id, worker_id="manual-inspection", now=now)
+    try:
+        with db.begin_nested():
+            db.add(run)
+            db.flush()
+    except IntegrityError:
+        # SAVEPOINT 已自动回滚，重查并发写入的既有记录
+        existing = db.scalar(
+            select(GrowthExperimentInspectionRun).where(
+                GrowthExperimentInspectionRun.idempotency_key == key
+            )
+        )
+        if existing is not None:
+            return _reuse_existing_manual(
+                db, existing, brand_id=brand_id, experiment_id=experiment_id, now=now
+            )
+        raise MonitoringError("INSPECTION_CLAIM_FAILED", "巡检任务幂等冲突，请重试", 409)
+    return _claim_and_execute_manual(db, run, now=now)
 
 
-def last_inspection_at(db: Session, brand_id: uuid.UUID) -> datetime | None:
+def last_inspection_at(
+    db: Session,
+    brand_id: uuid.UUID,
+    experiment_id: uuid.UUID,
+) -> datetime | None:
+    """最近一次巡检时间严格按品牌 + 实验隔离，品牌级巡检不冒充实验级。"""
     value = db.scalar(
         select(func.max(GrowthExperimentInspectionRun.finished_at)).where(
             GrowthExperimentInspectionRun.brand_id == brand_id,
-            GrowthExperimentInspectionRun.status.in_(
-                ("succeeded", "succeeded_with_anomalies", "insufficient_data")
-            ),
+            GrowthExperimentInspectionRun.experiment_id == experiment_id,
+            GrowthExperimentInspectionRun.status.in_(SUCCESSFUL_INSPECTION_STATUSES),
         )
     )
     return _as_utc(value)

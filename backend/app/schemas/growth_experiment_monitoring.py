@@ -18,3 +18,4 @@ class ManualInspectionRequest(BaseModel):
 
     brand_id: uuid.UUID
     experiment_id: uuid.UUID | None = None
+    idempotency_key: str | None = Field(default=None, max_length=120)

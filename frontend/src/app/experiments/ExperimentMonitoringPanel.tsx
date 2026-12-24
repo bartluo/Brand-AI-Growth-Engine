@@ -2,7 +2,7 @@
 
 // P4-M30：实验运行监控与异常治理工作台（嵌入既有 /experiments 页面，不另建实验系统）
 // 所有结论与状态均来自真实后端监控 API；不用于前端本地计算冒充后端结论。
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api";
 import { EmptyState, ErrorState, LoadingState, MetricCard } from "@/components/states";
 
@@ -150,6 +150,11 @@ function shortTime(value?: string | null): string {
   return value ? value.replace("T", " ").slice(0, 19) : "—";
 }
 
+function newInspectionKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  return `m30-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 type Props = {
   brandId: string | null;
   experimentId: string | null;
@@ -171,6 +176,9 @@ export default function ExperimentMonitoringPanel({ brandId, experimentId, canWr
 
   const [runs, setRuns] = useState<InspectionRun[]>([]);
   const [inspecting, setInspecting] = useState(false);
+  const [inspectionKey, setInspectionKey] = useState<string | null>(null);
+  const inspectionKeyRef = useRef<string | null>(null);
+  const inspectionInFlightRef = useRef(false);
   const [actionSubmittingId, setActionSubmittingId] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState("");
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -240,6 +248,10 @@ export default function ExperimentMonitoringPanel({ brandId, experimentId, canWr
     setTypeFilter("");
     setSeverityFilter("");
     setStatusFilter("");
+    inspectionKeyRef.current = null;
+    inspectionInFlightRef.current = false;
+    setInspectionKey(null);
+    setInspecting(false);
   }, [brandId, experimentId]);
 
   useEffect(() => {
@@ -266,23 +278,38 @@ export default function ExperimentMonitoringPanel({ brandId, experimentId, canWr
   }, []);
 
   const runInspection = useCallback(async () => {
-    if (!brandId || !experimentId || !canWrite || inspecting) return;
+    if (!brandId || !experimentId || !canWrite || inspectionInFlightRef.current) return;
+    const key = inspectionKeyRef.current ?? newInspectionKey();
+    inspectionKeyRef.current = key;
+    setInspectionKey(key);
+    inspectionInFlightRef.current = true;
     setInspecting(true);
     setActionMessage("");
     try {
-      const result = await apiFetch<{ status: string }>(`${MONITOR_API}/inspections`, {
+      const result = await apiFetch<{
+        status: string;
+        idempotent_replay?: boolean;
+        in_progress?: boolean;
+      }>(`${MONITOR_API}/inspections`, {
         method: "POST",
+        headers: { "Idempotency-Key": key },
         body: JSON.stringify({ brand_id: brandId, experiment_id: experimentId }),
       });
-      setActionMessage(`巡检完成：${result.status}`);
+      if (inspectionKeyRef.current === key) {
+        inspectionKeyRef.current = null;
+        setInspectionKey(null);
+      }
+      setActionMessage(result.in_progress ? `巡检处理中：${result.status}` : `巡检完成：${result.status}`);
       await Promise.all([loadHealth(), loadAnomalies(), loadRuns()]);
     } catch (error) {
+      // 失败时保留原幂等键，同一操作的重试复用原键，不生成新巡检任务
       if (isForbidden(error)) setHealthForbidden(true);
       else setActionMessage(`巡检失败：${errorMessage(error)}`);
     } finally {
+      inspectionInFlightRef.current = false;
       setInspecting(false);
     }
-  }, [brandId, experimentId, canWrite, inspecting, loadHealth, loadAnomalies, loadRuns]);
+  }, [brandId, experimentId, canWrite, loadHealth, loadAnomalies, loadRuns]);
 
   const actOnAnomaly = useCallback(async (id: string, action: "acknowledge" | "investigate" | "resolve") => {
     if (!canWrite || actionSubmittingId) return;
@@ -344,10 +371,11 @@ export default function ExperimentMonitoringPanel({ brandId, experimentId, canWr
               type="button"
               className="btn"
               data-testid="m30-manual-inspection"
+              data-idempotency-key={inspectionKey ?? ""}
               disabled={inspecting}
               onClick={() => void runInspection()}
             >
-              {inspecting ? "巡检中..." : "手动巡检"}
+              {inspecting ? "巡检中..." : inspectionKey ? "重试巡检" : "手动巡检"}
             </button>
           )}
         </div>
