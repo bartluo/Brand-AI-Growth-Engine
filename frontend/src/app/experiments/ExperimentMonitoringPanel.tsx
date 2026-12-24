@@ -295,11 +295,14 @@ export default function ExperimentMonitoringPanel({ brandId, experimentId, canWr
         headers: { "Idempotency-Key": key },
         body: JSON.stringify({ brand_id: brandId, experiment_id: experimentId }),
       });
-      if (inspectionKeyRef.current === key) {
+      const inProgress =
+        result.in_progress === true || result.status === "pending" || result.status === "running";
+      // 仅终态结果清理幂等键；处理中或异常时保留原键供重试复用，避免创建第二条巡检任务
+      if (!inProgress && inspectionKeyRef.current === key) {
         inspectionKeyRef.current = null;
         setInspectionKey(null);
       }
-      setActionMessage(result.in_progress ? `巡检处理中：${result.status}` : `巡检完成：${result.status}`);
+      setActionMessage(inProgress ? `原巡检仍在处理中（${result.status}），请稍后重试` : `巡检完成：${result.status}`);
       await Promise.all([loadHealth(), loadAnomalies(), loadRuns()]);
     } catch (error) {
       // 失败时保留原幂等键，同一操作的重试复用原键，不生成新巡检任务
