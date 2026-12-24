@@ -234,10 +234,11 @@ def anomaly_rows(experiment_id: uuid.UUID) -> list[GrowthExperimentAnomaly]:
         )
 
 
-def run_inspection(client, auth, brand_id: uuid.UUID, experiment_id: uuid.UUID | None = None):
+def run_inspection(client, auth, brand_id: uuid.UUID, experiment_id: uuid.UUID | None = None, *, idempotency_key: str | None = None):
+    """每次调用代表一次新的用户操作，携带独立幂等键。"""
     resp = client.post(
         f"{API}/inspections",
-        headers=auth,
+        headers={**auth, "Idempotency-Key": idempotency_key or uuid.uuid4().hex},
         json={"brand_id": str(brand_id), "experiment_id": str(experiment_id) if experiment_id else None},
     )
     assert_status(resp, 200)

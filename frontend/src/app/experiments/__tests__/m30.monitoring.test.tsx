@@ -5,7 +5,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import ExperimentMonitoringPanel from "../ExperimentMonitoringPanel";
 
 const state = vi.hoisted(() => ({
-  calls: [] as Array<{ url: string; method: string; body?: unknown }>,
+  calls: [] as Array<{ url: string; method: string; body?: unknown; headers?: Record<string, string> }>,
+  inspectionRecords: new Map<string, { id: string; status: string }>(),
+  inspectionFailure: "",
   health: null as unknown,
   anomalies: [] as unknown[],
   history: [] as unknown[],
@@ -18,10 +20,11 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/api", () => ({
-  apiFetch: vi.fn(async (url: string, options?: { method?: string; body?: string }) => {
+  apiFetch: vi.fn(async (url: string, options?: { method?: string; body?: string; headers?: Record<string, string> }) => {
     const method = options?.method || "GET";
     const body = options?.body ? JSON.parse(options.body) : undefined;
-    state.calls.push({ url, method, body });
+    const headers = options?.headers || {};
+    state.calls.push({ url, method, body, headers });
     if (state.forbidden) throw Object.assign(new Error("无访问权限"), { status: 403 });
     if (url.includes("/health")) {
       if (state.healthError) throw new Error(state.healthError);
@@ -31,10 +34,17 @@ vi.mock("@/lib/api", () => ({
     if (url.includes("/anomalies")) return { items: state.anomalies, total: state.anomalies.length };
     if (url.includes("/inspection-runs")) return { items: state.runs, total: state.runs.length };
     if (url.endsWith("/inspections") && method === "POST") {
+      if (state.inspectionFailure) throw new Error(state.inspectionFailure);
+      const key = headers["Idempotency-Key"];
+      if (!key) throw new Error("缺少 Idempotency-Key");
+      const existing = state.inspectionRecords.get(key);
+      if (existing) return { ...existing, idempotent_replay: true };
       if (state.inspectionDeferred) {
         await new Promise<void>((resolve) => { state.resolveInspection = resolve; });
       }
-      return { status: state.inspectionStatus };
+      const created = { id: `inspection-${state.inspectionRecords.size + 1}`, status: state.inspectionStatus };
+      state.inspectionRecords.set(key, created);
+      return created;
     }
     if (method === "POST") return { id: "anomaly-1", status: "acknowledged" };
     return { items: [], total: 0 };
@@ -89,6 +99,8 @@ const BASE_ANOMALY = {
 
 beforeEach(() => {
   state.calls = [];
+  state.inspectionRecords = new Map();
+  state.inspectionFailure = "";
   state.health = BASE_HEALTH;
   state.anomalies = [BASE_ANOMALY];
   state.history = [
@@ -200,5 +212,45 @@ describe("P4-M30 实验运行监控与异常工作台", () => {
     await waitFor(() => expect(state.calls.some((c) => c.url.includes("experiments/exp-2/health"))).toBe(true));
     expect(state.calls.some((c) => c.url.includes("brand_id=brand-2&experiment_id=exp-2"))).toBe(true);
     await waitFor(() => expect(screen.getByText("当前筛选条件下无异常")).toBeInTheDocument());
+  });
+
+  it("R1: 同一操作失败后重试复用原幂等键，成功后清理状态", async () => {
+    state.inspectionFailure = "网络中断";
+    renderPanel();
+    await waitFor(() => expect(screen.getByTestId("m30-manual-inspection")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    await waitFor(() => expect(screen.getByTestId("m30-action-message")).toHaveTextContent("巡检失败"));
+    const first = state.calls.filter((c) => c.method === "POST" && c.url.endsWith("/inspections"));
+    expect(first).toHaveLength(1);
+    const firstKey = first[0].headers?.["Idempotency-Key"];
+    expect(firstKey).toBeTruthy();
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveTextContent("重试巡检");
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveAttribute("data-idempotency-key", firstKey!);
+
+    state.inspectionFailure = "";
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    await waitFor(() => expect(screen.getByTestId("m30-action-message")).toHaveTextContent("巡检完成"));
+    const all = state.calls.filter((c) => c.method === "POST" && c.url.endsWith("/inspections"));
+    expect(all).toHaveLength(2);
+    expect(all[1].headers?.["Idempotency-Key"]).toBe(firstKey);
+    expect(state.inspectionRecords.size).toBe(1);
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveTextContent("手动巡检");
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveAttribute("data-idempotency-key", "");
+  });
+
+  it("R1: 新的用户操作生成新幂等键，重复提交不会产生第二次请求", async () => {
+    renderPanel();
+    await waitFor(() => expect(screen.getByTestId("m30-manual-inspection")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    await waitFor(() => expect(screen.getByTestId("m30-action-message")).toHaveTextContent("巡检完成"));
+    const first = state.calls.filter((c) => c.method === "POST" && c.url.endsWith("/inspections"));
+    expect(first).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    await waitFor(() => expect(state.inspectionRecords.size).toBe(2));
+    const all = state.calls.filter((c) => c.method === "POST" && c.url.endsWith("/inspections"));
+    expect(all).toHaveLength(2);
+    expect(all[1].headers?.["Idempotency-Key"]).not.toBe(all[0].headers?.["Idempotency-Key"]);
   });
 });
