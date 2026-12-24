@@ -152,6 +152,12 @@ from app.models.growth_experiment_effect import (
     GrowthExecutionEffectReview,
     GrowthExecutionEvidence,
 )
+from app.models.growth_experiment_monitoring import (
+    GrowthExperimentAnomaly,
+    GrowthExperimentAnomalyHistory,
+    GrowthExperimentHealthCheck,
+    GrowthExperimentInspectionRun,
+)
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -221,4 +227,7 @@ __all__ = [
     "GrowthExperimentHistory",
     # P4-M29 实验结果采纳与增长执行闭环
     "GrowthExecutionEvidence", "GrowthExecutionEffectReview",
+    # P4-M30 增长实验运行监控与异常治理
+    "GrowthExperimentInspectionRun", "GrowthExperimentHealthCheck",
+    "GrowthExperimentAnomaly", "GrowthExperimentAnomalyHistory",
 ]
