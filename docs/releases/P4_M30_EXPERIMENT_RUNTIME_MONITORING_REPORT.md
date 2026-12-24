@@ -280,5 +280,8 @@ M28 分流/统计/快照语义、M29 决策执行闭环、M15 决策与 M16 计�
 - 测试结果：M30 前端专项 **14 passed**；前端全量 **26 文件 629 passed**，`tsc --noEmit` 与 `npm run build` 通过；后端全量 `pytest -q` 退出码 0（既有 3 skipped），未受影响。
 - 提交 SHA：`9f08dce` `fix(m30): preserve inspection idempotency key while running`；`fece9eb` `test(m30): cover in-progress inspection retry key reuse`；本 R2 报告提交（见下）。
 - CI Run `51589386755`（HEAD `fece9eb26d9c38804c56eb5600bcc6f58eca5b72`）：`Backend Tests (pytest)` **success**、`Frontend Checks (tsc + Vitest + Next build)` **success**、`Database Migrations (Alembic + pgvector)` **success**。
-- R2 最终 HEAD 与报告提交 CI 结果：待本次报告提交后回填。
+- `3c41046` `docs(m30): append R2 correction record`
+- R2 最终回填提交（验收终态 HEAD）
+- CI Run `51591070162`（HEAD `3c41046abbac2e704470445e7d2505f37822fe94`）：`Backend Tests (pytest)` **success**、`Frontend Checks (tsc + Vitest + Next build)` **success**、`Database Migrations (Alembic + pgvector)` **success**。
+- 最终 HEAD 为本次回填提交；基线 `62d66c025587b00eae8b2f309107fb6ebd694542` → 最终 HEAD，功能提交、测试提交、报告提交与回填提交的 CI 三 Job 均为 success。未启动 M31，等待负责人验收。
 
