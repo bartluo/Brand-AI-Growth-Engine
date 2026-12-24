@@ -5,6 +5,7 @@ import { apiFetch } from "@/lib/api";
 import { payloadCanAction } from "@/lib/auth";
 import { useBrands } from "@/components/use-brands";
 import { EmptyState, ErrorState, LoadingState, MetricCard } from "@/components/states";
+import ExperimentMonitoringPanel from "./ExperimentMonitoringPanel";
 
 const API = "/api/v1/experiments";
 // P4-M29：实验决策 → 执行计划闭环接口
@@ -1226,6 +1227,12 @@ export default function ExperimentsPanel() {
                   </>
                 )}
               </div>
+
+              <ExperimentMonitoringPanel
+                brandId={brandId ?? null}
+                experimentId={selectedId}
+                canWrite={canWrite}
+              />
 
               <div className="bg-white border rounded p-4 space-y-3" data-testid="result-section">
                 <h3 className="font-semibold">结果快照</h3>

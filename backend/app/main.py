@@ -30,15 +30,16 @@ from app.routers import (
     experiments,
     facts,
     growth,
-    growth_execution,
-    growth_experiment_effect,
-    growth_m13,
     growth_automation,
     growth_automation_diagnostics,
-    growth_automation_optimization,
     growth_automation_governance,
     growth_automation_governance_alerting,
     growth_automation_operations,
+    growth_automation_optimization,
+    growth_execution,
+    growth_experiment_effect,
+    growth_experiment_monitoring,
+    growth_m13,
     growth_performance,
     health,
     knowledge,
@@ -131,6 +132,7 @@ def create_app() -> FastAPI:
     app.include_router(growth_automation_operations.router)  # P4-M25 执行基础设施可观测性与故障恢复
     app.include_router(experiments.router)  # P4-M28 增长实验与 A/B 测试管理
     app.include_router(growth_experiment_effect.router)  # P4-M29 实验决策执行闭环
+    app.include_router(growth_experiment_monitoring.router)  # P4-M30 实验运行监控与异常治理
     app.include_router(products.router)
     app.include_router(facts.router)
     app.include_router(knowledge.router)
