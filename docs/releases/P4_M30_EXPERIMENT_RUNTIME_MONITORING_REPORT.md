@@ -38,7 +38,7 @@
 | [growth_experiment_monitoring/health.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/growth_experiment_monitoring/health.py) | 健康度状态判定、异常候选识别、局限性与口径输出、健康快照持久化 |
 | [growth_experiment_monitoring/anomalies.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/growth_experiment_monitoring/anomalies.py) | 异常去重对账、恢复/复现状态流转、历史追加、M24 通知发送、人工处理动作与权限校验 |
 | [growth_experiment_monitoring/inspection.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/growth_experiment_monitoring/inspection.py) | 巡检槽位生成、领取（`FOR UPDATE SKIP LOCKED`）、执行、租约恢复、失败隔离、幂等手动巡检 |
-| [routers/growth_experiment_monitoring.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/routers/growth_experiment_monitoring.py) | 11 个 REST 端点（只读 8 个、人工写操作 3 个 + 手动巡检） |
+| [routers/growth_experiment_monitoring.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/routers/growth_experiment_monitoring.py) | 11 个 REST 端点（GET 7 个、异常人工动作 POST 3 个、手动巡检 POST 1 个；逐项见第 4 节） |
 | [schemas/growth_experiment_monitoring.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/app/schemas/growth_experiment_monitoring.py) | `AnomalyActionRequest`、`ManualInspectionRequest`（`extra="forbid"`） |
 | [tests/test_p4_m30_experiment_runtime_monitoring.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/tests/test_p4_m30_experiment_runtime_monitoring.py) | 23 项真实 PostgreSQL + 真实 FastAPI 专项用例，覆盖 24 项验收要求 |
 | [ExperimentMonitoringPanel.tsx](file:///D:/Brand%20AI%20Growth%20Engine/frontend/src/app/experiments/ExperimentMonitoringPanel.tsx) | 前端实验运行监控与异常治理面板 |
@@ -125,7 +125,7 @@ M28 分流/统计/快照语义、M29 决策执行闭环、M15 决策与 M16 计�
 | POST | `/anomalies/{anomaly_id}/investigate` | `content.edit` | 标记调查中（可填写备注/负责人） |
 | POST | `/anomalies/{anomaly_id}/resolve` | `content.edit` | 人工解决（需填写处理说明） |
 | GET | `/inspection-runs` | `content.view` | 巡检运行记录列表 |
-| POST | `/inspections` | `content.edit` | 授权范围内手动触发一次巡检（只监控，不改变实验状态） |
+| POST | `/inspections` | `content.edit` | 授权范围内手动触发一次巡检（只监控，不改变实验状态）；支持 Header `Idempotency-Key` 或请求体 `idempotency_key`，缺省时服务端按调用者/品牌/实验/60 秒窗口生成幂等键（R1 修复） |
 
 ## 5. 前端工作台
 
@@ -222,3 +222,48 @@ M28 分流/统计/快照语义、M29 决策执行闭环、M15 决策与 M16 计�
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
   - `Database Migrations (Alembic + pgvector)`：**success**
 - 验收基线：`a24e0d206be2141d4715618178c1b72a5e1fad77` → 本次回填提交为最终 HEAD；功能提交、测试提交、报告提交与回填提交的 CI Run 均为 Backend / Frontend / Database Migrations 三 Job success。未启动 M31，等待验收。
+
+## 12. P4-M30-R1 定点修复记录
+
+### 12.1 修复前问题
+
+1. `manual_inspection()` 使用 `uuid.uuid4().hex` 生成 `idempotency_key`，同一品牌、同一实验、同一操作重复请求会创建多条巡检记录，与 M30 幂等要求及本报告「幂等手动巡检」不一致；前端按钮禁用无法在并发或网络重试场景下保证幂等。
+2. `last_inspection_at()` 仅按 `brand_id` 查询最大 `finished_at`，导致 `GET /experiments/{experiment_id}/health` 可能把同品牌其他实验（或品牌级定时巡检）的最近巡检时间冒充当前实验的巡检时间。
+
+### 12.2 修复后的幂等策略
+
+- 优先取请求 Header `Idempotency-Key`，兼容请求体 `idempotency_key`，两者均缺省时按 `调用者 + 品牌 + 实验 + 60 秒时间窗口` 生成服务端幂等键（`MANUAL_IDEMPOTENCY_WINDOW_SECONDS = 60`）；调用方键最长 120 字符，非法键返回 400 `INVALID_IDEMPOTENCY_KEY`。
+- 数据库键格式：`manual:client:<调用方键>` 或 `manual:auto:<调用者>:<品牌>:<实验|all>:<窗口>`，不新增迁移，直接复用 0038 的 `UQ (brand_id, idempotency_key)`。
+- 存键前先以 `pg_advisory_xact_lock(hashtext(key))` 在事务内串行化同键的跨品牌/跨实验校验：命中相同键但属于不同品牌或不同实验时返回 409 `IDEMPOTENCY_KEY_CONFLICT`，禁止一个幂等键跨作用域复用。
+- 命中既有记录时：
+  - `pending` / `running`：返回原记录并标注 `in_progress: true`、`idempotent_replay: true`，不创建新任务；
+  - `succeeded` / `succeeded_with_anomalies` / `insufficient_data`：返回原记录 ID、状态、完成时间与结果摘要，并标注 `idempotent_replay: true`；
+  - `failed`：仅当 `attempts < max_attempts` 且租约已过期时，复用原记录通过既有 `claim_runs`/`execute_run` 租约机制重试（递增 `attempts`）；达到上限或租约未过期时返回原失败记录，不新建记录绕开失败次数限制。
+- 并发写入依赖 `UQ (brand_id, idempotency_key)` 与 `begin_nested()` SAVEPOINT：捕获 `IntegrityError` 后重查并复用并发写入的既有记录，不回滚外层事务。
+- 前端一次用户操作生成一个 `crypto.randomUUID()` 幂等键并放入 `Idempotency-Key`；同一操作失败后重试沿用原键（按钮显示「重试巡检」），操作成功后清理键与进行中状态；新的用户操作生成新键；使用 ref 级 in-flight 保护防止同 tick 重复提交。
+
+### 12.3 实验级最近巡检时间隔离
+
+- `last_inspection_at(db, brand_id, experiment_id)` 增加必填 `experiment_id`，查询同时限定 `brand_id`、`experiment_id` 与成功状态集合 `("succeeded", "succeeded_with_anomalies", "insufficient_data")`；健康度接口同步传入 `experiment.id`。
+- 当前实验从未成功巡检时返回 `null`；品牌级定时巡检（`experiment_id=None`）与失败巡检不会冒充实验级巡检时间；品牌级巡检运行记录列表与全品牌定时巡检机制保持不变。
+
+### 12.4 R1 新增测试与全量结果
+
+| 项 | 结果 |
+| --- | --- |
+| R1 专项 [test_p4_m30_r1_idempotency_and_isolation.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/tests/test_p4_m30_r1_idempotency_and_isolation.py) | **10 passed**（同键单记录/同 ID、6 并发同键、跨实验/跨品牌拒绝、处理中/已完成/失败重试复用、两实验时间隔离、未巡检 null、服务端窗口与 body 键、品牌级列表与定时巡检） |
+| M30 全部专项（R1 + 原 23 项） | **33 passed** |
+| M28 回归、M29 专项、M24 通知、M25-M27 Worker 回归 | **全部通过** |
+| 后端全量 `pytest -q` | **1556 项收集，退出码 0，仅既有 3 skipped** |
+| 前端专项 `m30.monitoring.test.tsx` | **11 passed**（新增同操作重试复用键、新操作生成新键、重复提交不产生第二次请求） |
+| 前端全量 `tsc --noEmit` / `vitest run` / `npm run build` | **26 文件 626 passed；tsc 无错误；Next.js production build 成功** |
+| Alembic 单 head `0038` + `upgrade/downgrade/upgrade` | **通过（未新增迁移）** |
+| Ruff（`E4,E7,E9,F`）/ Mypy（`--follow-imports=silent`） | **0 告警 / 0 错误** |
+
+### 12.5 R1 提交与 CI
+
+- `8875113` `fix(m30): make manual inspections idempotent`
+- `4a1a14e` `test(m30): cover manual inspection idempotency and isolation`
+- 本报告 R1 更新提交（与功能/测试提交分离）
+- CI Run 与三 Job 实际结果：待最终回填。
+
