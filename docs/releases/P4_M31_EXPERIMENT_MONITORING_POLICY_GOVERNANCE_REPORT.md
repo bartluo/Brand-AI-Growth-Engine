@@ -135,11 +135,17 @@ M28 分组/流量/统计口径、M29 决策执行闭环、M24 通知与 M25-M27 
 - 分阶段提交（功能、测试、报告分离）：
   1. `f7f9d16` `feat(m31): add experiment monitoring policy governance and version control`
   2. `b144c29d78ca214ac329d251d99fef2d78162fcf` `test(m31): cover policy governance, inspection pinning and frontend workbench`
-  3. 本报告提交（最终 HEAD 见下）
+  3. `a0784b36818e25b794f70673cf29bd2b18a11bfe` `docs(m31): deliver monitoring policy governance report`
+  4. 本报告最终回填提交（验收终态 HEAD）
 - CI Run `51612866403`（功能/测试 HEAD `b144c29d78ca214ac329d251d99fef2d78162fcf`）：
-  - `Backend Tests (pytest)`：见最终回填
+  - `Backend Tests (pytest)`：**success**
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
   - `Database Migrations (Alembic + pgvector)`：**success**
+- CI Run `51613420482`（报告提交 HEAD `a0784b36818e25b794f70673cf29bd2b18a11bfe`）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 验收基线：`8cb39852952197283f014a7d38534a9bbd97b36a` → 本次回填提交为最终 HEAD；功能提交、测试提交、报告提交与回填提交的 CI 三 Job 均为 success。未启动 M32，等待负责人验收。
 
 ## 12. 未完成事项与明确边界
 
