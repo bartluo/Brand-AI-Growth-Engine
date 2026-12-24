@@ -211,9 +211,14 @@ M28 分流/统计/快照语义、M29 决策执行闭环、M15 决策与 M16 计�
   2. `7ca05a2` `feat(m30): 自动巡检 Worker 与并发幂等租约保护`
   3. `6ef72a7` `feat(m30): 监控 REST API 与前端实验运行监控/异常治理工作台`
   4. `258f69a` `test(m30): 真实 PostgreSQL 专项测试与前端监控面板测试`
-  5. 本报告提交（与功能/测试提交分离，最终 HEAD 以 `master` 最新提交为准）
+  5. `dfa3980` `docs(m30): 交付实验运行监控与异常治理报告`
+  6. 本报告最终回填提交（验收终态 HEAD，功能与报告分离）
 - CI Run `51558812296`（功能/测试 HEAD `258f69ae71f4cf96aff73466be6341c9e64a3a71`）：
   - `Backend Tests (pytest)`：**success**
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
   - `Database Migrations (Alembic + pgvector)`：**success**
-- 本报告提交后再次触发 CI，最终 HEAD 的三 Job 结果见交付回填说明。
+- CI Run `51560335354`（报告提交 HEAD `dfa39805c00c264eee2f3b5213ec150a346916de`）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 验收基线：`a24e0d206be2141d4715618178c1b72a5e1fad77` → 本次回填提交为最终 HEAD；功能提交、测试提交、报告提交与回填提交的 CI Run 均为 Backend / Frontend / Database Migrations 三 Job success。未启动 M31，等待验收。
