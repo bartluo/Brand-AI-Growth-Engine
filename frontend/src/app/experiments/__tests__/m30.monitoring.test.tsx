@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   calls: [] as Array<{ url: string; method: string; body?: unknown; headers?: Record<string, string> }>,
   inspectionRecords: new Map<string, { id: string; status: string }>(),
   inspectionFailure: "",
+  inspectionInProgress: false,
   health: null as unknown,
   anomalies: [] as unknown[],
   history: [] as unknown[],
@@ -41,6 +42,9 @@ vi.mock("@/lib/api", () => ({
       if (existing) return { ...existing, idempotent_replay: true };
       if (state.inspectionDeferred) {
         await new Promise<void>((resolve) => { state.resolveInspection = resolve; });
+      }
+      if (state.inspectionInProgress) {
+        return { id: "inspection-running", status: "running", in_progress: true, idempotent_replay: false };
       }
       const created = { id: `inspection-${state.inspectionRecords.size + 1}`, status: state.inspectionStatus };
       state.inspectionRecords.set(key, created);
@@ -101,6 +105,7 @@ beforeEach(() => {
   state.calls = [];
   state.inspectionRecords = new Map();
   state.inspectionFailure = "";
+  state.inspectionInProgress = false;
   state.health = BASE_HEALTH;
   state.anomalies = [BASE_ANOMALY];
   state.history = [
@@ -252,5 +257,84 @@ describe("P4-M30 实验运行监控与异常工作台", () => {
     const all = state.calls.filter((c) => c.method === "POST" && c.url.endsWith("/inspections"));
     expect(all).toHaveLength(2);
     expect(all[1].headers?.["Idempotency-Key"]).not.toBe(all[0].headers?.["Idempotency-Key"]);
+  });
+
+  it("R2: in_progress=true 时保留幂等键并复用，终态后清理与新操作生成新键", async () => {
+    state.inspectionInProgress = true;
+    renderPanel();
+    await waitFor(() => expect(screen.getByTestId("m30-manual-inspection")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    await waitFor(() => expect(screen.getByTestId("m30-action-message")).toHaveTextContent("原巡检仍在处理中"));
+    const posts = () => state.calls.filter((c) => c.method === "POST" && c.url.endsWith("/inspections"));
+    expect(posts()).toHaveLength(1);
+    const key1 = posts()[0].headers?.["Idempotency-Key"];
+    expect(key1).toBeTruthy();
+    const button = screen.getByTestId("m30-manual-inspection");
+    expect(button).toBeEnabled();
+    expect(button).toHaveTextContent("重试巡检");
+    expect(button).toHaveAttribute("data-idempotency-key", key1!);
+    expect(state.inspectionRecords.size).toBe(0);
+
+    // 处理中再次点击：必须使用完全相同的 Idempotency-Key，不创建新任务
+    fireEvent.click(button);
+    await waitFor(() => expect(posts()).toHaveLength(2));
+    expect(posts()[1].headers?.["Idempotency-Key"]).toBe(key1);
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveTextContent("重试巡检");
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveAttribute("data-idempotency-key", key1!);
+
+    // 服务端转终态：沿用原键完成本次操作，随后清理键与状态
+    state.inspectionInProgress = false;
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    await waitFor(() => expect(screen.getByTestId("m30-action-message")).toHaveTextContent("巡检完成"));
+    expect(posts()).toHaveLength(3);
+    expect(posts()[2].headers?.["Idempotency-Key"]).toBe(key1);
+    expect(state.inspectionRecords.size).toBe(1);
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveTextContent("手动巡检");
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveAttribute("data-idempotency-key", "");
+
+    // 新的独立操作生成新键
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    await waitFor(() => expect(state.inspectionRecords.size).toBe(2));
+    expect(posts()).toHaveLength(4);
+    expect(posts()[3].headers?.["Idempotency-Key"]).toBeTruthy();
+    expect(posts()[3].headers?.["Idempotency-Key"]).not.toBe(key1);
+  });
+
+  it("R2: pending/running 状态即使未携带 in_progress 标识也保留幂等键", async () => {
+    state.inspectionStatus = "pending";
+    renderPanel();
+    await waitFor(() => expect(screen.getByTestId("m30-manual-inspection")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    await waitFor(() => expect(screen.getByTestId("m30-action-message")).toHaveTextContent("原巡检仍在处理中"));
+    const posts = state.calls.filter((c) => c.method === "POST" && c.url.endsWith("/inspections"));
+    expect(posts).toHaveLength(1);
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveAttribute(
+      "data-idempotency-key",
+      posts[0].headers?.["Idempotency-Key"]!,
+    );
+  });
+
+  it("R2: 网络失败重试复用原键，进行中重复点击仅发出一次请求", async () => {
+    state.inspectionFailure = "网络中断";
+    renderPanel();
+    await waitFor(() => expect(screen.getByTestId("m30-manual-inspection")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    await waitFor(() => expect(screen.getByTestId("m30-action-message")).toHaveTextContent("巡检失败"));
+    const posts = () => state.calls.filter((c) => c.method === "POST" && c.url.endsWith("/inspections"));
+    expect(posts()).toHaveLength(1);
+    const failedKey = posts()[0].headers?.["Idempotency-Key"];
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveAttribute("data-idempotency-key", failedKey!);
+
+    state.inspectionFailure = "";
+    state.inspectionDeferred = true;
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    fireEvent.click(screen.getByTestId("m30-manual-inspection"));
+    await waitFor(() => expect(screen.getByTestId("m30-manual-inspection")).toBeDisabled());
+    expect(posts()).toHaveLength(2);
+    expect(posts()[1].headers?.["Idempotency-Key"]).toBe(failedKey);
+    await act(async () => { state.resolveInspection?.(); });
+    await waitFor(() => expect(screen.getByTestId("m30-action-message")).toHaveTextContent("巡检完成"));
+    expect(state.inspectionRecords.size).toBe(1);
+    expect(screen.getByTestId("m30-manual-inspection")).toHaveAttribute("data-idempotency-key", "");
   });
 });
