@@ -24,6 +24,7 @@ from app.growth_experiment_monitoring.anomalies import (
     reconcile_anomalies,
 )
 from app.growth_experiment_monitoring.health import evaluate_health
+from app.growth_experiment_monitoring.policy import resolve_active_policy
 from app.growth_experiment_monitoring.rules import (
     DEFAULT_WINDOW_MINUTES,
     MONITORING_RULE_VERSION,
@@ -74,6 +75,10 @@ def serialize_run(row: GrowthExperimentInspectionRun) -> dict[str, Any]:
         "result_summary": row.result_summary,
         "requested_by": row.requested_by,
         "rule_version": row.rule_version,
+        "strategy_id": row.strategy_id,
+        "strategy_version": row.strategy_version,
+        "policy_version_id": str(row.policy_version_id) if row.policy_version_id else None,
+        "policy_source": row.policy_source,
         "created_at": row.created_at.isoformat(),
         "updated_at": row.updated_at.isoformat(),
     }
@@ -196,7 +201,13 @@ def claim_runs(
         stmt = stmt.where(GrowthExperimentInspectionRun.id.in_(run_ids))
     rows = list(db.scalars(stmt).all())
     ids: list[uuid.UUID] = []
+    # 巡检开始（领取）时按品牌解析并固定策略版本；执行期间绝不随新策略发布切换
+    resolved_by_brand: dict[uuid.UUID, Any] = {}
     for row in rows:
+        resolved = resolved_by_brand.get(row.brand_id)
+        if resolved is None:
+            resolved = resolve_active_policy(db, row.brand_id)
+            resolved_by_brand[row.brand_id] = resolved
         row.status = "running"
         row.attempts += 1
         row.lease_token = uuid.uuid4().hex
@@ -206,6 +217,10 @@ def claim_runs(
         row.finished_at = None
         row.error_code = None
         row.error_message = None
+        row.strategy_id = resolved.strategy_id
+        row.strategy_version = resolved.strategy_version
+        row.policy_version_id = resolved.policy_version_id
+        row.policy_source = resolved.source
         ids.append(row.id)
     db.commit()
     return ids
@@ -256,6 +271,24 @@ def execute_run(
         raise MonitoringError("INSPECTION_LEASE_INVALID", "巡检任务租约已失效或被其他 Worker 领取", 409)
 
     actor = run.requested_by or "system"
+    # 固定领取时解析的策略版本；无有效策略时回退经确认的 M30 默认配置并标记 fallback
+    from app.growth_experiment_monitoring.policy_rules import DEFAULT_CONFIG
+    from app.models import GrowthExperimentMonitoringPolicyVersion
+
+    policy_config = DEFAULT_CONFIG
+    policy_source = run.policy_source or "fallback_default"
+    if run.policy_version_id is not None:
+        version_row = db.scalar(
+            select(GrowthExperimentMonitoringPolicyVersion).where(
+                GrowthExperimentMonitoringPolicyVersion.id == run.policy_version_id,
+                GrowthExperimentMonitoringPolicyVersion.brand_id == run.brand_id,
+            )
+        )
+        if version_row is not None:
+            policy_config = version_row.config
+            policy_source = "active"
+        else:
+            policy_source = "fallback_default"
     try:
         if run.experiment_id is not None:
             experiments = list(
@@ -286,6 +319,9 @@ def execute_run(
                 inspection_run_id=run.id,
                 actor=actor,
                 persist=True,
+                policy_config=policy_config,
+                strategy_id=run.strategy_id,
+                strategy_version=run.strategy_version,
             )
             health_statuses[str(experiment.id)] = evaluation["status"]
             result = reconcile_anomalies(
@@ -316,6 +352,12 @@ def execute_run(
             "health_statuses": health_statuses,
             "anomalies": anomaly_totals,
             "rule_version": MONITORING_RULE_VERSION,
+            "policy": {
+                "strategy_id": run.strategy_id,
+                "strategy_version": run.strategy_version,
+                "policy_version_id": str(run.policy_version_id) if run.policy_version_id else None,
+                "source": policy_source,
+            },
         }
         # 复用 M24 投递站内通知；失败不阻断巡检结论
         try:

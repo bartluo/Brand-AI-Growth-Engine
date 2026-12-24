@@ -111,6 +111,14 @@ class GrowthExperimentInspectionRun(Base):
     rule_version: Mapped[str] = mapped_column(
         String(30), nullable=False, default=MONITORING_RULE_VERSION
     )
+    # P4-M31：巡检开始时解析并固定的策略版本（历史记录不随新策略发布改写）
+    strategy_id: Mapped[str | None] = mapped_column(String(64))
+    strategy_version: Mapped[int | None] = mapped_column(Integer)
+    policy_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("growth_experiment_monitoring_policy_versions.id", ondelete="SET NULL"),
+    )
+    policy_source: Mapped[str | None] = mapped_column(String(20))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -150,6 +158,8 @@ class GrowthExperimentHealthCheck(Base):
     rule_version: Mapped[str] = mapped_column(
         String(30), nullable=False, default=MONITORING_RULE_VERSION
     )
+    strategy_id: Mapped[str | None] = mapped_column(String(64))
+    strategy_version: Mapped[int | None] = mapped_column(Integer)
     data_source: Mapped[str] = mapped_column(
         String(60), nullable=False, default="growth_experiment_assignments_and_events"
     )
@@ -195,6 +205,8 @@ class GrowthExperimentAnomaly(Base):
     rule_version: Mapped[str] = mapped_column(
         String(30), nullable=False, default=MONITORING_RULE_VERSION
     )
+    strategy_id: Mapped[str | None] = mapped_column(String(64))
+    strategy_version: Mapped[int | None] = mapped_column(Integer)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     evidence: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     occurrence_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)

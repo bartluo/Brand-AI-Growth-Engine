@@ -12,20 +12,14 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.growth_experiment_monitoring.metrics import compute_monitoring_metrics
+from app.growth_experiment_monitoring.policy_rules import (
+    DEFAULT_CONFIG,
+    effective_severity,
+    rule_enabled,
+    srm_parameters,
+)
 from app.growth_experiment_monitoring.rules import (
-    DEFAULT_WINDOW_MINUTES,
-    DUPLICATE_EVENT_RATIO_WARNING,
-    EVENT_SPIKE_FACTOR,
-    EVENT_SPIKE_MIN_COUNT,
-    EXPOSURE_RATE_WARNING,
-    FRESHNESS_CRITICAL_MINUTES,
-    FRESHNESS_WARNING_MINUTES,
-    INGESTION_DELAY_CRITICAL_MINUTES,
-    INGESTION_DELAY_WARNING_MINUTES,
-    MIN_SAMPLE_FOR_METRIC,
     MONITORING_RULE_VERSION,
-    RATIO_DEVIATION_CRITICAL,
-    RATIO_DEVIATION_WARNING,
     definitions,
     srm_check,
 )
@@ -45,13 +39,21 @@ def evaluate_health(
     experiment: GrowthExperiment,
     *,
     now: datetime | None = None,
-    window_minutes: int = DEFAULT_WINDOW_MINUTES,
+    window_minutes: int | None = None,
     inspection_run_id: uuid.UUID | None = None,
     actor: str = "system",
     persist: bool = False,
+    policy_config: dict[str, Any] | None = None,
+    strategy_id: str | None = None,
+    strategy_version: int | None = None,
 ) -> dict[str, Any]:
-    """评估实验运行健康度，返回带口径与追溯信息的评估结果。"""
+    """评估实验运行健康度，返回带口径与追溯信息的评估结果。
+
+    policy_config 为空时使用经确认的 M30 默认规则，保证默认行为与 M30-R1 完全一致。
+    """
     now = _as_utc(now) or datetime.now(UTC)
+    cfg = policy_config or DEFAULT_CONFIG
+    window_minutes = window_minutes if window_minutes is not None else cfg["window_minutes"]
     metrics = compute_monitoring_metrics(db, experiment, now=now, window_minutes=window_minutes)
     limitations: list[str] = [
         "监控只描述数据状态与相关变化，不构成因果证明",
@@ -73,7 +75,7 @@ def evaluate_health(
             {
                 "anomaly_type": anomaly_type,
                 "anomaly_code": anomaly_code,
-                "severity": severity,
+                "severity": effective_severity(cfg, anomaly_code, severity),
                 "variant_id": variant_id,
                 "description": description,
                 "evidence": evidence,
@@ -119,8 +121,8 @@ def evaluate_health(
         )
 
     # 2. SRM 样本比例异常（卡方检验，样本不足不判断）
-    srm = srm_check(assignment["counts"], assignment["weights"])
-    if srm["anomaly"]:
+    srm = srm_check(assignment["counts"], assignment["weights"], **srm_parameters(cfg))
+    if srm["anomaly"] and rule_enabled(cfg, "srm_check"):
         add(
             anomaly_type="sample_ratio",
             anomaly_code="SRM_CHI_SQUARE",
@@ -141,11 +143,11 @@ def evaluate_health(
         actual = item["actual_ratio"]
         if expected is not None and actual is not None:
             deviation = abs(actual - expected)
-            if deviation > RATIO_DEVIATION_WARNING:
+            if rule_enabled(cfg, "ratio_deviation") and deviation > cfg["ratio_deviation_warning"]:
                 small_sample = total_assigned < 200
                 severity = (
                     "low" if small_sample
-                    else ("high" if deviation > RATIO_DEVIATION_CRITICAL else "medium")
+                    else ("high" if deviation > cfg["ratio_deviation_critical"] else "medium")
                 )
                 add(
                     anomaly_type="traffic_allocation",
@@ -162,13 +164,13 @@ def evaluate_health(
                         "deviation": round(deviation, 6),
                         "assigned_visitors": item["assigned_visitors"],
                         "method": "绝对比例偏差阈值",
-                        "warning_threshold": RATIO_DEVIATION_WARNING,
-                        "critical_threshold": RATIO_DEVIATION_CRITICAL,
+                        "warning_threshold": cfg["ratio_deviation_warning"],
+                        "critical_threshold": cfg["ratio_deviation_critical"],
                     },
                     variant_id=vid,
                     dedup_scope=f"variant:{vid}",
                 )
-        if item["assigned_visitors"] > 0 and item["exposure_rate"] is not None and item["exposure_rate"] < EXPOSURE_RATE_WARNING:
+        if rule_enabled(cfg, "exposure_rate") and item["assigned_visitors"] > 0 and item["exposure_rate"] is not None and item["exposure_rate"] < cfg["exposure_rate_warning"]:
             code = "EXPOSURE_MISSING" if item["exposed_visitors"] == 0 else "EXPOSURE_DROP"
             add(
                 anomaly_type="exposure",
@@ -183,12 +185,12 @@ def evaluate_health(
                     "assigned_visitors": item["assigned_visitors"],
                     "exposed_visitors": item["exposed_visitors"],
                     "exposure_rate": item["exposure_rate"],
-                    "threshold": EXPOSURE_RATE_WARNING,
+                    "threshold": cfg["exposure_rate_warning"],
                 },
                 variant_id=vid,
                 dedup_scope=f"variant:{vid}",
             )
-        if item["exposed_visitors"] > 0 and item["converted_visitors"] == 0:
+        if rule_enabled(cfg, "conversion_zero_unverified") and item["exposed_visitors"] > 0 and item["converted_visitors"] == 0:
             add(
                 anomaly_type="conversion_data",
                 anomaly_code="CONVERSION_ZERO_UNVERIFIED",
@@ -213,48 +215,49 @@ def evaluate_health(
     effective_delay = max(
         value for value in (ingestion_delay, max_ingestion_lag) if value is not None
     ) if (ingestion_delay is not None or max_ingestion_lag is not None) else None
-    if effective_delay is not None and effective_delay > INGESTION_DELAY_WARNING_MINUTES:
+    if rule_enabled(cfg, "ingestion_delay") and effective_delay is not None and effective_delay > cfg["ingestion_delay_warning_minutes"]:
         add(
             anomaly_type="data_delay",
             anomaly_code="INGESTION_DELAY",
-            severity="critical" if effective_delay > INGESTION_DELAY_CRITICAL_MINUTES else "medium",
-            description=f"数据接收延迟 {effective_delay} 分钟，超过阈值 {INGESTION_DELAY_WARNING_MINUTES} 分钟",
+            severity="critical" if effective_delay > cfg["ingestion_delay_critical_minutes"] else "medium",
+            description=f"数据接收延迟 {effective_delay} 分钟，超过阈值 {cfg['ingestion_delay_warning_minutes']} 分钟",
             evidence={
                 "ingestion_delay_minutes": ingestion_delay,
                 "max_ingestion_lag_minutes": max_ingestion_lag,
                 "effective_delay_minutes": effective_delay,
                 "last_received_at": quality["last_received_at"],
-                "warning_threshold": INGESTION_DELAY_WARNING_MINUTES,
-                "critical_threshold": INGESTION_DELAY_CRITICAL_MINUTES,
+                "warning_threshold": cfg["ingestion_delay_warning_minutes"],
+                "critical_threshold": cfg["ingestion_delay_critical_minutes"],
             },
         )
     freshness = quality["freshness_minutes"]
     if (
-        exp_status == "running"
+        rule_enabled(cfg, "freshness")
+        and exp_status == "running"
         and freshness is not None
-        and freshness > FRESHNESS_WARNING_MINUTES
+        and freshness > cfg["freshness_warning_minutes"]
     ):
         add(
             anomaly_type="data_delay",
             anomaly_code="FRESHNESS_STALE",
-            severity="critical" if freshness > FRESHNESS_CRITICAL_MINUTES else "medium",
+            severity="critical" if freshness > cfg["freshness_critical_minutes"] else "medium",
             description=f"最近曝光事件距今 {freshness} 分钟，数据新鲜度不足",
             evidence={
                 "freshness_minutes": freshness,
                 "last_exposure_at": exposure["last_event_at"],
-                "warning_threshold": FRESHNESS_WARNING_MINUTES,
-                "critical_threshold": FRESHNESS_CRITICAL_MINUTES,
+                "warning_threshold": cfg["freshness_warning_minutes"],
+                "critical_threshold": cfg["freshness_critical_minutes"],
             },
         )
 
     # 5. 指标异常波动：重复事件与不合理增长（仅在分母可靠时计算）
     repeat_ratio = exposure["repeat_event_ratio"]
-    if repeat_ratio is not None and exposure["event_count"] >= 50 and repeat_ratio > DUPLICATE_EVENT_RATIO_WARNING:
+    if rule_enabled(cfg, "repeat_exposure") and repeat_ratio is not None and exposure["event_count"] >= 50 and repeat_ratio > cfg["duplicate_event_ratio_warning"]:
         add(
             anomaly_type="metric_deviation",
             anomaly_code="REPEAT_EXPOSURE_HIGH",
             severity="medium",
-            description=f"重复曝光事件占比 {repeat_ratio:.1%}，超过阈值 {DUPLICATE_EVENT_RATIO_WARNING:.1%}",
+            description=f"重复曝光事件占比 {repeat_ratio:.1%}，超过阈值 {cfg['duplicate_event_ratio_warning']:.1%}",
             evidence={
                 "repeat_event_ratio": repeat_ratio,
                 "exposure_event_count": exposure["event_count"],
@@ -265,19 +268,19 @@ def evaluate_health(
     distribution = metrics["event_distribution"]
     previous = [b["exposure_events"] for b in distribution[:-1]]
     current_exposure = distribution[-1]["exposure_events"] if distribution else 0
-    if previous and current_exposure >= EVENT_SPIKE_MIN_COUNT:
+    if rule_enabled(cfg, "event_spike") and previous and current_exposure >= cfg["event_spike_min_count"]:
         avg_prev = sum(previous) / len(previous)
-        if avg_prev > 0 and current_exposure > avg_prev * EVENT_SPIKE_FACTOR:
+        if avg_prev > 0 and current_exposure > avg_prev * cfg["event_spike_factor"]:
             add(
                 anomaly_type="metric_deviation",
                 anomaly_code="EXPOSURE_EVENT_SPIKE",
                 severity="medium",
-                description=f"最近时段曝光事件 {current_exposure} 条，为前序均值 {avg_prev:.1f} 的 {EVENT_SPIKE_FACTOR} 倍以上",
+                description=f"最近时段曝光事件 {current_exposure} 条，为前序均值 {avg_prev:.1f} 的 {cfg['event_spike_factor']} 倍以上",
                 evidence={
                     "current_bucket_exposure_events": current_exposure,
                     "previous_average": round(avg_prev, 3),
-                    "factor_threshold": EVENT_SPIKE_FACTOR,
-                    "min_count": EVENT_SPIKE_MIN_COUNT,
+                    "factor_threshold": cfg["event_spike_factor"],
+                    "min_count": cfg["event_spike_min_count"],
                 },
             )
 
@@ -286,7 +289,7 @@ def evaluate_health(
     observed_end = _as_utc(experiment.start_at)
     if observed_end is not None and experiment.observation_window_minutes:
         observed_end = observed_end + timedelta(minutes=experiment.observation_window_minutes)
-    if exp_status in ("running", "paused") and (
+    if rule_enabled(cfg, "experiment_overdue") and exp_status in ("running", "paused") and (
         (end_at is not None and now > end_at)
         or (observed_end is not None and now > observed_end)
     ):
@@ -313,9 +316,9 @@ def evaluate_health(
         status = "warning"
     elif total_assigned == 0 and valid_exposed == 0:
         status = "unavailable"
-    elif valid_exposed < MIN_SAMPLE_FOR_METRIC or not srm["sufficient"]:
+    elif valid_exposed < cfg["min_sample_for_metric"] or not srm["sufficient"]:
         status = "insufficient_data"
-        limitations.append(f"有效曝光人数 {valid_exposed}，低于指标判断最低样本 {MIN_SAMPLE_FOR_METRIC}")
+        limitations.append(f"有效曝光人数 {valid_exposed}，低于指标判断最低样本 {cfg['min_sample_for_metric']}")
     elif candidates:
         status = "warning"
     else:
@@ -331,12 +334,14 @@ def evaluate_health(
         "window_end": now.isoformat(),
         "as_of": now.isoformat(),
         "metrics": metrics,
-        "definitions": definitions(window_start, now),
+        "definitions": definitions(window_start, now, rule_version=MONITORING_RULE_VERSION, config=cfg),
         "limitations": limitations,
         "srm": srm,
         "detected_codes": sorted({c["anomaly_code"] for c in candidates}),
         "candidates": candidates,
         "rule_version": MONITORING_RULE_VERSION,
+        "strategy_id": strategy_id,
+        "strategy_version": strategy_version,
         "data_source": metrics["data_source"],
         "created_by": actor,
         "inspection_run_id": str(inspection_run_id) if inspection_run_id else None,
@@ -356,6 +361,8 @@ def evaluate_health(
             limitations=limitations,
             detected_codes=result["detected_codes"],
             rule_version=MONITORING_RULE_VERSION,
+            strategy_id=strategy_id,
+            strategy_version=strategy_version,
             data_source=metrics["data_source"],
             created_by=actor,
         )

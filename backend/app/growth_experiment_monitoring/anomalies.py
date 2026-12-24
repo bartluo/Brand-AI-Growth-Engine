@@ -152,6 +152,8 @@ def reconcile_anomalies(
     brand_id = uuid.UUID(evaluation["brand_id"])
     experiment_id = uuid.UUID(evaluation["experiment_id"])
     candidates = evaluation["candidates"]
+    strategy_id = evaluation.get("strategy_id")
+    strategy_version = evaluation.get("strategy_version")
     detected_keys: set[str] = set()
     created = 0
     updated = 0
@@ -186,6 +188,8 @@ def reconcile_anomalies(
                 last_detected_at=now,
                 last_check_id=check_id,
                 rule_version=MONITORING_RULE_VERSION,
+                strategy_id=strategy_id,
+                strategy_version=strategy_version,
                 description=candidate["description"],
                 evidence=candidate["evidence"],
                 occurrence_count=1,
@@ -231,6 +235,8 @@ def reconcile_anomalies(
             anomaly.description = candidate["description"]
             anomaly.evidence = candidate["evidence"]
             anomaly.rule_version = MONITORING_RULE_VERSION
+            anomaly.strategy_id = strategy_id
+            anomaly.strategy_version = strategy_version
             anomaly.occurrence_count += 1
             if previous_status == "resolved":
                 anomaly.status = "reopened"

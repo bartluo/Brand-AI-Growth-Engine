@@ -158,6 +158,11 @@ from app.models.growth_experiment_monitoring import (
     GrowthExperimentHealthCheck,
     GrowthExperimentInspectionRun,
 )
+from app.models.growth_experiment_monitoring_policy import (
+    GrowthExperimentMonitoringPolicy,
+    GrowthExperimentMonitoringPolicyAudit,
+    GrowthExperimentMonitoringPolicyVersion,
+)
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -230,4 +235,7 @@ __all__ = [
     # P4-M30 增长实验运行监控与异常治理
     "GrowthExperimentInspectionRun", "GrowthExperimentHealthCheck",
     "GrowthExperimentAnomaly", "GrowthExperimentAnomalyHistory",
+    # P4-M31 实验监控策略与版本治理
+    "GrowthExperimentMonitoringPolicy", "GrowthExperimentMonitoringPolicyVersion",
+    "GrowthExperimentMonitoringPolicyAudit",
 ]

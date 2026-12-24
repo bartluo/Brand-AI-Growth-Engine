@@ -186,6 +186,7 @@ export type ActionCode =
   | "create_authority" | "check_authority"
   | "generate_content" | "audit_content" | "publish_content"
   | "run_report"
+  | "approve_monitoring_policy"
   | "all_writes"; // 所有写操作的超集
 
 const ACTION_ROLES: Record<ActionCode, string[]> = {
@@ -223,6 +224,8 @@ const ACTION_ROLES: Record<ActionCode, string[]> = {
   publish_content:   ["super_admin", "org_admin", "brand_manager"],
 
   run_report:        ["super_admin", "org_admin", "brand_manager", "analyst"],
+
+  approve_monitoring_policy: ["super_admin", "org_admin", "brand_manager"],
 
   all_writes:        ["super_admin", "org_admin", "brand_manager", "content_editor"],
 };
@@ -267,5 +270,6 @@ export const ACTION_HINTS: Record<ActionCode, string> = {
   audit_content:     "内容审核",
   publish_content:   "发布内容",
   run_report:        "运行报告",
+  approve_monitoring_policy: "审批实验监控策略",
   all_writes:        "写操作",
 };

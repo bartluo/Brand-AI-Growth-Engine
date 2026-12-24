@@ -24,6 +24,7 @@ from app.growth_experiment_monitoring import health as health_service
 from app.growth_experiment_monitoring import inspection as inspection_service
 from app.growth_experiment_monitoring import metrics as metrics_service
 from app.growth_experiment_monitoring.anomalies import MonitoringError
+from app.growth_experiment_monitoring.policy import resolve_active_policy
 from app.growth_experiment_monitoring.rules import (
     DEFAULT_WINDOW_MINUTES,
     MONITORING_RULE_VERSION,
@@ -60,15 +61,22 @@ def _brand_ok(auth, brand_id: uuid.UUID) -> None:
 def get_experiment_health(
     request: Request,
     experiment_id: uuid.UUID,
-    window_minutes: int = Query(default=DEFAULT_WINDOW_MINUTES, ge=1, le=1440),
+    window_minutes: int | None = Query(default=None, ge=1, le=1440),
     db=Depends(get_db),
 ):
     """实验健康度查询（实时计算，不写回 M28 快照）。"""
     auth = get_auth_context(request)
     experiment = _experiment_or_404(db, auth, experiment_id)
+    resolved = resolve_active_policy(db, experiment.brand_id)
     result = health_service.evaluate_health(
-        db, experiment, window_minutes=window_minutes, actor=str(auth.user_id or auth.api_key_id or "system")
+        db, experiment, window_minutes=window_minutes, actor=str(auth.user_id or auth.api_key_id or "system"),
+        policy_config=resolved.config, strategy_id=resolved.strategy_id, strategy_version=resolved.strategy_version,
     )
+    result["active_strategy"] = {
+        "strategy_id": resolved.strategy_id,
+        "strategy_version": resolved.strategy_version,
+        "source": resolved.source,
+    }
     last_inspection = inspection_service.last_inspection_at(db, experiment.brand_id, experiment.id)
     result["last_inspection_at"] = last_inspection.isoformat() if last_inspection else None
     result["unresolved_anomaly_count"] = db.scalar(
@@ -103,11 +111,20 @@ def get_experiment_traffic(
     """实验流量分配与样本比例异常查询结果（不修改实验配置）。"""
     auth = get_auth_context(request)
     experiment = _experiment_or_404(db, auth, experiment_id)
-    evaluation = health_service.evaluate_health(db, experiment, actor=str(auth.user_id or auth.api_key_id or "system"))
+    resolved = resolve_active_policy(db, experiment.brand_id)
+    evaluation = health_service.evaluate_health(
+        db, experiment, actor=str(auth.user_id or auth.api_key_id or "system"),
+        policy_config=resolved.config, strategy_id=resolved.strategy_id, strategy_version=resolved.strategy_version,
+    )
     return {
         "brand_id": evaluation["brand_id"],
         "experiment_id": evaluation["experiment_id"],
         "rule_version": MONITORING_RULE_VERSION,
+        "active_strategy": {
+            "strategy_id": resolved.strategy_id,
+            "strategy_version": resolved.strategy_version,
+            "source": resolved.source,
+        },
         "srm": evaluation["srm"],
         "variants": evaluation["metrics"]["variants"],
         "assignment": evaluation["metrics"]["assignment"],

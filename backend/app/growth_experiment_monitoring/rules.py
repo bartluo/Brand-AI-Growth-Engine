@@ -89,11 +89,16 @@ def chi_square_sf(statistic: float, df: int) -> float:
 def srm_check(
     assignments: dict[str, int],
     weights: dict[str, int],
+    *,
+    min_assignments: int = SRM_MIN_ASSIGNMENTS,
+    min_expected_per_variant: int = SRM_MIN_EXPECTED_PER_VARIANT,
+    alpha: float = SRM_ALPHA,
+    critical_alpha: float = SRM_CRITICAL_ALPHA,
 ) -> dict[str, Any]:
     """样本比例异常（SRM）检测。
 
-    适用条件：变体数 >= 2、总分配样本 >= 200、每个变体期望样本 >= 5。
-    自由度 df = k - 1，显著性水平 alpha = 0.001（critical 阈值 1e-6）。
+    适用条件：变体数 >= 2、总分配样本 >= min_assignments、每个变体期望样本 >= min_expected_per_variant。
+    自由度 df = k - 1，显著性水平 alpha（默认 0.001，critical 阈值默认 1e-6）。
     条件不满足时返回 applicable=False 且不给出异常结论。
     """
     total = sum(assignments.values())
@@ -105,10 +110,10 @@ def srm_check(
         "sufficient": False,
         "total_assignments": total,
         "df": df,
-        "alpha": SRM_ALPHA,
-        "critical_alpha": SRM_CRITICAL_ALPHA,
-        "min_assignments": SRM_MIN_ASSIGNMENTS,
-        "min_expected_per_variant": SRM_MIN_EXPECTED_PER_VARIANT,
+        "alpha": alpha,
+        "critical_alpha": critical_alpha,
+        "min_assignments": min_assignments,
+        "min_expected_per_variant": min_expected_per_variant,
         "chi_square": None,
         "p_value": None,
         "anomaly": False,
@@ -124,10 +129,10 @@ def srm_check(
     base["expected_ratios"] = expected_ratios
     base["actual_ratios"] = actual_ratios
     expected_counts = {vid: total * ratio for vid, ratio in expected_ratios.items()}
-    if total < SRM_MIN_ASSIGNMENTS or min(expected_counts.values()) < SRM_MIN_EXPECTED_PER_VARIANT:
+    if total < min_assignments or min(expected_counts.values()) < min_expected_per_variant:
         base["reason"] = (
-            f"样本不足：需总分配 >= {SRM_MIN_ASSIGNMENTS} 且各变体期望 >= "
-            f"{SRM_MIN_EXPECTED_PER_VARIANT}，当前总分配 {total}"
+            f"样本不足：需总分配 >= {min_assignments} 且各变体期望 >= "
+            f"{min_expected_per_variant}，当前总分配 {total}"
         )
         return base
     chi2 = sum(
@@ -141,17 +146,31 @@ def srm_check(
         chi_square=round(chi2, 6),
         p_value=p_value,
         expected_counts={k: round(v, 3) for k, v in expected_counts.items()},
-        anomaly=p_value < SRM_ALPHA,
-        severity=("critical" if p_value < SRM_CRITICAL_ALPHA else "high") if p_value < SRM_ALPHA else None,
+        anomaly=p_value < alpha,
+        severity=("critical" if p_value < critical_alpha else "high") if p_value < alpha else None,
         interpretation="统计异常仅标记风险并提供证据，不直接等同于实验结果无效，不自动修改实验",
     )
     return base
 
 
-def definitions(window_start: Any, window_end: Any) -> dict[str, Any]:
+def definitions(
+    window_start: Any,
+    window_end: Any,
+    *,
+    rule_version: str | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """监控指标口径定义（与 M28 分析同口径，绝不回写 M28 快照）。"""
+    cfg = config or {}
+    srm_min = cfg.get("srm_min_assignments", SRM_MIN_ASSIGNMENTS)
+    srm_expected = cfg.get("srm_min_expected_per_variant", SRM_MIN_EXPECTED_PER_VARIANT)
+    srm_a = cfg.get("srm_alpha", SRM_ALPHA)
+    fresh_w = cfg.get("freshness_warning_minutes", FRESHNESS_WARNING_MINUTES)
+    fresh_c = cfg.get("freshness_critical_minutes", FRESHNESS_CRITICAL_MINUTES)
+    delay_w = cfg.get("ingestion_delay_warning_minutes", INGESTION_DELAY_WARNING_MINUTES)
+    delay_c = cfg.get("ingestion_delay_critical_minutes", INGESTION_DELAY_CRITICAL_MINUTES)
     return {
-        "rule_version": MONITORING_RULE_VERSION,
+        "rule_version": rule_version or MONITORING_RULE_VERSION,
         "data_source": "growth_experiment_assignments_and_events",
         "window": f"[{window_start.isoformat() if window_start else '—'}, {window_end.isoformat() if window_end else '—'})",
         "assignment": "按 (experiment_id, visitor_id) 唯一分配记录统计；唯一性由数据库约束保证",
@@ -160,10 +179,10 @@ def definitions(window_start: Any, window_end: Any) -> dict[str, Any]:
         "conversion_rate": "有效曝光去重访客为分母、其中转化去重访客为分子；分母为 0 时返回 None，非零零转化返回 0.0",
         "conversion_state": "observed=有有效转化；unverified=有曝光但零转化且采集链路无缺失证据；no_exposure=无有效曝光；missing_collection=采集链路缺失",
         "srm": (
-            f"{SRM_METHOD}；df=k-1；总分配 >= {SRM_MIN_ASSIGNMENTS} 且各变体期望 >= "
-            f"{SRM_MIN_EXPECTED_PER_VARIANT}；alpha={SRM_ALPHA}；仅标记风险与证据"
+            f"{SRM_METHOD}；df=k-1；总分配 >= {srm_min} 且各变体期望 >= "
+            f"{srm_expected}；alpha={srm_a}；仅标记风险与证据"
         ),
-        "freshness": f"warning > {FRESHNESS_WARNING_MINUTES} 分钟，critical > {FRESHNESS_CRITICAL_MINUTES} 分钟",
-        "ingestion_delay": f"warning > {INGESTION_DELAY_WARNING_MINUTES} 分钟，critical > {INGESTION_DELAY_CRITICAL_MINUTES} 分钟",
+        "freshness": f"warning > {fresh_w} 分钟，critical > {fresh_c} 分钟",
+        "ingestion_delay": f"warning > {delay_w} 分钟，critical > {delay_c} 分钟",
         "causality": "监控结果只描述数据状态与相关变化，不构成因果证明，不自动修改实验或执行动作",
     }
