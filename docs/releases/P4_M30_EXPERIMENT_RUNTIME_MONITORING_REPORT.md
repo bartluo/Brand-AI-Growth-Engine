@@ -272,3 +272,13 @@ M28 分流/统计/快照语义、M29 决策执行闭环、M15 决策与 M16 计�
   - `Database Migrations (Alembic + pgvector)`：**success**
 - 最终 HEAD 为本次回填提交；基线 `29951a33b4857ff65f4fc422c9ad7ee4cb1a4646` → 最终 HEAD，功能提交、测试提交、报告提交与回填提交的 CI 三 Job 均为 success。未启动 M31，等待负责人验收。
 
+## 13. P4-M30-R2 前端巡检处理中幂等键保留修复
+
+- 问题原因：`runInspection()` 在 API 请求成功时无条件清理 `inspectionKeyRef.current` 与 `inspectionKey`；服务端返回 `in_progress: true`（或 `status` 为 `pending`/`running`）时原巡检任务仍在处理中，清理幂等键会导致用户再次点击生成新 UUID，从而可能创建第二条巡检任务。
+- 修复行为：仅当服务端返回终态结果时清理幂等键与 React state；返回 `in_progress === true` 或 `status` 为 `pending`/`running` 时保留 `inspectionKeyRef` 与 `inspectionKey`，结束 loading 并提示「原巡检仍在处理中」，再次点击沿用同一 `Idempotency-Key`；请求异常时继续沿用原键；保留 `inspectionInFlightRef` 防重复提交保护；未修改任何后端逻辑或迁移。
+- 新增测试：[m30.monitoring.test.tsx](file:///D:/Brand%20AI%20Growth%20Engine/frontend/src/app/experiments/__tests__/m30.monitoring.test.tsx) 增加 3 项 R2 用例，基于真实请求 headers 与组件状态断言：处理中保留键并复用、未带 `in_progress` 标识的 `pending` 状态保留键、网络失败重试复用原键且进行中重复点击仅发出一次请求；终态后清理并生成新键。
+- 测试结果：M30 前端专项 **14 passed**；前端全量 **26 文件 629 passed**，`tsc --noEmit` 与 `npm run build` 通过；后端全量 `pytest -q` 退出码 0（既有 3 skipped），未受影响。
+- 提交 SHA：`9f08dce` `fix(m30): preserve inspection idempotency key while running`；`fece9eb` `test(m30): cover in-progress inspection retry key reuse`；本 R2 报告提交（见下）。
+- CI Run `51589386755`（HEAD `fece9eb26d9c38804c56eb5600bcc6f58eca5b72`）：`Backend Tests (pytest)` **success**、`Frontend Checks (tsc + Vitest + Next build)` **success**、`Database Migrations (Alembic + pgvector)` **success**。
+- R2 最终 HEAD 与报告提交 CI 结果：待本次报告提交后回填。
+
