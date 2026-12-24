@@ -1511,6 +1511,43 @@ async def recover_stale_governance_runs(ctx: dict) -> dict:
     return result
 
 
+# P4-M30：实验运行监控自动巡检与租约恢复
+async def run_experiment_monitoring(ctx: dict) -> dict:
+    """P4-M30：按品牌隔离生成到期巡检槽位并原子领取执行。"""
+    from app.growth_experiment_monitoring.inspection import run_due_inspections
+
+    db = SessionLocal()
+    try:
+        result = run_due_inspections(db, worker_id="experiment-monitor")
+    except Exception as exc:  # noqa: BLE001 - 周期任务失败必须留日志，交由 ARQ 重试
+        db.rollback()
+        logger.exception("experiment monitoring dispatch failed")
+        return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        db.close()
+    logger.info("experiment monitoring dispatch: %s", result)
+    return result
+
+
+async def recover_stale_experiment_monitoring(ctx: dict) -> dict:
+    """P4-M30：回收租约过期的实验巡检任务，支持 Worker 失败后恢复。"""
+    from app.growth_experiment_monitoring.inspection import (
+        recover_stale_inspection_runs,
+    )
+
+    db = SessionLocal()
+    try:
+        result = recover_stale_inspection_runs(db)
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.exception("experiment monitoring stale recovery failed")
+        return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        db.close()
+    return result
+
+
 # P4-M25：Worker 生命周期钩子（延迟导入，避免循环依赖；观测失败不阻断 Worker）
 async def _m25_on_startup(ctx: dict) -> None:
     from app.automation_operations import worker as operations_worker
@@ -1608,6 +1645,9 @@ class WorkerSettings:
         run_governance_schedules,
         recover_stale_governance_runs,
         _m25_heartbeat_tick,
+        # P4-M30：增长实验运行监控自动巡检与租约恢复
+        run_experiment_monitoring,
+        recover_stale_experiment_monitoring,
     ]
     # P4-M10：数据库是排期事实来源，Worker 重启后仍可由周期扫描恢复。
     # P4-M12：数据源同步同样以数据库任务记录为准，按到期时间增量补采。
@@ -1633,6 +1673,9 @@ class WorkerSettings:
     max_jobs = int(os.getenv("ARQ_MAX_JOBS", "16"))
     # P4-M27: 容量快照与自动保护周期任务
     cron_jobs.append(cron(_m27_capacity_tick, second={0, 30}))
+    # P4-M30：实验运行监控自动巡检 + 租约过期恢复
+    cron_jobs.append(cron(run_experiment_monitoring, second={0, 30}))
+    cron_jobs.append(cron(recover_stale_experiment_monitoring, second=45))
     # P4-M25：Worker 运行状态观测（启动登记新实例 / 关闭标记停止 / 任务结果计数）
     on_startup = _m25_on_startup
     on_shutdown = _m25_on_shutdown
