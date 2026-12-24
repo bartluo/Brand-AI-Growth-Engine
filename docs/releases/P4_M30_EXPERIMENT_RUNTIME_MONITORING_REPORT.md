@@ -264,6 +264,11 @@ M28 分流/统计/快照语义、M29 决策执行闭环、M15 决策与 M16 计�
 
 - `8875113` `fix(m30): make manual inspections idempotent`
 - `4a1a14e` `test(m30): cover manual inspection idempotency and isolation`
-- 本报告 R1 更新提交（与功能/测试提交分离）
-- CI Run 与三 Job 实际结果：待最终回填。
+- `d55f2a5` `docs(m30): update R1 correction report`
+- 本报告 R1 最终回填提交（验收终态 HEAD，功能/测试/报告分离）
+- CI Run `51583364774`（R1 报告提交 HEAD `d55f2a5b112867a9b0fa0b1bb24a87a327f606db`）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 最终 HEAD 为本次回填提交；基线 `29951a33b4857ff65f4fc422c9ad7ee4cb1a4646` → 最终 HEAD，功能提交、测试提交、报告提交与回填提交的 CI 三 Job 均为 success。未启动 M31，等待负责人验收。
 
