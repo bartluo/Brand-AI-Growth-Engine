@@ -116,6 +116,11 @@ vi.mock("@/lib/api", () => ({
         return { id, status: resource };
       }
     }
+    // P4-M30：监控面板默认返回空数据，专项流程见 m30.monitoring.test.tsx
+    if (url.startsWith("/api/v1/growth-experiment-monitoring/")) {
+      if (url.includes("/health")) return { status: "unavailable", detected_codes: [], limitations: [], metrics: { exposure: {}, conversion: {}, data_quality: {}, variants: [] }, srm: {} };
+      return { items: [], total: 0 };
+    }
     throw new Error(`unexpected ${method} ${url}`);
   }),
 }));
