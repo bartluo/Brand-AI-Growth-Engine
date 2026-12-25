@@ -519,7 +519,12 @@ def review_recommendation(
     clean_note = (note or "").strip()
     if not clean_note or len(clean_note) > 2000:
         raise GovernanceError("REVIEW_NOTE_REQUIRED", "审核说明不能为空且不得超过 2000 字", 400)
-    row = db.get(GrowthExperimentMonitoringGovernanceRecommendation, recommendation_id)
+    row = db.scalar(
+        select(GrowthExperimentMonitoringGovernanceRecommendation)
+        .where(GrowthExperimentMonitoringGovernanceRecommendation.id == recommendation_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if row is None:
         raise GovernanceError("RECOMMENDATION_NOT_FOUND", "建议不存在", 404)
     require_brand(db, auth, row.brand_id)
@@ -527,6 +532,7 @@ def review_recommendation(
     digest = payload_hash(
         {"recommendation_id": str(recommendation_id), "status": status, "note": clean_note}
     )
+    # 在行锁保护下检查幂等审计与当前状态，避免并发审核基于旧状态通过转换校验
     existing_audit = db.scalar(
         select(GrowthExperimentMonitoringGovernanceRecommendationReview).where(
             GrowthExperimentMonitoringGovernanceRecommendationReview.brand_id == row.brand_id,
@@ -542,21 +548,19 @@ def review_recommendation(
             "review": serialize_review(existing_audit),
             "idempotent_replay": True,
         }
-    if status not in REVIEW_TRANSITIONS.get(row.status, ()):
+    current_status = row.status
+    if status not in REVIEW_TRANSITIONS.get(current_status, ()):
         raise GovernanceError(
             "INVALID_RECOMMENDATION_TRANSITION",
-            f"不允许从 {row.status} 流转到 {status}",
+            f"不允许从 {current_status} 流转到 {status}",
             400,
         )
 
-    previous_status = row.status
-    row.status = status
-    db.flush()
     audit = GrowthExperimentMonitoringGovernanceRecommendationReview(
         brand_id=row.brand_id,
         recommendation_id=row.id,
         action="review",
-        from_status=previous_status,
+        from_status=current_status,
         to_status=status,
         actor=actor,
         note=clean_note,
@@ -565,9 +569,11 @@ def review_recommendation(
     )
     try:
         with db.begin_nested():
+            row.status = status
             db.add(audit)
             db.flush()
     except IntegrityError as exc:
+        db.expire(row)
         raise GovernanceError("IDEMPOTENCY_CONFLICT", "幂等键已被不同参数使用", 409) from exc
     return {
         "recommendation": serialize_recommendation(row),
