@@ -7,6 +7,7 @@ import { useBrands } from "@/components/use-brands";
 import { EmptyState, ErrorState, LoadingState, MetricCard } from "@/components/states";
 import ExperimentMonitoringPanel from "./ExperimentMonitoringPanel";
 import ExperimentPolicyPanel from "./ExperimentPolicyPanel";
+import ExperimentGovernancePanel from "./ExperimentGovernancePanel";
 
 const API = "/api/v1/experiments";
 // P4-M29：实验决策 → 执行计划闭环接口
@@ -1236,6 +1237,12 @@ export default function ExperimentsPanel() {
               />
 
               <ExperimentPolicyPanel
+                brandId={brandId ?? null}
+                canWrite={canWrite}
+                canApprove={payloadCanAction("approve_monitoring_policy")}
+              />
+
+              <ExperimentGovernancePanel
                 brandId={brandId ?? null}
                 canWrite={canWrite}
                 canApprove={payloadCanAction("approve_monitoring_policy")}
