@@ -1,0 +1,177 @@
+# P4-M33 治理建议实施追踪与效果复验交付报告
+
+- 验收基线 HEAD：`73b5ab45efecde36689d4327436d00d57d9fcdda`（P4-M32-R1 关闭后的 master）
+- 分支：`master`
+- 阶段定位：在 M32 治理建议、M31 策略版本/审批/发布审计、M30 巡检与异常历史基础上建立「实施证据追踪 → 实施前后效果复验 → 人工复核闭环」，不重做 M30/M31/M32，不修改已关闭阶段语义。
+
+## 1. 功能范围
+
+### 1.1 实施证据追踪与状态机
+
+新增 `GrowthExperimentMonitoringGovernanceImplementation`（表 `growth_experiment_monitoring_governance_implementations`），至少包含 `brand_id`、`recommendation_id`、`implementation_code`、`description`、`owner_actor`、`created_by`、`created_at`、`policy_id`、`before_policy_version_id/version`、`after_policy_version_id/version`、`publish_audit_id`、`effective_from`、`status`、`evidence_status`、`notes`、`payload`、`idempotency_key` 与审计字段。
+
+状态机（`IMPLEMENTATION_TRANSITIONS`）：
+
+- `planned → awaiting_policy_release | insufficient_evidence | rejected | cancelled`
+- `awaiting_policy_release → awaiting_verification | insufficient_evidence | rejected | cancelled`
+- `awaiting_verification → verified | insufficient_evidence | rejected | cancelled`
+- `insufficient_evidence → awaiting_verification | rejected | cancelled`
+- `verified / rejected / cancelled`：终态
+
+证据完整性状态：`incomplete / complete / insufficient_evidence`。只有 M32 已接受（`accepted`）的建议允许创建实施记录；一条建议可创建多次实施尝试，每次保留完整历史。实施人、创建人、审核人、发布时间均来自服务端 `AuthContext` 与 M31 真实审计，客户端无法伪造。
+
+### 1.2 与 M31 策略版本的只读关联
+
+`evaluate_evidence()` 只读校验 M31 真实对象，绝不写 M31 表：
+
+1. `policy_id` 存在且属于当前品牌。
+2. `before_policy_version_id`、`after_policy_version_id` 存在且属于该 policy 与当前品牌。
+3. 前后版本均经 M31 正常审批与发布（`active/archived`、`approved`、`published_by`、`published_at`、`effective_from` 齐全），禁止 draft/pending_review 伪装实施。
+4. 新版本发布审计 `action="publish"`、`to_status="active"` 与 `version_id`、`actor`、`payload.effective_from`、`payload.previous_version_id` 完全匹配。
+5. 版本号顺序与 `strategy_id` 一致，实施记录 `effective_from` 与 M31 版本 `effective_from` 一致。
+6. 关联成功后一次性填充证据字段并进入 `awaiting_policy_release`；数据库触发器禁止证据字段被覆盖或删除。
+
+### 1.3 实施前后效果复验
+
+复用 M32 `governance_metrics.load_dataset()`、`governance_effectiveness._version_stats()`、`feedback_distribution()` 与统一窗口/口径定义：
+
+- 窗口硬约束：`before_window_end <= effective_from <= after_window_start`；策略生效前数据不得计入实施后窗口。
+- 前后窗口使用一致品牌、异常类型、策略版本过滤口径；分别按前后版本 `strategy_id/version` 加载数据。
+- 输出：巡检样本量（成功/失败/数据不足/终态）、异常数量与严重程度分布、巡检失败率、数据不可用率、已反馈异常数量、误报比例及分母（**仅已反馈异常**，明确 `excluded_unfed_anomalies`）、异常恢复情况与中位/P95 恢复耗时、cohort 重叠度（Jaccard）、数据完整性与 `comparison_status`。
+- 充分性门槛：任一侧终态运行 < 2 或 cohort Jaccard < 0.5 → `data_sufficiency="insufficient_data"`、`comparison_status="insufficient_data"`、`conclusion="insufficient_data"`；反馈或恢复样本欠缺 → `limited_observational` + `inconclusive`。
+- 仅在可比且指标完整时，基于严重异常比例、巡检失败率、数据不可用率、误报比例的变化形成观察性结论 `observed_improvement / observed_regression / no_observed_improvement / inconclusive`；从不把异常数量减少直接解释为策略有效，不把数据缺失或巡检失败解释为风险下降。
+- 完整保留分子、分母、窗口、过滤条件、缺失证据与 `limitations`，并附 `CAUSALITY_DISCLAIMER`。
+
+### 1.4 人工复核与职责分离
+
+复验结论支持 `observed_improvement / no_observed_improvement / observed_regression / inconclusive / insufficient_data`；每条复验记录包含执行人、执行时间、实施记录 ID、前后版本、前后窗口、数据充分性、统计结果、证据引用、结论、局限性、人工复核状态/复核人/复核时间/复核意见。
+
+- 复核需 `growth.monitoring_policy_approve` 权限，身份来自服务端 `AuthContext`；实施记录创建者（`created_by`/`owner_actor`）与复验执行者（`executed_by`）均不得复核自己的复验结论，否则 403 `SEPARATION_OF_DUTIES_VIOLATION`。
+- 未复核结果 `is_final_conclusion=false`、`final_conclusion=null`；只有 `confirmed` 后成为最终结论，并在存在人工确认复验后允许实施记录进入 `verified`。
+- 复核操作有权限检查、幂等键、行级锁与追加式审计；并发异键审核不会覆盖状态（一个 200，一个 409 `ALREADY_REVIEWED`）。
+- 复验结论不自动修改 M32 建议状态，不自动改变 M31 策略状态。
+
+### 1.5 不可变复验快照与历史追踪
+
+`GrowthExperimentMonitoringGovernanceVerification` 保存实施记录引用、策略版本引用、观察窗口、数据范围、指标定义、分子分母、样本量、cohort 信息、计算时间、结论、证据哈希（`evidence_hash = payload_hash(snapshot_body)`）与关键证据缺失清单。数据库 `BEFORE UPDATE/DELETE` 触发器禁止改写或删除；重新复验生成新快照，不覆盖旧结果；人工复核通过独立追加表 `GrowthExperimentMonitoringGovernanceVerificationReview` 表达，复核历史可追溯。
+
+### 1.6 前端工作台
+
+`frontend/src/app/experiments/ExperimentImplementationPanel.tsx` 挂载于 `ExperimentsPanel.tsx`，全部通过真实 `apiFetch` Client：
+
+- 治理建议实施列表（仅 accepted 建议可选）、实施详情与创建。
+- M31 策略版本只读关联信息、证据完整性校验结果、实施前后效果比较、分子分母、cohort、缺失证据与局限性。
+- 复验历史、人工复核确认/驳回、数据不足和不可比较原因展示、明确统计口径与观察性结论免责声明。
+- 品牌切换清空旧品牌数据并丢弃过期响应；loading/empty/error/retry 完整；`submittingRef` 重复提交保护、写操作二次确认、每次提交新幂等键；不提供 M31 策略编辑/发布快捷操作，不把未经人工复核的结果显示为最终结论。
+
+## 2. 新增与修改文件
+
+### 新增（后端）
+
+| 文件 | 职责 |
+| --- | --- |
+| `backend/app/models/growth_experiment_monitoring_implementation_verification.py` | 4 张 M33 模型与状态/结论常量 |
+| `backend/alembic/versions/0041_monitoring_implementation_verification.py` | 0041 迁移、唯一约束、索引与不可变/追加式触发器 |
+| `backend/app/growth_experiment_monitoring/implementation_tracking.py` | 实施记录、M31 只读证据校验、状态机、更正与追加式审计 |
+| `backend/app/growth_experiment_monitoring/implementation_verification.py` | 复验统计、观察性结论、不可变快照与人工复核 |
+| `backend/app/schemas/growth_experiment_monitoring_implementation_verification.py` | 严格 Pydantic Schema（`extra="forbid"`） |
+| `backend/app/routers/growth_experiment_monitoring_implementation_verification.py` | 真实 FastAPI 路由 |
+
+### 修改（后端）
+
+- `backend/app/main.py`：注册 M33 路由。
+- `backend/app/models/__init__.py`：导出 4 个新模型。
+
+### 新增与修改（前端）
+
+- 新增 `frontend/src/app/experiments/ExperimentImplementationPanel.tsx`。
+- 修改 `frontend/src/app/experiments/ExperimentsPanel.tsx`：挂载实施追踪与效果复验工作台。
+
+### 测试文件
+
+- `backend/tests/test_p4_m33_implementation_verification.py`
+- `frontend/src/app/experiments/__tests__/m33.implementation.test.tsx`
+
+## 3. API 清单
+
+前缀：`/api/v1/growth-experiment-monitoring/implementation-verification`
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/implementations` | `content.edit` + `Idempotency-Key` | 创建实施记录（要求 accepted 建议） |
+| GET | `/implementations` | `content.view` | 实施记录列表（品牌过滤） |
+| GET | `/implementations/{implementation_id}` | `content.view` | 实施记录详情、证据校验与审计历史 |
+| POST | `/implementations/{implementation_id}/policy-link` | `content.edit` + `Idempotency-Key` | 只读关联 M31 前后版本与发布审计 |
+| GET | `/implementations/{implementation_id}/evidence-check` | `content.view` | 实施证据完整性校验 |
+| POST | `/implementations/{implementation_id}/status` | `content.edit` + `Idempotency-Key` | 状态机流转（含人工复核门槛） |
+| POST | `/implementations/{implementation_id}/corrections` | `content.edit` + `Idempotency-Key` | 证据更正（追加审计，不覆盖历史） |
+| POST | `/implementations/{implementation_id}/verifications` | `content.edit` + `Idempotency-Key` | 创建实施前后复验与不可变快照 |
+| GET | `/implementations/{implementation_id}/verifications` | `content.view` | 复验历史 |
+| GET | `/verifications/{verification_id}` | `content.view` | 复验快照详情与复核历史 |
+| POST | `/verifications/{verification_id}/review` | `growth.monitoring_policy_approve` + `Idempotency-Key` | 人工复核（职责分离、幂等、审计） |
+| GET | `/implementations/{implementation_id}/history` | `content.view` | 实施审计与复验联合历史 |
+
+## 4. 数据库迁移
+
+0041 迁移（`down_revision = "0040"`）仅持久化 M33 新增对象：
+
+1. `growth_experiment_monitoring_governance_implementations`：唯一约束 `(brand_id, implementation_code)`、`(brand_id, idempotency_key)`；外键指向 M32 建议、M31 策略/版本/发布审计；`BEFORE DELETE` 禁止删除，`BEFORE UPDATE` 仅允许 `planned → awaiting_policy_release` 时一次性绑定策略证据，核心证据字段与已绑定证据不可覆盖，仅允许 `status/evidence_status/notes/updated_at` 变更。
+2. `growth_experiment_monitoring_governance_implementation_audits`：唯一约束 `(brand_id, action, idempotency_key)`；`BEFORE UPDATE/DELETE` 追加式保护。
+3. `growth_experiment_monitoring_governance_verifications`：唯一约束 `(brand_id, idempotency_key)`、索引 `(implementation_id, executed_at)`；`BEFORE UPDATE/DELETE` 不可变快照保护。
+4. `growth_experiment_monitoring_governance_verification_reviews`：唯一约束 `(brand_id, action, idempotency_key)`；`BEFORE UPDATE/DELETE` 追加式保护。
+
+全部业务表含 `brand_id`，外键完整；`downgrade()` 逆序删除触发器、函数、索引与表；未修改 M30/M31/M32 既有历史迁移。
+
+## 5. 实施追踪与复验口径
+
+| 项目 | 口径 |
+| --- | --- |
+| 窗口 | 左闭右开 `[start, end)`，最大 366 天；前窗结束 ≤ `effective_from` ≤ 后窗开始 |
+| 巡检终态 | `succeeded / failed / insufficient_data`；`pending/running` 视为数据不完整 |
+| 巡检失败率 | `failed` 终态数 / 终态运行数 |
+| 数据不可用率 | `failed + insufficient_data` 终态数 / 终态运行数 |
+| 严重异常比例 | 窗口内 `high/critical` 已发现异常数 / 已发现异常数 |
+| 误报比例 | 最新反馈为 `false_positive` 的已反馈异常去重数 / **仅已反馈异常去重数**（未反馈异常明确排除） |
+| 恢复耗时 | `resolved_at - first_detected_at`，仅已恢复异常，输出中位与 P95 |
+| cohort 可比性 | 前后终态运行覆盖实验集合 Jaccard ≥ 0.5 且单侧终态运行 ≥ 2 |
+| 数据充分性 | 不满足样本/cohort → `insufficient_data`；反馈/恢复欠缺 → `limited_observational` |
+| 结论规则 | 仅观察性结论，基于比率变化；`insufficient_data` 不产生有效性结论；均附因果免责声明 |
+
+## 6. 安全与权限边界
+
+- 读取 `content.view`，实施记录/关联/状态/更正/复验写入 `content.edit`，人工复核 `growth.monitoring_policy_approve`；全局 `BrandAccessMiddleware` + 服务端 `brand_id` 双重品牌隔离，跨品牌实施记录与策略版本访问 403。
+- 全部写接口强制 `Idempotency-Key`；`(brand_id, idempotency_key)` + `payload_hash` 同键同参返回原结果，异参 409 `IDEMPOTENCY_CONFLICT`；行级锁 + SAVEPOINT 保证并发安全与审计失败回滚。
+- 客户端伪造 `created_by / owner_actor / actor / reviewer` 等字段由 `extra="forbid"` 拒绝（422）；身份、时间与审计全部服务端生成。
+- M31 继续作为唯一策略变更权威来源：M33 无创建/提交/审批/发布/回滚 M31 策略的能力，不修改 M32 建议状态与 M31 策略状态。
+
+## 7. 测试结果
+
+- M33 后端专项：`backend/tests/test_p4_m33_implementation_verification.py` **19 passed**（真实 PostgreSQL + 真实 FastAPI），覆盖：accepted 门槛、跨品牌实施记录/策略版本拒绝、不存在策略版本拒绝、未发布版本拒绝、M31 正常发布版本正确关联、生效时间窗口边界、样本/cohort 不足返回 `insufficient_data`、未反馈异常排除误报分母、快照不受后续数据变化影响、重复复验生成新快照、更正保留历史与 DB 不可变约束、职责分离、身份不可伪造、幂等并发创建、并发审核不覆盖、审计写入失败状态回滚、M31 审批发布语义不变、M28-M32 关键回归。
+- 全量后端 `pytest -q`：退出码 0（1620 项收集，含 M33 19 项与既有 3 skipped，无任何失败）；既有 M28/M29/M30/M31/M32 专项与回归全部通过。
+- M33 前端专项：`m33.implementation.test.tsx` **5 passed**（真实 API 工作流、创建与复核幂等键、品牌切换清空、loading/error/retry、重复提交保护）。
+- 前端全量：`npx tsc --noEmit`、`npx vitest run`（29 文件 **648 passed**）、`npm run build` 全部通过。
+- Migration：`alembic heads` 单 head `0041`；真实 PostgreSQL `upgrade 0041 → downgrade 0040 → upgrade head` 全流程通过。
+
+## 8. 提交与 CI
+
+- 功能提交：`bcec04aa3b59474f78813110209c9f5a3e077e62` `feat(m33): add governance recommendation implementation tracking and effect verification`
+- 测试提交：`b0b61da6c2a966fc77c0e83da37ed620eac2d2d3` `test(m33): cover implementation evidence, verification windows, snapshots and concurrency`
+- 报告提交：本报告提交（验收终态仅回填 CI 证据）
+- CI Run `51761397310`（功能提交 `bcec04aa3b59474f78813110209c9f5a3e077e62`，master push 触发）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- CI Run `51761540537`（测试提交 `b0b61da6c2a966fc77c0e83da37ed620eac2d2d3`，master push 触发）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 报告提交与最终 HEAD：master CI 三个 Job 全部 success（CI Run ID 与最终 HEAD 见下方最终回填）。
+
+## 9. 明确未实现或不支持的能力
+
+- 不自动创建、提交、审批、发布或回滚 M31 策略版本；不自动调整监控阈值、实验流量、预算或变体。
+- 不自动宣布实验胜出、不自动创建 GrowthDecision / GrowthExecutionPlan、不自动触发内容发布或投放。
+- 不自动修改 M32 建议状态或 M31 策略状态；复验结论仅为观察性证据，不构成因果证明。
+- 不提供因果推断、统计显著性检验或策略优劣排序；数据不足时只返回 `insufficient_data` / `inconclusive`。
+- 不修改 M28 实验分组/曝光/转化/快照、M29 决策执行与复盘窗口、M30 巡检与异常历史、M31 审批发布回滚、M32 指标/反馈/报告/建议原有语义。
+- 不含 M34 能力；阶段完成后停止，等待负责人验收。
