@@ -201,13 +201,26 @@ def claim_runs(
         stmt = stmt.where(GrowthExperimentInspectionRun.id.in_(run_ids))
     rows = list(db.scalars(stmt).all())
     ids: list[uuid.UUID] = []
-    # 巡检开始（领取）时按品牌解析并固定策略版本；执行期间绝不随新策略发布切换
+    # 仅在首次领取（未固定策略）时按品牌解析并固定策略版本；
+    # 租约过期后的重领/恢复重试必须沿用首次固定的策略，绝不重新解析 active 策略。
     resolved_by_brand: dict[uuid.UUID, Any] = {}
     for row in rows:
-        resolved = resolved_by_brand.get(row.brand_id)
-        if resolved is None:
-            resolved = resolve_active_policy(db, row.brand_id)
-            resolved_by_brand[row.brand_id] = resolved
+        is_unpinned = (
+            row.attempts == 0
+            and row.policy_source is None
+            and row.policy_version_id is None
+            and row.strategy_id is None
+            and row.strategy_version is None
+        )
+        if is_unpinned:
+            resolved = resolved_by_brand.get(row.brand_id)
+            if resolved is None:
+                resolved = resolve_active_policy(db, row.brand_id)
+                resolved_by_brand[row.brand_id] = resolved
+            row.strategy_id = resolved.strategy_id
+            row.strategy_version = resolved.strategy_version
+            row.policy_version_id = resolved.policy_version_id
+            row.policy_source = resolved.source
         row.status = "running"
         row.attempts += 1
         row.lease_token = uuid.uuid4().hex
@@ -217,13 +230,54 @@ def claim_runs(
         row.finished_at = None
         row.error_code = None
         row.error_message = None
-        row.strategy_id = resolved.strategy_id
-        row.strategy_version = resolved.strategy_version
-        row.policy_version_id = resolved.policy_version_id
-        row.policy_source = resolved.source
         ids.append(row.id)
     db.commit()
     return ids
+
+
+def _load_pinned_policy(
+    db: Session, run: GrowthExperimentInspectionRun
+) -> tuple[dict[str, Any], str]:
+    """读取首次领取时固定的策略配置；已固定版本不可读时显式失败，禁止降级伪装。"""
+    from app.growth_experiment_monitoring.policy_rules import DEFAULT_CONFIG
+    from app.models import GrowthExperimentMonitoringPolicyVersion
+
+    if run.policy_version_id is not None:
+        version_row = db.scalar(
+            select(GrowthExperimentMonitoringPolicyVersion).where(
+                GrowthExperimentMonitoringPolicyVersion.id == run.policy_version_id,
+                GrowthExperimentMonitoringPolicyVersion.brand_id == run.brand_id,
+            )
+        )
+        if version_row is None:
+            raise MonitoringError(
+                "PINNED_POLICY_VERSION_MISSING",
+                "巡检固定的策略版本不可用，禁止静默回退到默认策略",
+                409,
+            )
+        if run.strategy_id != version_row.strategy_id or run.strategy_version != version_row.version:
+            raise MonitoringError(
+                "PINNED_POLICY_MISMATCH",
+                "巡检固定的策略标识与版本记录不一致",
+                409,
+            )
+        return version_row.config, "active"
+
+    if (
+        run.policy_source not in (None, "fallback_default")
+        or run.strategy_id is not None
+        or run.strategy_version is not None
+    ):
+        raise MonitoringError(
+            "PINNED_POLICY_VERSION_MISSING",
+            "巡检固定策略缺少版本引用，禁止静默回退到默认策略",
+            409,
+        )
+    run.strategy_id = None
+    run.strategy_version = None
+    run.policy_version_id = None
+    run.policy_source = "fallback_default"
+    return DEFAULT_CONFIG, "fallback_default"
 
 
 def settle_failure(
@@ -271,25 +325,10 @@ def execute_run(
         raise MonitoringError("INSPECTION_LEASE_INVALID", "巡检任务租约已失效或被其他 Worker 领取", 409)
 
     actor = run.requested_by or "system"
-    # 固定领取时解析的策略版本；无有效策略时回退经确认的 M30 默认配置并标记 fallback
-    from app.growth_experiment_monitoring.policy_rules import DEFAULT_CONFIG
-    from app.models import GrowthExperimentMonitoringPolicyVersion
-
-    policy_config = DEFAULT_CONFIG
-    policy_source = run.policy_source or "fallback_default"
-    if run.policy_version_id is not None:
-        version_row = db.scalar(
-            select(GrowthExperimentMonitoringPolicyVersion).where(
-                GrowthExperimentMonitoringPolicyVersion.id == run.policy_version_id,
-                GrowthExperimentMonitoringPolicyVersion.brand_id == run.brand_id,
-            )
-        )
-        if version_row is not None:
-            policy_config = version_row.config
-            policy_source = "active"
-        else:
-            policy_source = "fallback_default"
     try:
+        # 固定领取时解析的策略版本；无有效策略时回退经确认的 M30 默认配置并标记 fallback
+        policy_config, policy_source = _load_pinned_policy(db, run)
+        run.policy_source = policy_source
         if run.experiment_id is not None:
             experiments = list(
                 db.scalars(
@@ -371,7 +410,7 @@ def execute_run(
         settle_failure(
             db,
             run_id,
-            error_code="INSPECTION_EXECUTION_FAILED",
+            error_code=exc.code if isinstance(exc, MonitoringError) else "INSPECTION_EXECUTION_FAILED",
             error_message=str(exc),
             worker_id=worker_id,
             now=now,

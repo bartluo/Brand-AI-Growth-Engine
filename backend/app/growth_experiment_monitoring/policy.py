@@ -640,6 +640,18 @@ def submit_review(
     return {"policy": _policy_dict(db, version.policy_id), "version": serialize_version(version), "idempotent_replay": False}
 
 
+def _ensure_independent_reviewer(
+    version: GrowthExperimentMonitoringPolicyVersion, actor: str
+) -> None:
+    """审批/拒绝必须独立于版本创建者与实际提交者，防止作者与提交者分离导致自审绕过。"""
+    if version.submitted_by == actor or version.created_by == actor:
+        raise PolicyError(
+            "SELF_APPROVAL_FORBIDDEN",
+            "策略创建者或实际提交者不能审批/拒绝自己提交的版本",
+            403,
+        )
+
+
 def approve_version(
     db: Session,
     auth: AuthContext,
@@ -660,8 +672,7 @@ def approve_version(
         return _replay_response(db, existing)
     if version.status != "pending_review":
         raise PolicyError("INVALID_POLICY_TRANSITION", "仅待审批版本可以审批", 409)
-    if version.created_by == actor:
-        raise PolicyError("SELF_APPROVAL_FORBIDDEN", "策略创建者不能审批自己提交的版本", 403)
+    _ensure_independent_reviewer(version, actor)
     if version.review_decision == "approved":
         return {"policy": _policy_dict(db, version.policy_id), "version": serialize_version(version), "idempotent_replay": True}
     if version.review_decision == "rejected":
@@ -709,8 +720,7 @@ def reject_version(
         return _replay_response(db, existing)
     if version.status != "pending_review":
         raise PolicyError("INVALID_POLICY_TRANSITION", "仅待审批版本可以拒绝", 409)
-    if version.created_by == actor:
-        raise PolicyError("SELF_APPROVAL_FORBIDDEN", "策略创建者不能审批自己提交的版本", 403)
+    _ensure_independent_reviewer(version, actor)
     from_status = version.status
     version.status = "draft"
     version.review_decision = "rejected"
