@@ -570,11 +570,11 @@ def test_implementation_correction_preserves_history(client, admin, approver, br
     resp = client.post(
         f"{API}/implementations/{impl_id}/corrections",
         headers={**_headers(admin[0]), "Idempotency-Key": _idem()},
-        json={"note": "人工更正证据状态说明", "evidence_status": "insufficient_evidence", "status": "insufficient_evidence"},
+        json={"note": "人工补充说明更正"},
     )
     assert_status(resp, 200)
-    assert resp.json()["evidence_status"] == "insufficient_evidence"
-    assert resp.json()["status"] == "insufficient_evidence"
+    assert resp.json()["status"] == "awaiting_verification"
+    assert resp.json()["evidence_status"] == "complete"
     after_detail = client.get(f"{API}/implementations/{impl_id}", headers=_headers(admin[0])).json()
     assert len(after_detail["audit_history"]) == len(before_detail["audit_history"]) + 1
     assert after_detail["audit_history"][-1]["action"] == "correction"
@@ -776,3 +776,198 @@ def test_m28_m29_m30_m31_m32_key_regression(client, admin, approver, brand):
             GrowthExperimentMonitoringGovernanceRecommendationReview.recommendation_id == rec_id
         )).all())
         assert len(audits) == 2
+
+
+# ── P4-M33-R1：更正接口绕过状态机与人工复核门槛的定点回归 ──────────────────────────
+
+
+def test_r1_corrections_cannot_bypass_human_review_to_verified(client, admin, approver, brand):
+    ctx = _setup_ready_implementation(client, admin[0], approver[0], brand)
+    impl_id = ctx["implementation"]["id"]
+    assert_status(_verify(client, admin[0], impl_id), 200)
+    resp = client.post(
+        f"{API}/implementations/{impl_id}/corrections",
+        headers={**_headers(admin[0]), "Idempotency-Key": _idem()},
+        json={"note": "试图跳过人工复核", "status": "verified"},
+    )
+    assert_status(resp, 422)
+    _assert_code(_transition(client, admin[0], impl_id, "verified"), 400, "HUMAN_REVIEW_REQUIRED")
+    with SessionLocal() as db:
+        assert db.get(GrowthExperimentMonitoringGovernanceImplementation, uuid.UUID(impl_id)).status == "awaiting_verification"
+
+
+def test_r1_no_confirmed_review_never_reaches_verified_by_any_status_path(client, admin, approver, reviewer, brand):
+    ctx = _setup_ready_implementation(client, admin[0], approver[0], brand)
+    impl_id = ctx["implementation"]["id"]
+    verification = _verify(client, admin[0], impl_id).json()
+    rejected = client.post(
+        f"{API}/verifications/{verification['id']}/review",
+        headers={**_headers(reviewer[0]), "Idempotency-Key": _idem()},
+        json={"decision": "reject", "note": "人工驳回该复验结论"},
+    )
+    assert_status(rejected, 200)
+    assert rejected.json()["is_final_conclusion"] is False
+    _assert_code(_transition(client, admin[0], impl_id, "verified"), 400, "HUMAN_REVIEW_REQUIRED")
+    assert_status(
+        client.post(
+            f"{API}/implementations/{impl_id}/corrections",
+            headers={**_headers(admin[0]), "Idempotency-Key": _idem()},
+            json={"note": "伪造已验证", "status": "verified", "evidence_status": "complete"},
+        ),
+        422,
+    )
+    with SessionLocal() as db:
+        assert db.get(GrowthExperimentMonitoringGovernanceImplementation, uuid.UUID(impl_id)).status == "awaiting_verification"
+
+
+def test_r1_corrections_cannot_forge_evidence_status_complete(client, admin, approver, brand):
+    ctx = _setup_ready_implementation(client, admin[0], approver[0], brand)
+    impl_id = ctx["implementation"]["id"]
+    resp = client.post(
+        f"{API}/implementations/{impl_id}/corrections",
+        headers={**_headers(admin[0]), "Idempotency-Key": _idem()},
+        json={"note": "伪造证据完整", "evidence_status": "complete"},
+    )
+    assert_status(resp, 422)
+    resp2 = client.post(
+        f"{API}/implementations/{impl_id}/corrections",
+        headers={**_headers(admin[0]), "Idempotency-Key": _idem()},
+        json={"note": "同时伪造待复验与证据完整", "status": "awaiting_verification", "evidence_status": "complete"},
+    )
+    assert_status(resp2, 422)
+    with SessionLocal() as db:
+        row = db.get(GrowthExperimentMonitoringGovernanceImplementation, uuid.UUID(impl_id))
+        assert row.status == "awaiting_verification"
+        assert row.evidence_status == "complete"
+        assert "伪造" not in (row.notes or "")
+
+
+def test_r1_cannot_bypass_policy_link_by_corrections_or_status(client, admin, brand):
+    rec_id = _create_recommendation(brand)
+    impl = _create_implementation(client, admin[0], brand, rec_id)
+    impl_id = impl["id"]
+    assert_status(
+        client.post(
+            f"{API}/implementations/{impl_id}/corrections",
+            headers={**_headers(admin[0]), "Idempotency-Key": _idem()},
+            json={"note": "无 M31 关联说明", "status": "awaiting_verification", "evidence_status": "complete"},
+        ),
+        422,
+    )
+    _assert_code(_transition(client, admin[0], impl_id, "awaiting_policy_release"), 400, "IMPLEMENTATION_EVIDENCE_INCOMPLETE")
+    _assert_code(_transition(client, admin[0], impl_id, "awaiting_verification"), 400, "INVALID_IMPLEMENTATION_TRANSITION")
+    _assert_code(_transition(client, admin[0], impl_id, "verified"), 400, "INVALID_IMPLEMENTATION_TRANSITION")
+    detail = client.get(f"{API}/implementations/{impl_id}", headers=_headers(admin[0])).json()
+    assert detail["status"] == "planned"
+    assert detail["evidence_status"] == "incomplete"
+    assert detail["policy_id"] is None
+
+
+def test_r1_insufficient_evidence_cannot_be_flipped_to_complete(client, admin, brand):
+    rec_id = _create_recommendation(brand)
+    impl = _create_implementation(client, admin[0], brand, rec_id)
+    impl_id = impl["id"]
+    assert_status(_transition(client, admin[0], impl_id, "insufficient_evidence"), 200)
+    assert_status(
+        client.post(
+            f"{API}/implementations/{impl_id}/corrections",
+            headers={**_headers(admin[0]), "Idempotency-Key": _idem()},
+            json={"note": "试图伪装证据完整", "evidence_status": "complete"},
+        ),
+        422,
+    )
+    _assert_code(_transition(client, admin[0], impl_id, "awaiting_verification"), 400, "IMPLEMENTATION_EVIDENCE_INCOMPLETE")
+    detail = client.get(f"{API}/implementations/{impl_id}", headers=_headers(admin[0])).json()
+    assert detail["status"] == "insufficient_evidence"
+    assert detail["evidence_status"] == "insufficient_evidence"
+
+
+def test_r1_normal_correction_appends_note_and_audit_without_state_change(client, admin, approver, brand):
+    ctx = _setup_ready_implementation(client, admin[0], approver[0], brand)
+    impl_id = ctx["implementation"]["id"]
+    before = client.get(f"{API}/implementations/{impl_id}", headers=_headers(admin[0])).json()
+    key = _idem()
+    body = {"note": "补充说明：发布审计已人工核对"}
+    first = client.post(
+        f"{API}/implementations/{impl_id}/corrections",
+        headers={**_headers(admin[0]), "Idempotency-Key": key},
+        json=body,
+    )
+    assert_status(first, 200)
+    replay = client.post(
+        f"{API}/implementations/{impl_id}/corrections",
+        headers={**_headers(admin[0]), "Idempotency-Key": key},
+        json=body,
+    )
+    assert_status(replay, 200)
+    assert replay.json()["idempotent_replay"] is True
+    after = client.get(f"{API}/implementations/{impl_id}", headers=_headers(admin[0])).json()
+    assert after["status"] == before["status"] == "awaiting_verification"
+    assert after["evidence_status"] == before["evidence_status"] == "complete"
+    assert after["notes"].endswith(body["note"])
+    assert after["after_policy_version_id"] == before["after_policy_version_id"]
+    assert after["publish_audit_id"] == before["publish_audit_id"]
+    assert len(after["audit_history"]) == len(before["audit_history"]) + 1
+    assert after["audit_history"][-1]["action"] == "correction"
+    assert after["audit_history"][-1]["actor"] == admin[1]
+
+
+def test_r1_normal_link_verify_and_independent_human_confirm_still_succeed(client, admin, approver, reviewer, brand):
+    ctx = _setup_ready_implementation(client, admin[0], approver[0], brand)
+    impl_id = ctx["implementation"]["id"]
+    verification = _verify(client, admin[0], impl_id)
+    assert_status(verification, 200)
+    assert verification.json()["is_final_conclusion"] is False
+    reviewed = client.post(
+        f"{API}/verifications/{verification.json()['id']}/review",
+        headers={**_headers(reviewer[0]), "Idempotency-Key": _idem()},
+        json={"decision": "confirm", "note": "R1 独立人工确认复验"},
+    )
+    assert_status(reviewed, 200)
+    assert reviewed.json()["is_final_conclusion"] is True
+    assert reviewed.json()["implementation_status"] == "verified"
+    # 终态不允许通过更正接口恢复或覆盖
+    assert_status(
+        client.post(
+            f"{API}/implementations/{impl_id}/corrections",
+            headers={**_headers(admin[0]), "Idempotency-Key": _idem()},
+            json={"note": "终态后补充", "status": "awaiting_verification"},
+        ),
+        422,
+    )
+    _assert_code(_transition(client, admin[0], impl_id, "awaiting_verification"), 400, "INVALID_IMPLEMENTATION_TRANSITION")
+    with SessionLocal() as db:
+        assert db.get(GrowthExperimentMonitoringGovernanceImplementation, uuid.UUID(impl_id)).status == "verified"
+        assert db.get(GrowthExperimentMonitoringGovernanceRecommendation, ctx["recommendation_id"]).status == "accepted"
+        assert db.get(GrowthExperimentMonitoringPolicyVersion, uuid.UUID(ctx["v2"]["id"])).status == "active"
+
+
+def test_r1_db_protects_core_evidence_fields_after_corrections(client, admin, approver, brand):
+    ctx = _setup_ready_implementation(client, admin[0], approver[0], brand)
+    impl_id = ctx["implementation"]["id"]
+    assert_status(
+        client.post(
+            f"{API}/implementations/{impl_id}/corrections",
+            headers={**_headers(admin[0]), "Idempotency-Key": _idem()},
+            json={"note": "核对后追加说明"},
+        ),
+        200,
+    )
+    with SessionLocal() as db:
+        row = db.get(GrowthExperimentMonitoringGovernanceImplementation, uuid.UUID(impl_id))
+        row.effective_from = row.effective_from + timedelta(hours=1)
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+    with SessionLocal() as db:
+        row = db.get(GrowthExperimentMonitoringGovernanceImplementation, uuid.UUID(impl_id))
+        row.after_policy_version_id = uuid.uuid4()
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+    with SessionLocal() as db:
+        row = db.get(GrowthExperimentMonitoringGovernanceImplementation, uuid.UUID(impl_id))
+        row.publish_audit_id = uuid.uuid4()
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
