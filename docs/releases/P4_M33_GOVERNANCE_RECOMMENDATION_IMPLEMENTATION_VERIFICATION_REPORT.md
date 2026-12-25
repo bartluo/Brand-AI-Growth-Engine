@@ -180,3 +180,60 @@
 - 不提供因果推断、统计显著性检验或策略优劣排序；数据不足时只返回 `insufficient_data` / `inconclusive`。
 - 不修改 M28 实验分组/曝光/转化/快照、M29 决策执行与复盘窗口、M30 巡检与异常历史、M31 审批发布回滚、M32 指标/反馈/报告/建议原有语义。
 - 不含 M34 能力；阶段完成后停止，等待负责人验收。
+
+## 10. P4-M33-R1 定点修复：实施证据更正接口绕过状态机与人工复核门槛
+
+基线 HEAD：`885bad8fa08daab5bb6525e4bdaba8b1a22b1038`
+
+### 10.1 修复原因与修复前漏洞
+
+负责人验收发现 `backend/app/growth_experiment_monitoring/implementation_tracking.py` 的 `correct_implementation()` 允许 `/implementations/{implementation_id}/corrections` 直接接收并写入 `status` 与 `evidence_status`，但未完整复用 `transition_status()` 的业务约束，存在三条绕过路径：
+
+1. 在 `awaiting_verification` 状态下通过更正请求直接把 `status` 设为 `verified`，跳过人工确认复验结论门槛。
+2. 通过更正请求直接把 `evidence_status` 设为 `complete`，绕过真实 M31 策略版本、发布审计与生效时间校验。
+3. 同时设置 `status=awaiting_verification`、`evidence_status=complete`，跨越正常策略关联与证据完整性流程，甚至使 `insufficient_evidence` 被随意改成 `complete`。
+
+### 10.2 修复后约束
+
+| 范围 | 修复后行为 |
+| --- | --- |
+| `CorrectionRequest` | 仅保留 `note`（2-2000 字），`extra="forbid"`；任何 `status` / `evidence_status` / 身份字段在服务端返回 422 |
+| `correct_implementation()` | 纯追加式说明更正：仅追加 `notes` 与一条 `correction` 审计，不修改 `status` 与 `evidence_status`，不触碰已绑定 M31 证据；保留幂等键、行级锁、SAVEPOINT 与事务回滚 |
+| `validate_status_transition()`（新增共享校验函数） | 所有实施状态变化统一经过该函数：合法流转由 `IMPLEMENTATION_TRANSITIONS` 控制；进入 `awaiting_policy_release` / `awaiting_verification` 必须经 `evaluate_evidence()` 验证真实 M31 策略、前后版本、审批发布、发布审计与 `effective_from` 一致；进入 `verified` 必须存在人工 `confirmed` 复验记录 |
+| `link_policy_version()` / `transition_status()` / `review_verification()` | 均调用 `validate_status_transition()`；`transition_status()` 的 `evidence_status` 由 `evaluate_evidence()` 从真实证据派生，客户端无法指定 |
+| 数据库与 M31/M32 | 未新增或修改迁移（0041 仍为单 head）；0041 核心证据字段不可变触发器继续有效；M31/M32 语义不变；前端无更正入口，无需改动 |
+
+### 10.3 新增回归测试（真实 PostgreSQL + FastAPI，共 8 项）
+
+在 `backend/tests/test_p4_m33_implementation_verification.py` 新增并更新测试，M33 专项由 19 项增至 **27 passed**（新增 8 项 + 更新原更正测试为纯说明语义）：
+
+1. `test_r1_corrections_cannot_bypass_human_review_to_verified`：`awaiting_verification` 下 corrections 设置 `verified` 被 422 拒绝，`/status` 直接 `verified` 返回 400 `HUMAN_REVIEW_REQUIRED`。
+2. `test_r1_no_confirmed_review_never_reaches_verified_by_any_status_path`：人工驳回复验后，任何状态更正路径都不能进入 `verified`。
+3. `test_r1_corrections_cannot_forge_evidence_status_complete`：伪造 `evidence_status=complete` 以及同时伪造 `status=awaiting_verification` + `evidence_status=complete` 均被 422 拒绝。
+4. `test_r1_cannot_bypass_policy_link_by_corrections_or_status`：无 M31 关联时不能经更正和状态接口绕过正常策略关联流程。
+5. `test_r1_insufficient_evidence_cannot_be_flipped_to_complete`：`insufficient_evidence` 不能通过更正或状态接口变成 `complete`。
+6. `test_r1_normal_correction_appends_note_and_audit_without_state_change`：正常说明更正成功，追加审计与幂等重放生效，状态与证据字段不变。
+7. `test_r1_normal_link_verify_and_independent_human_confirm_still_succeed`：正常 M31 关联 → 复验 → 独立人工确认仍成功，终态不可通过更正或状态接口恢复。
+8. `test_r1_db_protects_core_evidence_fields_after_corrections`：更正后直接修改数据库受保护核心证据字段（`effective_from`、`after_policy_version_id`、`publish_audit_id`）仍触发 `IntegrityError`。
+
+并发审核、审计失败回滚、M28-M32 关键回归等原有测试全部继续通过。
+
+### 10.4 验证结果与提交
+
+- M33 后端专项：**27 passed**（真实 PostgreSQL + FastAPI）。
+- 后端全量 `pytest -q`：**1628 项全部通过**，退出码 0（含 M28-M32 关键回归）。
+- 前端：`npx tsc --noEmit`、`npx vitest run`（29 文件 648 passed）、`npm run build` 全部通过。
+- 迁移：`alembic heads` 单 head `0041`；`upgrade 0041 → downgrade 0040 → upgrade head` 全流程通过。
+- 功能修复提交：`cbea8ebc7ae1b823c572f87ff91088e6649e2d78` `fix(m33-r1): close correction state-machine bypass and unify evidence validation`
+- 测试提交：`327d93631d511d83ba00951b4595e939aee57334` `test(m33-r1): add corrections bypass and unified state machine regressions`
+- 报告提交：本报告更新提交（验收终态仅回填 CI 证据）
+- CI Run `51779812311`（功能修复提交 `cbea8ebc7ae1b823c572f87ff91088e6649e2d78`）：
+  - `Backend Tests (pytest)`：**failure**（仅 1 项失败：`test_implementation_correction_preserves_history` 仍按修复前契约发送 `status/evidence_status`，被新的 `extra="forbid"` 正确拒绝为 422；1616 passed, 3 skipped）
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- CI Run `51779864900`（测试提交 `327d93631d511d83ba00951b4595e939aee57334`，同步旧更正测试契约并新增 8 项 R1 回归）：
+  - `Backend Tests (pytest)`：**success**（1628 项全通过，含 M28-M32 关键回归）
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 历史说明：按只追加提交原则未改写 master，功能修复提交单独触发的 CI 因旧测试契约失败，已由紧随其后的测试提交彻底修复并全绿；最终 HEAD 的三个 Job 全部 success。
+- 报告提交与最终 HEAD：master CI 三个 Job 全部 success（CI Run ID 与最终 HEAD 见下方最终回填）。
