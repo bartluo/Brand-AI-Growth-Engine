@@ -6,7 +6,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.growth_experiment_monitoring.implementation_tracking import EVIDENCE_STATUSES, IMPLEMENTATION_TRANSITIONS
+from app.growth_experiment_monitoring.implementation_tracking import IMPLEMENTATION_TRANSITIONS
 from app.models.growth_experiment_monitoring_implementation_verification import HUMAN_REVIEW_STATUSES
 
 
@@ -46,23 +46,9 @@ class StatusTransitionRequest(StrictModel):
 
 
 class CorrectionRequest(StrictModel):
+    """纯追加式说明更正：不接受 status / evidence_status 等状态或证据字段。"""
+
     note: str = Field(min_length=2, max_length=2000)
-    evidence_status: str | None = None
-    status: str | None = None
-
-    @field_validator("evidence_status")
-    @classmethod
-    def check_evidence_status(cls, value: str | None) -> str | None:
-        if value is not None and value not in EVIDENCE_STATUSES:
-            raise ValueError(f"evidence_status 必须为 {EVIDENCE_STATUSES} 之一")
-        return value
-
-    @field_validator("status")
-    @classmethod
-    def check_status(cls, value: str | None) -> str | None:
-        if value is not None and value not in ALL_IMPLEMENTATION_STATUSES:
-            raise ValueError(f"status 必须为 {ALL_IMPLEMENTATION_STATUSES} 之一")
-        return value
 
 
 class VerificationCreateRequest(StrictModel):

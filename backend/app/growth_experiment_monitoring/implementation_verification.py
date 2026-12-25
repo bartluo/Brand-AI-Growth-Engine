@@ -709,7 +709,9 @@ def review_verification(
     if decision == "confirm" and implementation.status == "awaiting_verification":
         from app.growth_experiment_monitoring.implementation_tracking import (
             _append_audit_with_state,
+            validate_status_transition,
         )
+        validate_status_transition(db, implementation, "verified")
         implementation.status = "verified"
         _append_audit_with_state(
             db,

@@ -341,6 +341,51 @@ def evaluate_evidence(
     }
 
 
+def validate_status_transition(
+    db: Session,
+    row: Any,
+    target_status: str,
+    *,
+    evidence_check: dict[str, Any] | None = None,
+) -> None:
+    """统一状态机校验：所有实施状态变化必须经由本函数，禁止旁路。"""
+    if target_status not in IMPLEMENTATION_TRANSITIONS.get(row.status, ()):
+        raise GovernanceError(
+            "INVALID_IMPLEMENTATION_TRANSITION",
+            f"不允许从 {row.status} 流转到 {target_status}",
+            400,
+        )
+    if target_status in ("awaiting_policy_release", "awaiting_verification"):
+        check = evidence_check if evidence_check is not None else evaluate_evidence(db, row)
+        if not check["evidence_complete"] or as_utc(row.effective_from) is None:
+            raise GovernanceError(
+                "IMPLEMENTATION_EVIDENCE_INCOMPLETE",
+                "证据不完整时不能进入待发布确认或待复验状态",
+                400,
+            )
+    if target_status == "verified":
+        confirmed = db.scalar(
+            select(GrowthExperimentMonitoringGovernanceVerificationReview.id)
+            .join(
+                GrowthExperimentMonitoringGovernanceVerification,
+                GrowthExperimentMonitoringGovernanceVerification.id
+                == GrowthExperimentMonitoringGovernanceVerificationReview.verification_id,
+            )
+            .where(
+                GrowthExperimentMonitoringGovernanceVerification.brand_id == row.brand_id,
+                GrowthExperimentMonitoringGovernanceVerification.implementation_id == row.id,
+                GrowthExperimentMonitoringGovernanceVerificationReview.to_human_review_status == "confirmed",
+            )
+            .limit(1)
+        )
+        if confirmed is None:
+            raise GovernanceError(
+                "HUMAN_REVIEW_REQUIRED",
+                "必须存在人工复核确认的复验结论才能标记实施记录为 verified",
+                400,
+            )
+
+
 def create_implementation(
     db: Session,
     auth: AuthContext,
@@ -487,6 +532,7 @@ def link_policy_version(
         before_policy_version_id=before_policy_version_id,
         after_policy_version_id=after_policy_version_id,
         effective_from=as_utc(effective_from) or as_utc(after_version_row.effective_from) if after_version_row else None,
+        status="planned",
     )
     check = evaluate_evidence(db, candidate, publish_audit_id=publish_audit_id)  # type: ignore[arg-type]
     if not check["evidence_complete"]:
@@ -500,6 +546,7 @@ def link_policy_version(
     actual_effective = datetime.fromisoformat(check["after_version"]["effective_from"])
     if provided_effective is not None and provided_effective != actual_effective:
         raise GovernanceError("EFFECTIVE_FROM_MISMATCH", "策略生效时间与 M31 发布版本不一致", 400)
+    validate_status_transition(db, candidate, "awaiting_policy_release", evidence_check=check)  # type: ignore[arg-type]
     row.policy_id = policy_id
     row.before_policy_version_id = before_policy_version_id
     row.after_policy_version_id = after_policy_version_id
@@ -562,41 +609,9 @@ def transition_status(
             "audit": serialize_implementation_audit(existing),
             "idempotent_replay": True,
         }
-    if status not in IMPLEMENTATION_TRANSITIONS.get(row.status, ()):
-        raise GovernanceError(
-            "INVALID_IMPLEMENTATION_TRANSITION",
-            f"不允许从 {row.status} 流转到 {status}",
-            400,
-        )
-    if status == "awaiting_verification" and (
-        row.evidence_status != "complete" or row.effective_from is None
-    ):
-        raise GovernanceError(
-            "IMPLEMENTATION_EVIDENCE_INCOMPLETE",
-            "证据不完整时不能进入待复验状态",
-            400,
-        )
-    if status == "verified":
-        confirmed = db.scalar(
-            select(GrowthExperimentMonitoringGovernanceVerificationReview.id)
-            .join(
-                GrowthExperimentMonitoringGovernanceVerification,
-                GrowthExperimentMonitoringGovernanceVerification.id
-                == GrowthExperimentMonitoringGovernanceVerificationReview.verification_id,
-            )
-            .where(
-                GrowthExperimentMonitoringGovernanceVerification.brand_id == row.brand_id,
-                GrowthExperimentMonitoringGovernanceVerification.implementation_id == row.id,
-                GrowthExperimentMonitoringGovernanceVerificationReview.to_human_review_status == "confirmed",
-            )
-            .limit(1)
-        )
-        if confirmed is None:
-            raise GovernanceError(
-                "HUMAN_REVIEW_REQUIRED",
-                "必须存在人工复核确认的复验结论才能标记实施记录为 verified",
-                400,
-            )
+    validate_status_transition(db, row, status)
+    check = evaluate_evidence(db, row)
+    row.evidence_status = check["evidence_status"]
     from_status = row.status
     row.status = status
     audit = _append_audit_with_state(
@@ -606,14 +621,14 @@ def transition_status(
         action="status_transition",
         actor=actor,
         note=clean_note,
-        payload={"from_status": from_status, "to_status": status},
+        payload={"from_status": from_status, "to_status": status, "evidence_status": row.evidence_status},
         key=key,
         digest=digest,
         from_status=from_status,
         to_status=status,
     )
     return {
-        **serialize_implementation(row, evidence_check=evaluate_evidence(db, row)),
+        **serialize_implementation(row, evidence_check=check),
         "audit": serialize_implementation_audit(audit),
         "idempotent_replay": False,
     }
@@ -625,26 +640,20 @@ def correct_implementation(
     *,
     implementation_id: uuid.UUID,
     note: str,
-    evidence_status: str | None = None,
-    status: str | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    """证据更正必须新增审计事件，历史证据字段与既有审计不可覆盖。"""
+    """纯追加式说明更正：只追加说明与更正审计，不修改状态或证据完整性。"""
     require_permission(auth, EDIT_PERMISSION, "IMPLEMENTATION_EDIT_FORBIDDEN")
     key = require_idempotency_key(idempotency_key)
     clean_note = (note or "").strip()
     if len(clean_note) < 2 or len(clean_note) > 2000:
         raise GovernanceError("CORRECTION_NOTE_REQUIRED", "更正说明需为 2-2000 字", 400)
-    if evidence_status is not None and evidence_status not in EVIDENCE_STATUSES:
-        raise GovernanceError("INVALID_EVIDENCE_STATUS", "证据完整性状态无效", 400)
     actor = actor_of(auth)
     row = _implementation_or_404(db, auth, implementation_id, lock=True)
     digest = payload_hash(
         {
             "implementation_id": str(implementation_id),
             "note": clean_note,
-            "evidence_status": evidence_status,
-            "status": status,
         }
     )
     existing = _existing_audit(db, brand_id=row.brand_id, action="correction", key=key, digest=digest)
@@ -654,18 +663,6 @@ def correct_implementation(
             "audit": serialize_implementation_audit(existing),
             "idempotent_replay": True,
         }
-    from_status = row.status
-    old_evidence_status = row.evidence_status
-    if status is not None:
-        if status not in IMPLEMENTATION_TRANSITIONS.get(from_status, ()) and status != from_status:
-            raise GovernanceError(
-                "INVALID_IMPLEMENTATION_TRANSITION",
-                f"不允许从 {from_status} 流转到 {status}",
-                400,
-            )
-        row.status = status
-    if evidence_status is not None:
-        row.evidence_status = evidence_status
     row.notes = (row.notes + "\n" if row.notes else "") + clean_note
     audit = _append_audit_with_state(
         db,
@@ -675,14 +672,14 @@ def correct_implementation(
         actor=actor,
         note=clean_note,
         payload={
-            "from_status": from_status,
+            "from_status": row.status,
             "to_status": row.status,
-            "from_evidence_status": old_evidence_status,
+            "from_evidence_status": row.evidence_status,
             "to_evidence_status": row.evidence_status,
         },
         key=key,
         digest=digest,
-        from_status=from_status,
+        from_status=row.status,
         to_status=row.status,
     )
     return {

@@ -142,8 +142,6 @@ def correct_implementation(
         db, get_auth_context(request),
         implementation_id=implementation_id,
         note=payload.note,
-        evidence_status=payload.evidence_status,
-        status=payload.status,
         idempotency_key=_idem(request),
     )
     db.commit()
