@@ -6,12 +6,14 @@ cohort/窗口边界、反馈创建/更正/审计与幂等、未反馈排除误�
 """
 from __future__ import annotations
 
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 
 from app.db.session import SessionLocal, get_db
@@ -24,6 +26,7 @@ from app.models import (
     GrowthExperimentInspectionRun,
     GrowthExperimentMonitoringGovernanceFeedback,
     GrowthExperimentMonitoringGovernanceRecommendation,
+    GrowthExperimentMonitoringGovernanceRecommendationReview,
     GrowthExperimentMonitoringGovernanceReport,
     GrowthExperimentMonitoringPolicyVersion,
     TeamMember,
@@ -864,3 +867,153 @@ def test_regression_boundaries_and_no_auto_mutation(client, admin, approver, edi
         assert db.scalar(select(GrowthExecutionPlan.id).where(GrowthExecutionPlan.brand_id == brand).limit(1)) == plans_before
         assert len(list(db.scalars(select(GrowthExperimentMonitoringPolicyVersion).where(GrowthExperimentMonitoringPolicyVersion.brand_id == brand)).all())) == version_rows_before
     assert_status(client.get(f"{POLICY_API}/{policy_id}/history", headers=auth), 200)
+
+
+# ============================================================
+# 9. P4-M32-R1：建议审核状态流转并发竞争（真实 PostgreSQL 行锁）
+# ============================================================
+def _pending_recommendation(client, admin, approver_auth, brand_name):
+    auth, _ = admin
+    brand = create_brand(auth, brand_name)
+    exp = create_experiment(client, auth, brand)
+    for _ in range(3):
+        _seed_run(brand, uuid.UUID(exp["id"]), status="insufficient_data")
+    resp = client.post(
+        API + "/recommendations",
+        headers={**approver_auth, "Idempotency-Key": _idem()},
+        json=_params(brand),
+    )
+    assert_status(resp, 200)
+    items = resp.json()["items"]
+    assert items
+    return uuid.UUID(items[0]["id"])
+
+
+def _review_history(rec_id):
+    with SessionLocal() as db:
+        return list(
+            db.scalars(
+                select(GrowthExperimentMonitoringGovernanceRecommendationReview)
+                .where(
+                    GrowthExperimentMonitoringGovernanceRecommendationReview.recommendation_id == rec_id,
+                    GrowthExperimentMonitoringGovernanceRecommendationReview.action == "review",
+                )
+                .order_by(
+                    GrowthExperimentMonitoringGovernanceRecommendationReview.created_at,
+                    GrowthExperimentMonitoringGovernanceRecommendationReview.id,
+                )
+            ).all()
+        )
+
+
+def _concurrent_reviews(client, rec_id, calls, approver_auth, monkeypatch):
+    """用栅栏让多个真实 FastAPI 请求（独立 Session/事务）同时进入审核 Service。"""
+    from app.routers import growth_experiment_monitoring_governance as router
+
+    barrier = threading.Barrier(len(calls), timeout=15)
+    original = router.recommendations_service.review_recommendation
+
+    def gated(*args, **kwargs):
+        barrier.wait(timeout=15)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(router.recommendations_service, "review_recommendation", gated)
+    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+        futures = [
+            pool.submit(
+                client.post,
+                API + f"/recommendations/{rec_id}/review",
+                headers={**approver_auth, "Idempotency-Key": key},
+                json={"status": status, "note": note},
+            )
+            for key, status, note in calls
+        ]
+        return [future.result() for future in futures]
+
+
+def test_concurrent_reviews_same_status_serialize_with_row_lock(client, admin, approver, monkeypatch):
+    """场景 A：两个不同幂等键争抢同一 pending_review 状态，只有一个成功。"""
+    rec_id = _pending_recommendation(client, admin, approver[0], "M32-R1并发争抢")
+    key_a, key_b = _idem(), _idem()
+    responses = _concurrent_reviews(
+        client,
+        rec_id,
+        [
+            (key_a, "accepted", "并发审核A"),
+            (key_b, "accepted", "并发审核B"),
+        ],
+        approver[0],
+        monkeypatch,
+    )
+    assert sorted(r.status_code for r in responses) == [200, 400]
+    winner = next(r for r in responses if r.status_code == 200)
+    loser = next(r for r in responses if r.status_code == 400)
+    assert winner.json()["idempotent_replay"] is False
+    assert error_code(loser) == "INVALID_RECOMMENDATION_TRANSITION"
+
+    detail = client.get(API + f"/recommendations/{rec_id}", headers=admin[0]).json()
+    assert detail["status"] == "accepted"
+    reviews = _review_history(rec_id)
+    assert len(reviews) == 1
+    assert reviews[0].from_status == "pending_review"
+    assert reviews[0].to_status == "accepted"
+    assert reviews[0].idempotency_key == (
+        key_a if winner.json()["review"]["idempotency_key"] == key_a else key_b
+    )
+    assert [r["from_status"] for r in detail["review_history"]] == ["pending_review"]
+    assert [r["to_status"] for r in detail["review_history"]] == ["accepted"]
+
+
+def test_concurrent_same_idempotency_replay_creates_single_audit(client, admin, approver, monkeypatch):
+    """场景 B：相同幂等键与相同参数并发重放，仅产生一条审核记录。"""
+    rec_id = _pending_recommendation(client, admin, approver[0], "M32-R1并发幂等")
+    key = _idem()
+    responses = _concurrent_reviews(
+        client,
+        rec_id,
+        [
+            (key, "accepted", "并发同键审核"),
+            (key, "accepted", "并发同键审核"),
+        ],
+        approver[0],
+        monkeypatch,
+    )
+    assert [r.status_code for r in responses] == [200, 200]
+    assert sorted(r.json()["idempotent_replay"] for r in responses) == [False, True]
+    assert {r.json()["review"]["id"] for r in responses} == {responses[0].json()["review"]["id"]}
+    detail = client.get(API + f"/recommendations/{rec_id}", headers=admin[0]).json()
+    assert detail["status"] == "accepted"
+    assert len(_review_history(rec_id)) == 1
+
+
+def test_audit_write_failure_rolls_back_status(client, admin, approver):
+    """场景 C：审核记录写入失败时，建议状态更新必须完整回滚。"""
+    rec_id = _pending_recommendation(client, admin, approver[0], "M32-R1审计失败回滚")
+
+    def fail_audit(mapper, connection, target):
+        if target.recommendation_id == rec_id and target.action == "review":
+            raise RuntimeError("模拟审核记录写入失败")
+
+    event.listen(GrowthExperimentMonitoringGovernanceRecommendationReview, "before_insert", fail_audit)
+    try:
+        with pytest.raises(RuntimeError, match="模拟审核记录写入失败"):
+            client.post(
+                API + f"/recommendations/{rec_id}/review",
+                headers={**approver[0], "Idempotency-Key": _idem()},
+                json={"status": "accepted", "note": "写入失败应回滚"},
+            )
+    finally:
+        event.remove(GrowthExperimentMonitoringGovernanceRecommendationReview, "before_insert", fail_audit)
+
+    with SessionLocal() as db:
+        row = db.get(GrowthExperimentMonitoringGovernanceRecommendation, rec_id)
+        assert row.status == "pending_review"
+        audits = list(
+            db.scalars(
+                select(GrowthExperimentMonitoringGovernanceRecommendationReview).where(
+                    GrowthExperimentMonitoringGovernanceRecommendationReview.recommendation_id == rec_id,
+                    GrowthExperimentMonitoringGovernanceRecommendationReview.action == "review",
+                )
+            ).all()
+        )
+        assert audits == []
