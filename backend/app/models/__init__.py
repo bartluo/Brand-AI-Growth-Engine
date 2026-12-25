@@ -169,6 +169,12 @@ from app.models.growth_experiment_monitoring_governance import (
     GrowthExperimentMonitoringGovernanceRecommendationReview,
     GrowthExperimentMonitoringGovernanceReport,
 )
+from app.models.growth_experiment_monitoring_implementation_verification import (
+    GrowthExperimentMonitoringGovernanceImplementation,
+    GrowthExperimentMonitoringGovernanceImplementationAudit,
+    GrowthExperimentMonitoringGovernanceVerification,
+    GrowthExperimentMonitoringGovernanceVerificationReview,
+)
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -249,4 +255,9 @@ __all__ = [
     "GrowthExperimentMonitoringGovernanceReport",
     "GrowthExperimentMonitoringGovernanceRecommendation",
     "GrowthExperimentMonitoringGovernanceRecommendationReview",
+    # P4-M33 实施追踪与效果复验
+    "GrowthExperimentMonitoringGovernanceImplementation",
+    "GrowthExperimentMonitoringGovernanceImplementationAudit",
+    "GrowthExperimentMonitoringGovernanceVerification",
+    "GrowthExperimentMonitoringGovernanceVerificationReview",
 ]
