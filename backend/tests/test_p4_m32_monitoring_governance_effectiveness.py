@@ -49,7 +49,7 @@ API = "/api/v1/growth-experiment-monitoring/governance"
 POLICY_API = "/api/v1/growth-experiment-monitoring/policies"
 MONITOR_API = "/api/v1/growth-experiment-monitoring"
 
-NOW = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+NOW = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
 START = NOW - timedelta(days=7)
 END = NOW
 
