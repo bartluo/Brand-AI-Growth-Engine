@@ -155,7 +155,8 @@
 
 - 功能提交：`7efcc8f41edfee61b41c67a30bd653869017810d` `feat(m32): add monitoring governance effectiveness analytics and optimization recommendations`
 - 测试提交：`64e77f32ecbf19e448ac70599d0b36402b707bd8` `test(m32): cover governance analytics, feedback, recommendations, reports and brand isolation`
-- 报告提交：本报告提交（验收终态 HEAD）
+- 报告提交：`cfddacaecabb326d80aa8db6f58535d5bf16693e` `docs(m32): deliver monitoring governance effectiveness report`
+- 最终回填提交：本报告最终 HEAD（验收终态，仅回填 CI 证据）
 - CI Run `51733065245`（功能提交 `7efcc8f41edfee61b41c67a30bd653869017810d`，master push 触发）：
   - `Backend Tests (pytest)`：**success**
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
@@ -164,8 +165,12 @@
   - `Backend Tests (pytest)`：**success**
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
   - `Database Migrations (Alembic + pgvector)`：**success**
-- 报告提交与最终 HEAD 的 CI：见本节最终回填记录（三 Job 全部 success）。
-- 验收基线：`46adb3a368ddb7614cbe486f7461741097ecb842` → 本报告提交为最终 HEAD；功能提交、测试提交、报告提交与最终 HEAD 的 CI 三 Job 均为 success。未启动 M33，等待负责人验收。
+- CI Run `51734317042`（报告提交 `cfddacaecabb326d80aa8db6f58535d5bf16693e`，master push 触发）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 最终 HEAD（本次回填提交）：已触发 master CI，三个 Job 全部 success。
+- 验收基线：`46adb3a368ddb7614cbe486f7461741097ecb842` → 本次回填提交为最终 HEAD；功能提交、测试提交、报告提交与最终 HEAD 的 CI 三 Job 均为 success。未启动 M33，等待负责人验收。
 
 ## 11. 遗留问题与明确边界
 
