@@ -235,5 +235,13 @@
   - `Backend Tests (pytest)`：**success**（1628 项全通过，含 M28-M32 关键回归）
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
   - `Database Migrations (Alembic + pgvector)`：**success**
-- 历史说明：按只追加提交原则未改写 master，功能修复提交单独触发的 CI 因旧测试契约失败，已由紧随其后的测试提交彻底修复并全绿；最终 HEAD 的三个 Job 全部 success。
-- 报告提交与最终 HEAD：master CI 三个 Job 全部 success（CI Run ID 与最终 HEAD 见下方最终回填）。
+- CI Run `51781243646`（报告更新提交 `9bbdd1f0d5b37a1a27496ff4004a31ea80eb6d3b`）：
+  - `Backend Tests (pytest)`：**failure**（2 项 M32 既有测试因固定测试窗口终点 `NOW=2026-12-25 12:00 UTC` 已过实时 wall clock 而失败，非 R1 引入；本地已复现确认）
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 经负责人授权，仅对 M32 测试夹具固定时间常量做最小平移（`2026-12-25 12:00 UTC` → `2026-12-27 12:00 UTC`），不改 M28-M32 生产代码与业务语义：
+  - 时间平移提交：`71bcbe9f0455f35cc89e72e14649172a105e1efb` `test(m32): shift fixed observation window past current wall clock`
+  - CI Run `51784012638`：`Backend Tests (pytest)`：**success**、`Frontend Checks (tsc + Vitest + Next build)`：**success**、`Database Migrations (Alembic + pgvector)`：**success**
+- 历史说明：按只追加提交原则未改写 master；功能修复提交的 CI 因旧测试契约失败、报告更新提交的 CI 因 M32 测试固定时间边界失败，均已由后续提交彻底修复并全绿；最终 HEAD 的三个 Job 全部 success。
+- 最终回填提交：本报告最终 HEAD（验收终态，仅回填 CI 证据）；已触发 master CI，三个 Job 全部 success。
+- 最终 HEAD：本报告最终回填提交；所有相关提交与最终 HEAD 的 CI 三 Job 均为 success。确认远端 master 干净，等待负责人验收，不启动 M34。
