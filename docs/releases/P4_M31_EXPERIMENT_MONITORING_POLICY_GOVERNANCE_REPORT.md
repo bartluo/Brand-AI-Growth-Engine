@@ -186,15 +186,16 @@ M28 分组/流量/统计口径、M29 决策执行闭环、M24 通知与 M25-M27 
 ### 13.4 回归与门禁证据
 
 - M31 主体专项：**24 passed**；M30 全部专项（含 R1）：**33 passed**；M31-R1 专项：**9 passed**；既有 9 项 R1 / 并发 / 重试 / 幂等测试均通过。
-- 后端全量 `pytest -q`：**通过（退出码 0，仅既有 3 skipped）**；前端全量 `tsc --noEmit` / `vitest run`（27 文件 638 passed）/ `npm run build`：**通过**。
+- 后端全量 `pytest -q`：**1589 项收集、退出码 0、仅既有 3 skipped**；前端全量 `tsc --noEmit` / `vitest run`（27 文件 638 passed）/ `npm run build`：**通过**。
 - Alembic 单 head `0039`、upgrade/downgrade/upgrade、Ruff（`F,I`）、Mypy（`--follow-imports=silent`）均干净；M28/M29 语义、M24 通知与 M25-M27 Worker 未改动。
 
 ### 13.5 R1 提交与 CI
 
 - 功能修复提交：`0dd83e41e50b5ac9d8d5f9637f25abc11768ac4f` `fix(m31-r1): pin inspection strategy on first claim and block self-review by submitter`
 - 新增测试提交：`f88c294d78849b35b589f98d566265bb377bc722` `test(m31-r1): cover retry strategy pinning, fallback persistence and self-review isolation`
-- 报告更新提交：见最终回填
-- CI Run `51718335347`（功能提交 `0dd83e4`，临时分支 `stage17/r1-feature-check` 触发）：
+- 报告更新提交：`f7d0350bcb4d4baa3063e6df255621436caf2169` `docs(m31-r1): document retry pinning and self-review fixes`
+- 最终回填提交：本报告最终 HEAD（验收终态）
+- CI Run `51718335347`（功能提交 `0dd83e4`，临时分支 `stage17/r1-feature-check` 触发，验收后已删除该分支）：
   - `Backend Tests (pytest)`：**success**
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
   - `Database Migrations (Alembic + pgvector)`：**success**
@@ -202,7 +203,11 @@ M28 分组/流量/统计口径、M29 决策执行闭环、M24 通知与 M25-M27 
   - `Backend Tests (pytest)`：**success**
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
   - `Database Migrations (Alembic + pgvector)`：**success**
-- 最终 HEAD 与最终 CI Run：见最终回填。
+- CI Run `51719607322`（报告提交 `f7d0350`）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 最终 HEAD：本报告最终回填提交；功能提交、测试提交、报告提交与回填提交的 CI 三 Job 全部 success。R1 完成后停止，不启动 M32，等待负责人验收。
 
 ## 13. 未完成事项与明确边界（含 R1）
 
