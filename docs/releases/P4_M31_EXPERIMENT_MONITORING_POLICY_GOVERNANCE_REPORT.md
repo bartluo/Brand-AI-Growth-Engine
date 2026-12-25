@@ -147,7 +147,64 @@ M28 分组/流量/统计口径、M29 决策执行闭环、M24 通知与 M25-M27 
   - `Database Migrations (Alembic + pgvector)`：**success**
 - 验收基线：`8cb39852952197283f014a7d38534a9bbd97b36a` → 本次回填提交为最终 HEAD；功能提交、测试提交、报告提交与回填提交的 CI 三 Job 均为 success。未启动 M32，等待负责人验收。
 
-## 12. 未完成事项与明确边界
+## 12. P4-M31-R1 修复记录：巡检重试策略版本漂移与审批自审绕过
+
+- R1 基线 HEAD：`c36d83971c0e83b1445d3d477e4150869370e159`
+- 授权范围：仅修复以下两个缺陷，不重做 M31、不重构 M24/M25-M27、不改 M28/M29 语义、不改 M30 历史证据、不启动 M32。
+
+### 13.1 问题一：巡检租约过期重试导致策略版本漂移
+
+- **根因**：`backend/app/growth_experiment_monitoring/inspection.py` 的 `claim_runs()` 对全部领取任务无条件调用 `resolve_active_policy()` 并覆盖 `strategy_id / strategy_version / policy_version_id / policy_source`。首次领取固定 v1 的任务在租约过期后由另一个 Worker 重领时，会被改成发布后的 v2；同时 `execute_run()` 在固定版本读取失败时静默回退 `DEFAULT_CONFIG` 并标记 `fallback_default`，但运行行仍保留原 `strategy_id/strategy_version`，导致来源与实际配置不一致。
+- **修复方案**：
+  - `claim_runs()` 仅在「从未领取且未固定策略」（`attempts == 0` 且四个策略字段均为空）时按品牌解析并一次性固定 active 策略（无 active 时固定 `fallback_default`）；租约过期重领与 `recover_stale_inspection_runs()` 恢复的 pending 重试均保持首次固定的策略字段不变，仅推进 `attempts / lease_token / lease_expires_at / worker_id`，完全保留 M30 的租约、fencing 与故障恢复语义。
+  - 新增 `_load_pinned_policy()`：`execute_run()` 必须读取首次固定的 `policy_version_id`（带品牌范围校验）并核对 `strategy_id / strategy_version`；若固定版本不可读或标识不一致，显式以 `PINNED_POLICY_VERSION_MISSING` / `PINNED_POLICY_MISMATCH` 失败并落库 `error_code`，不生成健康检查与异常，禁止静默降级为默认策略伪装执行。`policy_source`、`strategy_id`、`strategy_version` 与实际执行配置保持一致。
+  - 已完成的历史任务不进入领取范围，历史巡检、健康检查与异常记录零改写。
+
+### 13.2 问题二：版本创建者与实际提交者分离可绕过自审限制
+
+- **根因**：`backend/app/growth_experiment_monitoring/policy.py` 的 `approve_version()` 与 `reject_version()` 仅比较 `version.created_by == actor`，未校验实际提交者 `submitted_by`。A 创建草稿、B 修改并提交审批后，B 可审批自己提交的版本（同样 A 也可审批自己创建但由 B 提交的版本）。
+- **修复方案**：
+  - 新增 `_ensure_independent_reviewer()`，审批与拒绝均以服务端 `AuthContext` 解析的真实 `actor` 同时校验 `submitted_by` 与 `created_by`，命中任一即返回 `403 SELF_APPROVAL_FORBIDDEN`；保留 `created_by` 与 `submitted_by` 的独立身份记录。
+  - 客户端身份与审批字段仍由 Pydantic `extra="forbid"` 阻断（`422 VALIDATION_ERROR`），审批人身份只来自服务端；品牌隔离、权限检查、`pending_review` 状态机与幂等审计行为不变。
+
+### 13.3 新增测试与结果
+
+新增 [test_p4_m31_r1_retry_pinning_and_self_review.py](file:///D:/Brand%20AI%20Growth%20Engine/backend/tests/test_p4_m31_r1_retry_pinning_and_self_review.py)（真实 PostgreSQL + 真实 FastAPI，**9 passed**）：
+
+| 测试名称 | 覆盖场景 |
+| --- | --- |
+| `test_retry_keeps_originally_pinned_v1_and_new_run_uses_v2` | 发布 v1 → 首次 claim 固定 v1 → 发布 v2 → 租约过期 → 另一 Worker 重领 → 仍固定 v1 → 执行后运行/健康检查/异常均记录 v1 → 新建巡检使用 v2 |
+| `test_fallback_pinned_on_first_claim_survives_retry_after_policy_publish` | 无 active 时首次 claim 固定 `fallback_default` → 之后发布 v1 → 过期重试仍为 fallback，健康检查/异常无策略版本 |
+| `test_pinned_version_unreadable_fails_explicitly_without_silent_fallback` | 已固定版本对当前品牌不可读时以 `PINNED_POLICY_VERSION_MISSING` 显式失败，零健康检查/异常，不降级伪装 |
+| `test_a_submits_a_cannot_approve` | A 创建、A 提交、A 审批拒绝；C 独立审批允许 |
+| `test_a_creates_b_submits_b_cannot_approve_or_reject` | A 创建、B 提交、B 审批与拒绝均拒绝；C 审批允许 |
+| `test_a_creates_b_submits_a_cannot_approve_or_reject` | A 创建、B 提交、A 审批与拒绝均拒绝；C 审批允许 |
+| `test_a_creates_b_submits_c_approves_and_publishes` | A 创建、B 提交、C 审批通过并发布，独立记录三方身份 |
+| `test_unauthorized_approver_and_client_forged_identity_fields_rejected` | 无审批权限用户拒绝；客户端伪造 `reviewer_id / created_by / submitted_by / review_decision` 返回 422；`reviewer_id` 来自服务端身份 |
+| `test_r1_regression_immutability_rollback_and_preview_no_side_effects` | 已发布版本不可变、单 active、只读预览零副作用、回滚创建新版本并需审批发布 |
+
+### 13.4 回归与门禁证据
+
+- M31 主体专项：**24 passed**；M30 全部专项（含 R1）：**33 passed**；M31-R1 专项：**9 passed**；既有 9 项 R1 / 并发 / 重试 / 幂等测试均通过。
+- 后端全量 `pytest -q`：**通过（退出码 0，仅既有 3 skipped）**；前端全量 `tsc --noEmit` / `vitest run`（27 文件 638 passed）/ `npm run build`：**通过**。
+- Alembic 单 head `0039`、upgrade/downgrade/upgrade、Ruff（`F,I`）、Mypy（`--follow-imports=silent`）均干净；M28/M29 语义、M24 通知与 M25-M27 Worker 未改动。
+
+### 13.5 R1 提交与 CI
+
+- 功能修复提交：`0dd83e41e50b5ac9d8d5f9637f25abc11768ac4f` `fix(m31-r1): pin inspection strategy on first claim and block self-review by submitter`
+- 新增测试提交：`f88c294d78849b35b589f98d566265bb377bc722` `test(m31-r1): cover retry strategy pinning, fallback persistence and self-review isolation`
+- 报告更新提交：见最终回填
+- CI Run `51718335347`（功能提交 `0dd83e4`，临时分支 `stage17/r1-feature-check` 触发）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- CI Run `51718198115`（测试提交 `f88c294`）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 最终 HEAD 与最终 CI Run：见最终回填。
+
+## 13. 未完成事项与明确边界（含 R1）
 
 - 无未完成功能项；本报告最终回填后等待负责人验收，未启动 M32。
 - 明确边界：不自动调流/切变体/宣布胜出/创建 GrowthDecision 或 GrowthExecutionPlan/自动发布/调整预算；不修改 M28 分组、流量与统计口径；不修改 M29 决策执行闭环；不删除或重写 M30 历史巡检结果；不重新实现 M24 通知与 M25-M27 Worker 基础设施；未改动 M30 默认阈值行为。
