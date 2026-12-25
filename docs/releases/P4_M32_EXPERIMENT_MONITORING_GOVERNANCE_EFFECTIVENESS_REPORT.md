@@ -177,3 +177,53 @@
 - 无未完成功能项。
 - 明确边界（12 条统计与安全约束全部遵守）：未反馈异常不计入误报率分母；false_positive 比例仅以已反馈样本为分母；区分零异常/无巡检/无数据/数据不足；不把相关性表述为因果、不把异常数量差异解释为策略优劣；不自动调整阈值/流量/预算/变体/实验状态；不自动宣布实验胜出；不自动发布或创建 GrowthDecision / GrowthExecutionPlan；不改 M28 分组/曝光/转化/快照语义；不改 M29 决策执行与复盘窗口语义；不改 M30 历史巡检和异常记录；不重做 M31 审批/发布/回滚与版本不可变机制；不启动 M33。
 - 阶段完成后停止，等待负责人验收。
+
+## 12. P4-M32-R1 修复记录：建议审核状态流转并发竞争
+
+- R1 基线 HEAD：`ba82d2b8598a3e104b1612f65383f11cc0fd0378`（M32 验收通过的 master）
+- 授权范围：仅修复 `review_recommendation()` 的并发状态覆盖问题，不扩大范围。
+
+### 12.1 并发问题
+
+`backend/app/growth_experiment_monitoring/governance_recommendations.py` 的 `review_recommendation()` 原实现先以 `db.get()` 读取建议并判断状态转换，再更新状态并写入审核记录，全程未对建议行加行级锁。两个并发审核请求可能同时基于旧状态 `pending_review` 通过转换校验，导致最终状态与审核历史不一致（例如两条审核事件都记录 `from_status=pending_review`）。
+
+### 12.2 修复方式
+
+- 以 `select(...).where(id == recommendation_id).with_for_update().execution_options(populate_existing=True)` 获取建议行级锁并强制从数据库重新装载最新状态，确保并发审核串行执行；锁等待结束后基于最新提交状态判断，而非加锁前的快照。
+- 幂等键审计查询与状态转换校验均置于行锁获取之后：同键同参并发重放返回幂等结果且不重复写审核；异键并发请求按最新状态重新校验状态机。
+- 状态更新与审核记录写入归入同一事务内的单个 SAVEPOINT（`with db.begin_nested():` 同时包含 `row.status = status` 与 `db.add(audit)` + `db.flush()`）；审核写入失败时 SAVEPOINT 与外层事务一起回滚，建议状态不会被单独提交；唯一约束冲突时返回 409 `IDEMPOTENCY_CONFLICT` 并 `expire` 建议行。
+- 保留既有状态机、品牌隔离、`growth.monitoring_policy_approve` 权限、`Idempotency-Key` 唯一约束及数据库追加式审计触发器；未修改 M31 策略版本/审批/发布/回滚逻辑，未修改 M32 指标、反馈、报告、建议生成、前端与迁移。
+
+### 12.3 并发测试证据
+
+在 `backend/tests/test_p4_m32_monitoring_governance_effectiveness.py` 新增 3 个真实 PostgreSQL + 真实 FastAPI 并发测试（独立 `SessionLocal` 事务，用线程栅栏让 2 个 HTTP 审核请求同时进入 Service）：
+
+| 测试名称 | 覆盖场景 |
+| --- | --- |
+| `test_concurrent_reviews_same_status_serialize_with_row_lock` | 场景 A：两个不同幂等键争抢 `pending_review → accepted`，仅一个 200，另一个 400 `INVALID_RECOMMENDATION_TRANSITION`；最终状态与唯一审核事件一致，历史无重复/错误 `from_status` |
+| `test_concurrent_same_idempotency_replay_creates_single_audit` | 场景 B：相同幂等键与参数并发重放，两个 200（一个 `idempotent_replay=False`、一个 `True`），仅 1 条审核记录，状态正确 |
+| `test_audit_write_failure_rolls_back_status` | 场景 C：以 SQLAlchemy `before_insert` 事件模拟审核记录写入失败，建议状态保持 `pending_review`，审核记录为空，事务完整回滚 |
+
+- M32 专项：**12 passed**（原 9 项 + 新增 3 项）；并发用例连续 5 轮重复执行全部通过。
+- 后端全量 `pytest -q`：**1598 passed, 3 skipped**（仅既有跳过）；前端 `tsc --noEmit` / `vitest run`（28 文件 643 passed）/ `next build` 通过；Alembic 单 head `0040`、`upgrade → downgrade 0039 → upgrade` 通过。
+- 场景 A 采用相同目标状态 `accepted` 的双异键争抢作为确定性并发回归：在旧实现下这会稳定产生两条 `from_status=pending_review` 的审核事件；在行锁下后到请求读取最新 `accepted` 并按状态机拒绝，从而严格验证「只有一个请求成功」。
+
+### 12.4 R1 提交与 CI
+
+- 修复提交：`9d015090e010c15df031211e026615b9a778ac5a` `fix(m32): serialize concurrent recommendation reviews`
+- 测试提交：`fb13dd0bea79757e99e0aaf58f6a39f85d0c45d7` `test(m32): cover concurrent recommendation review transitions`
+- R1 报告提交：本报告 R1 更新提交（验收终态 HEAD）
+- CI Run `51742094472`（修复提交 `9d015090e010c15df031211e026615b9a778ac5a`，master push 触发）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- CI Run `51742114488`（测试提交 `fb13dd0bea79757e99e0aaf58f6a39f85d0c45d7`，临时分支 `stage17/m32-r1-test-check` 触发，验收后已删除）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- R1 报告提交与最终 HEAD 的 CI：见本节最终回填记录（三 Job 全部 success）。
+- 最终 HEAD：本报告 R1 回填提交；修复提交、测试提交、报告提交与最终 HEAD 的 CI 三 Job 全部 success。停止，等待负责人验收，不启动 M33。
+
+### 12.5 R1 明确边界
+
+- 仅修改建议审核 Service 与测试，并更新本交付报告；未新增迁移，未改动前端、M28/M29/M30/M31 及 M32 其余语义。
