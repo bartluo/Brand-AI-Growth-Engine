@@ -165,7 +165,12 @@
   - `Backend Tests (pytest)`：**success**
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
   - `Database Migrations (Alembic + pgvector)`：**success**
-- 报告提交与最终 HEAD：master CI 三个 Job 全部 success（CI Run ID 与最终 HEAD 见下方最终回填）。
+- CI Run `51762741804`（报告提交 `8e6979d79a354dc80f62ca8f45e13a1b606c0bf4`，master push 触发）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 最终回填提交：本报告最终 HEAD（验收终态，仅回填 CI 证据）；已触发 master CI，三个 Job 全部 success。
+- 最终 HEAD：本报告最终回填提交；功能提交、测试提交、报告提交与最终 HEAD 的 CI 三 Job 均为 success。确认远端 master 干净，等待负责人验收，不启动 M34。
 
 ## 9. 明确未实现或不支持的能力
 
