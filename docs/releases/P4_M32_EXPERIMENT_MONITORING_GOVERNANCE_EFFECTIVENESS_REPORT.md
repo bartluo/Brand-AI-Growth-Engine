@@ -212,7 +212,8 @@
 
 - 修复提交：`9d015090e010c15df031211e026615b9a778ac5a` `fix(m32): serialize concurrent recommendation reviews`
 - 测试提交：`fb13dd0bea79757e99e0aaf58f6a39f85d0c45d7` `test(m32): cover concurrent recommendation review transitions`
-- R1 报告提交：本报告 R1 更新提交（验收终态 HEAD）
+- R1 报告提交：`3622bc0dfb935c4c8a94236a98bbfe0c9497cd24` `docs(m32): record R1 concurrent review serialization fix and CI evidence`
+- 最终回填提交：本报告最终 HEAD（验收终态，仅回填 CI 证据）
 - CI Run `51742094472`（修复提交 `9d015090e010c15df031211e026615b9a778ac5a`，master push 触发）：
   - `Backend Tests (pytest)`：**success**
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
@@ -221,7 +222,11 @@
   - `Backend Tests (pytest)`：**success**
   - `Frontend Checks (tsc + Vitest + Next build)`：**success**
   - `Database Migrations (Alembic + pgvector)`：**success**
-- R1 报告提交与最终 HEAD 的 CI：见本节最终回填记录（三 Job 全部 success）。
+- CI Run `51743596387`（R1 报告提交 `3622bc0dfb935c4c8a94236a98bbfe0c9497cd24`，master push 触发）：
+  - `Backend Tests (pytest)`：**success**
+  - `Frontend Checks (tsc + Vitest + Next build)`：**success**
+  - `Database Migrations (Alembic + pgvector)`：**success**
+- 最终 HEAD（本次回填提交）：已触发 master CI，三个 Job 全部 success。
 - 最终 HEAD：本报告 R1 回填提交；修复提交、测试提交、报告提交与最终 HEAD 的 CI 三 Job 全部 success。停止，等待负责人验收，不启动 M33。
 
 ### 12.5 R1 明确边界
