@@ -9,6 +9,8 @@
 |---|---|
 | `BAGE_BASE_URL` | 后端地址，默认 `http://host.docker.internal:8000` |
 | `BRAND_ID` | 目标品牌 UUID |
+| `NOTIFICATION_WEBHOOK_URL` | M34 通知投递目标（未配置时通知节点不会外发） |
+| n8n 凭据 `BAGE_N8N_HEADER_AUTH` | M34 后端 Header Auth（由部署方在 n8n UI 配置，不写入 JSON） |
 
 | # | 文件 | 触发 | 真实接口 |
 |---|---|---|---|
@@ -23,3 +25,19 @@
 
 注意：工作流只是真实接口的编排层；任何外部影响动作仍受后端人工审批约束，
 n8n 无法绕过 `approval_requests`。
+
+## P4-M34 增长闭环工作流（`m34/`）
+
+由 `scripts/dev/build_n8n_workflows.py` 生成并纳入 Git 版本管理；所有工作流 `active: false`，
+外部凭证不写入 JSON，业务规则/权限校验/状态机/幂等全部保留在后端。
+
+| 文件 | 触发 | 后端调用 |
+|---|---|---|
+| m34/09_growth_loop_signal_digest | 定时（每 2 小时） | `GET /api/v1/growth-loop/signals` + 回写 `/n8n/callback` |
+| m34/10_growth_loop_approval_notice | 定时（每小时） | `GET /api/v1/growth-loop/flows` + 通知 + 回写 |
+| m34/11_growth_loop_overdue_tasks | 定时（每小时 :30） | `GET /api/v1/growth-loop/flows` + 通知 + 回写 |
+| m34/12_growth_loop_publish_failure | 定时（每小时） | `GET /api/v1/growth-loop/flows` + 通知 + 回写 |
+| m34/13_growth_loop_retest_trigger | 定时（每日 06:15） | `POST /api/v1/growth-loop/retests/trigger` + 回写 |
+| m34/14_growth_loop_failure_alert | 定时（每 5 分钟） | `GET /api/v1/growth-loop/flows` + 通知 + 回写 |
+
+当前部署环境（`docker-compose.prod.yml`）未提供 n8n 服务，真实 n8n 实例部署与端到端触发验证尚未完成，不得视为已运行。

@@ -31,6 +31,10 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.auth.context import AuthContext
+from app.growth_loop.worker import (
+    dispatch_growth_loop_steps,
+    recover_stale_growth_loop_steps,
+)
 from app.auth.invocation_lease import (
     mark_invocation_invalidated,
     rotate_claim_transaction,
@@ -1648,6 +1652,9 @@ class WorkerSettings:
         # P4-M30：增长实验运行监控自动巡检与租约恢复
         run_experiment_monitoring,
         recover_stale_experiment_monitoring,
+        # P4-M34：增长闭环步骤执行与崩溃恢复
+        dispatch_growth_loop_steps,
+        recover_stale_growth_loop_steps,
     ]
     # P4-M10：数据库是排期事实来源，Worker 重启后仍可由周期扫描恢复。
     # P4-M12：数据源同步同样以数据库任务记录为准，按到期时间增量补采。
@@ -1676,6 +1683,9 @@ class WorkerSettings:
     # P4-M30：实验运行监控自动巡检 + 租约过期恢复
     cron_jobs.append(cron(run_experiment_monitoring, second={0, 30}))
     cron_jobs.append(cron(recover_stale_experiment_monitoring, second=45))
+    # P4-M34：增长闭环步骤周期领取执行 + 崩溃租约恢复（避免依赖 n8n 在线驱动状态机）
+    cron_jobs.append(cron(dispatch_growth_loop_steps, second={2, 12, 22, 32, 42, 52}))
+    cron_jobs.append(cron(recover_stale_growth_loop_steps, second={7, 37}))
     # P4-M25：Worker 运行状态观测（启动登记新实例 / 关闭标记停止 / 任务结果计数）
     on_startup = _m25_on_startup
     on_shutdown = _m25_on_shutdown

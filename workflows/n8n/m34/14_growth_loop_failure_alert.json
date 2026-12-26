@@ -1,0 +1,214 @@
+{
+  "name": "BAGE-M34-06 流程失败告警",
+  "id": "14_growth_loop_failure_alert",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "1",
+      "name": "定时触发",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/5 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "调用后端",
+      "name": "调用后端",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        300
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={($env.BAGE_BASE_URL || 'http://host.docker.internal:8000') + '/api/v1/growth-loop/flows?brand_id=' + $env.BRAND_ID + ''}",
+        "options": {
+          "timeout": 120000
+        },
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "httpHeaderAuth": {
+          "id": null,
+          "name": "BAGE_N8N_HEADER_AUTH"
+        }
+      }
+    },
+    {
+      "id": "汇总结果",
+      "name": "汇总结果",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const raw = $input.all().map(i => i.json); const items = Array.isArray(raw[0]) ? raw[0] : (Array.isArray(raw) ? raw : (raw.items || []));\nconst failed = items.filter(f => f.status === 'failed' || (f.steps || []).some(s => s.status === 'dead_letter'));\nreturn [{ json: { brand_id: $env.BRAND_ID, notify: failed.length > 0, summary: { failed_flow_count: failed.length, flow_ids: failed.map(f => f.id) }, text: '失败/死信增长闭环流程告警：' + failed.length + ' 条' } }];"
+      }
+    },
+    {
+      "id": "是否需要通知",
+      "name": "是否需要通知",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        900,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "notify-condition",
+              "leftValue": "={{ $json.notify }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "通知投递",
+      "name": "通知投递",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.NOTIFICATION_WEBHOOK_URL }}",
+        "options": {
+          "timeout": 120000
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ ({ \"workflow\": \"14_growth_loop_failure_alert\", \"brand_id\": $json.brand_id, \"message\": $json.text, \"summary\": $json.summary }) }}"
+      }
+    },
+    {
+      "id": "回写工作流执行结果",
+      "name": "回写工作流执行结果",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        460,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={($env.BAGE_BASE_URL || 'http://host.docker.internal:8000') + '/api/v1/growth-loop/n8n/callback'}",
+        "options": {
+          "timeout": 120000
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ ({ \"workflow_id\": \"14_growth_loop_failure_alert\", \"execution_id\": $execution.id, \"brand_id\": $env.BRAND_ID, \"status\": \"success\", \"payload\": $(\"汇总结果\").first().json.summary }) }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "httpHeaderAuth": {
+          "id": null,
+          "name": "BAGE_N8N_HEADER_AUTH"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "定时触发": {
+      "main": [
+        [
+          {
+            "node": "调用后端",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "调用后端": {
+      "main": [
+        [
+          {
+            "node": "汇总结果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "汇总结果": {
+      "main": [
+        [
+          {
+            "node": "是否需要通知",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "是否需要通知": {
+      "main": [
+        [
+          {
+            "node": "通知投递",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "回写工作流执行结果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "通知投递": {
+      "main": [
+        [
+          {
+            "node": "回写工作流执行结果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "meta": {
+    "templateId": "14_growth_loop_failure_alert",
+    "description": "P4-M34 增长闭环编排；业务规则、权限与状态机保留在后端，结果回写 /api/v1/growth-loop/n8n/callback"
+  }
+}

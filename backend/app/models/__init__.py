@@ -176,6 +176,15 @@ from app.models.growth_experiment_monitoring_implementation_verification import 
     GrowthExperimentMonitoringGovernanceVerificationReview,
 )
 
+from app.models.growth_loop import (
+    GrowthLoopSignal,
+    GrowthLoopFlow,
+    GrowthLoopFlowStep,
+    GrowthLoopFlowAudit,
+    GrowthLoopRetest,
+    GrowthLoopN8nExecution,
+)
+
 __all__ = [
     "Brand", "Product", "BrandFact",
     "KnowledgeDocument", "KnowledgeChunk",
@@ -260,4 +269,7 @@ __all__ = [
     "GrowthExperimentMonitoringGovernanceImplementationAudit",
     "GrowthExperimentMonitoringGovernanceVerification",
     "GrowthExperimentMonitoringGovernanceVerificationReview",
+    # P4-M34 增长闭环端到端集成
+    "GrowthLoopSignal", "GrowthLoopFlow", "GrowthLoopFlowStep",
+    "GrowthLoopFlowAudit", "GrowthLoopRetest", "GrowthLoopN8nExecution",
 ]

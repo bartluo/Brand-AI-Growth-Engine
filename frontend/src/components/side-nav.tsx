@@ -25,6 +25,7 @@ const ALL_NAV = [
   { href: "/tracking", label: "追踪归因" },
   { href: "/growth-performance", label: "增长表现" },
   { href: "/growth-execution", label: "增长执行" },
+  { href: "/growth-loop", label: "增长闭环工作台" },
   { href: "/growth-automation", label: "执行自动化" },
   { href: "/growth-automation/governance", label: "规则治理与预警" },
   { href: "/growth-automation/operations", label: "执行运维工作台" },
