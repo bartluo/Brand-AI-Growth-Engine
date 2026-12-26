@@ -340,3 +340,77 @@ CI 工作流：`.github/workflows/ci.yml`，三个 Job 对应任务书名称（G
 - 报告提交 / 最终 HEAD（本报告所在提交）：
   - Commit Checks（提交后可实时查看三个 Job 结果）：`https://github.com/bartluo/Brand-AI-Growth-Engine/commits/master`（及 master HEAD 对应 commit 的 `/checks` 页面）
   - 预期与验收标准：`Backend Tests`、`Frontend Checks`、`Database Migrations`（对应上述 GitHub 显示名）三 Job 全部 `success`；在报告提交后由 GitHub Actions 实际执行验证，最终 40 位 HEAD SHA、对应 CI run ID 与三 Job 结论在最终交付说明中如实列出（如任一 Job 失败将如实报告失败原因，不宣称通过）。
+
+---
+
+## 12. P4-M34-R1 定点修复记录：复测数据窗口边界与真实零值口径
+
+### 12.1 基线与范围
+
+- 修复前基线 HEAD：`47a950f6135e791b8ff10f8815b84150c949c804`（P4-M34 报告提交）。
+- 仅修改 `backend/app/growth_loop/integration.py`、`backend/app/growth_loop/service.py`（序列化新增 `comparison_meta` 字段）、`backend/app/models/growth_loop.py`（`GrowthLoopRetest.comparison_meta` 列）、新增 Alembic 迁移 `0043_growth_loop_retest_comparison_meta.py`、测试文件 `backend/tests/test_p4_m34_growth_loop_integration.py` 与本报告。
+- 未修改 M28–M33 任何代码或语义；未改变 M34 人工决策、内容审批、发布审批关口；未改变发布幂等、Worker 租约、fencing、死信恢复语义；未修改 n8n 工作流与前端工作台；未删除或弱化既有测试断言。
+
+### 12.2 R1-01：每日数据窗口归属与去重
+
+- 原问题：`_window_metrics()` 对 `SearchPerformanceDaily` 和 `WebAnalyticsDaily` 使用 `date >= begin.date()` 且 `date <= finish.date()` 两端闭合。时间戳窗口虽满足 `before_end <= after_start`，但交界自然日 `before_end.date()`（等于或落在 `after_start` 所在日）的记录会同时进入前后两个窗口，造成重复计入。
+- 每日归属规则（前后窗口完全一致的统一规则）：日记录仅代表一个完整 UTC 自然日，仅当该自然日完整落在时间窗口 `[start, end)` 内才纳入：
+  - 首日 `first_date`：`start` 为 UTC 00:00:00（含微秒 0）时取 `start.date()`，否则顺延至 `start.date() + 1 天`（窗口起点当日不完整，不纳入）；
+  - 末日上界：`date < finish.date()`（无论 `finish` 是否为 00:00，`finish.date()` 当日均不完整落在 `[start, end)` 内，故不纳入）。
+  - 不相交证明：`before` 纳入的日期均 `< before_end.date()`；`after` 纳入的日期均 `>= after_first_date >= after_start.date()`；由窗口合法性校验保证的 `before_end <= after_start` 可得 `before_end.date() <= after_start.date()`，因此 `before` 最大日期严格小于 `after` 最小可能日期，任何一条日记录不可能同时进入两个窗口（交界日要么只进一侧、要么两侧都不进）。
+- 精确时间戳数据：`ContentPerformance.published_at` 改为半开区间 `published_at >= begin AND published_at < finish`，首尾相接窗口在边界时刻也不重复计入。
+- 粒度限制显式标记：当任一侧窗口起点或终点不是 UTC 自然日 00:00 整点时，标记 `comparison_meta.daily_granularity_limited = true`，并在 `comparison_meta.before_window / after_window` 中记录实际纳入日范围 `daily_first_date / daily_last_date` 与被排除的部分覆盖边界日 `excluded_partial_boundary_dates`。存在该限制时，日粒度无法精确区分交界自然日内的前后变化，结果记为 `data_sufficiency = "limited"`、`outcome = "inconclusive"`（不输出 `observed_improvement`/`observed_regression` 等虚假精确比较），并在 `conclusion` 与 `limitations` 中明确说明限制。
+- 保留项：窗口合法性校验（`before_start < before_end`、`after_start < after_end`、`before_end <= after_start`，违反返回 422 `INVALID_RETEST_WINDOW`）与 `CAUSALITY_BOUNDARY` 原文完全保留。
+
+### 12.3 R1-02：真实零值与缺失来源区分
+
+- 原问题：`comparable` 过滤条件包含 `(before != 0 or after != 0)`，前后均为真实 0 的有效观测被错误排除，甚至误判为 `insufficient_data`；部分来源缺失时 `limitations` 只剩缺失说明而丢失外部因素限制说明。
+- 修复后区分规则：
+  - 有采集记录但值为 0：`_sum_metric` 返回真实 `0`（`content_live_pages` 有行但无 `live` 时也返回真实 `0`），前后均非 `None` 即进入 `comparable` 参与差值计算（例如前后均为 0 得 `no_observed_improvement` 且 `data_sufficiency = "sufficient"`）。`gsc_ctr` 仅在 `impressions = 0` 时按既定口径为 `None`（除零无定义，不记 0），不进入差值比较。
+  - 没有任何采集记录：对应指标严格为 `None`（绝不转为 `0`），`sample_sizes` 行数为 `0`，来源写入 `missing_data`；前后没有任何可比指标时返回 `data_sufficiency = "insufficient"`、`outcome = "insufficient_data"`。
+  - 部分数据源缺失：按前后两侧都有记录（非 `None`）的实际覆盖指标计算差值与结论；顶层 `missing_data` 为两侧缺失来源排序并集，`comparison_meta.missing_data_by_window` 分别列出前/后窗口缺失来源；`sample_sizes.before / after` 精确记录三来源行数；此时 `data_sufficiency = "limited"`（部分覆盖，不伪装成全来源充分），`conclusion` 明确列出缺失来源未参与比较，`limitations` 同时保留缺失说明与外部因素/非因果限制。
+
+### 12.4 R1-03：复测结论口径与 metric_definitions 支持范围
+
+- 保留全部 5 种结论值：`insufficient_data`、`observed_improvement`、`no_observed_improvement`、`observed_regression`、`inconclusive`；`data_sufficiency` 取值为 `sufficient`（全来源覆盖且边界对齐）、`limited`（部分来源覆盖或存在日粒度边界限制）或 `insufficient`（无可比较指标）。
+- 所有结论均继续声明观察性比较、不构成因果证明，且不得将任务完成或内容发布成功解释为增长成功；`data_sources`、品牌隔离、不可变快照触发器与人工复核状态机保持不变。
+- 自定义 `metric_definitions` 支持范围：当前计算**只支持内置固定口径指标**（`gsc_clicks`、`gsc_impressions`、`gsc_ctr`、`ga4_sessions`、`content_live_pages`，以及仅作状态快照展示的 `content_status`、`publish_status`）。原实现把用户传入的自定义 `metric_definitions` 原样覆盖保存进 `metric_definitions` 列，造成“自定义口径已参与计算”的误导。
+  - 修复后：`metric_definitions` 列只保存本次实际采用的内置口径 `DEFAULT_METRIC_DEFINITIONS`；用户请求传入的自定义定义完整保存在 `comparison_meta.requested_metric_definitions`，并显式记录 `comparison_meta.custom_metric_definitions_applied = false`、`supported_metric_keys`，同时在 `limitations` 中声明自定义定义未参与计算。未引入任何未经验证的新指标。
+
+### 12.5 数据库迁移 `0043`
+
+- 文件：`backend/alembic/versions/0043_growth_loop_retest_comparison_meta.py`（`revision="0043"`, `down_revision="0042"`，单 head `0043`）。
+- `upgrade`：为 `growth_loop_retests` 增加 `comparison_meta JSONB NOT NULL DEFAULT '{}'::jsonb`，并 `CREATE OR REPLACE FUNCTION guard_growth_loop_retest_immutable()` 将 `comparison_meta` 纳入不可变快照保护（人工复核字段仍可正常更新）。
+- `downgrade`：删除 `comparison_meta` 列并恢复 `0042` 原版的触发器函数体（触发器绑定函数名，自动沿用）。
+- 本地全新数据库实测：`alembic upgrade head`（至 `0043`）→ `alembic downgrade base` → `alembic upgrade head`（回到 `0043`）全部成功，单 head `0043`。
+
+### 12.6 新增回归测试（真实 PostgreSQL 记录，不 Mock 复测计算）
+
+在 `backend/tests/test_p4_m34_growth_loop_integration.py` 纯新增 6 个独立测试函数（280 行新增，0 行删除）：
+
+1. `test_r1_01_boundary_day_same_date_not_double_counted`：非整点交界（同日 12:00）与午夜整点相接两种子场景，验证交界日大数值记录不重复计入任何一侧或只计入应属一侧，`sample_sizes` 与日期范围精确。
+2. `test_r1_02_real_zero_values_are_valid_observations`：前后窗口均写入 clicks=0、impressions=0、sessions=0 和非 live 的 ContentPerformance 行，四项指标为真实 `0`（非 `None`），`missing_data=[]`，结论 `no_observed_improvement`、`sufficient`。
+3. `test_r1_03_no_collection_records_still_insufficient`：无任何采集记录时全部指标为 `None`、行数为 0、`missing_data` 齐全，返回 `insufficient_data`。
+4. `test_r1_04_partial_sources_missing_coverage_and_counts`：仅采集 GSC（前窗口 2 行合计 10、后窗口 1 行 25），验证 `missing_data`、`missing_data_by_window`、`sample_sizes` 精确，缺失指标为 `None`，按实际 GSC 覆盖计算且明确标注部分覆盖。
+5. `test_r1_05_granularity_limit_blocks_fake_precise_comparison`：非整点边界且完整日数值大涨、交界日有干扰数据时，`daily_granularity_limited=true`、`compared_metrics=[]`、结论为 `inconclusive`（`limited`）并明确写出粒度限制。
+6. `test_r1_06_four_outcomes_and_metric_definitions_scope`：分别验证 `observed_improvement`、`observed_regression`、`no_observed_improvement`、混合变化 `inconclusive` 四种结论（均 `sufficient` 且保留非因果/不冒充增长成功声明），并验证自定义 `metric_definitions` 只作元数据留存、未参与计算。
+
+既有测试兼容说明：修复提交中仅将模块级常量 `NOW` 对齐到前一日 UTC 00:00（原本含随机时分秒的非整点窗口夹具对齐到日界），`test_11_12`、`test_13` 等所有既有断言一字未改且继续通过。
+
+### 12.7 本地验证与 CI 实测结果
+
+- 本地真实环境（Docker PostgreSQL `bage-postgres`、Redis `bage-redis`，独立隔离数据库与独立 Redis DB 运行）：
+  - M34 专项：修复提交代码树（既有 19 个测试函数）`19 passed`；测试提交完整代码树 25 个测试函数全部通过（含新增 6 个 R1 场景）。
+  - 相关模块回归（M34 + M07 WordPress publishing/integration + M08 content workbench + M16 growth execution）：**97 passed, 3 skipped，退出码 0**。
+  - 本地全量后端 pytest：**1650 passed, 3 skipped**（19m14s，退出码 0，在全新 `alembic upgrade head` 迁移的独立数据库与独立 Redis DB 上完整执行）
+  - 前端：`npx tsc --noEmit` 0 错误；Vitest 30 个文件 **653 passed**；`npm run build` 成功（本次未改前端源码，回归无影响）。
+  - Alembic：全新库 `upgrade head → downgrade base → upgrade head` 通过。
+- CI 提交与结果（GitHub Actions `.github/workflows/ci.yml`）：
+
+| 提交 | 40 位 SHA | CI Run ID 与链接 | 结果 |
+|---|---|---|---|
+| R1 修复提交 | `ca6d2cbd8314961600f332228a65f64e85d046d5` | `51883880429`（https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/51883880429 ） | **3/3 success**：Backend Tests `1644 passed, 3 skipped`（[Job 160409413229](https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/51883880429/job/160409413229)）、Frontend Checks success（[Job 160409412990](https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/51883880429/job/160409412990)）、Database Migrations success（[Job 160409413249](https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/51883880429/job/160409413249)） |
+| R1 测试提交 | `ad01108992a13f6ab3ffaaa4673118cca0934728` | `51884047957`（https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/51884047957 ） | **3/3 success**：Backend Tests `1650 passed, 3 skipped`（较修复提交净增 6 个 R1 测试并全部通过，[Job 160409956831](https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/51884047957/job/160409956831)）、Frontend Checks success（[Job 160409957016](https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/51884047957/job/160409957016)）、Database Migrations success（[Job 160409957236](https://github.com/bartluo/Brand-AI-Growth-Engine/actions/runs/51884047957/job/160409957236)） |
+| R1 报告提交 / 最终 HEAD | 本报告所在提交（自引用哈希无法在文件内写入自身 40 位 SHA） | 提交后对应 master HEAD 的 CI Run（Commit Checks：`https://github.com/bartluo/Brand-AI-Growth-Engine/commit/HEAD/checks` 需替换为实际 SHA，或查看 https://github.com/bartluo/Brand-AI-Growth-Engine/actions/workflows/ci.yml ） | 最终 HEAD 精确 40 位 SHA、CI Run ID 与三 Job `success` 结论由最终交付回复如实列出 |
+
+- R1 完成状态说明：以上修复与测试交付后停止，不启动 M35；是否正式关闭 M34 由负责人验收决定，本节不自行宣布 M34 关闭。
