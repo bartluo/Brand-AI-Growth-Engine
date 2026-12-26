@@ -774,3 +774,283 @@ def test_22_m28_m33_semantics_unchanged(client, admin, approver, brand_a, ready_
     with SessionLocal() as db:
         decision = db.get(GrowthDecision, uuid.UUID(ready_flow["detail"]["decision_id"]))
         assert decision.status == "approved"
+
+
+# ------------------------ P4-M34-R1：复测窗口边界、真实零值与口径限制回归 ------------------------
+def _add_gsc_ga4(db, brand_id, day, clicks, impressions, sessions, prefix=""):
+    sync_ts = datetime.now(timezone.utc)
+    db.add(SearchPerformanceDaily(
+        brand_id=brand_id, date=day, clicks=clicks, impressions=impressions,
+        ctr=(clicks / impressions if impressions else 0), average_position=8.0,
+        query=f"{prefix}{day.isoformat()}-{uuid.uuid4().hex[:6]}", synced_at=sync_ts,
+    ))
+    db.add(WebAnalyticsDaily(
+        brand_id=brand_id, date=day, sessions=sessions, total_users=sessions,
+        page_views=sessions * 2, engagement_rate=0.7, conversions=0,
+        page_path=f"/p-{day.isoformat()}-{uuid.uuid4().hex[:6]}", synced_at=sync_ts,
+    ))
+
+
+def _run_retest_flow(client, admin, approver, brand_id, conn_id, windows, seed=None, metric_definitions=None):
+    overrides = {
+        k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in windows.items()
+    }
+    if metric_definitions is not None:
+        overrides["metric_definitions"] = metric_definitions
+    created = _ingest(client, admin, brand_id, **overrides)
+    flow_id = created["flow"]["id"]
+    _run_to(client, admin, flow_id, "human_decision")
+    _approve_decision(client, approver, flow_id)
+    _run_to(client, admin, flow_id, "human_content_approval")
+    _approve_content(client, approver, flow_id, conn_id)
+    published = _run_to(client, admin, flow_id, "publish")
+    assert _step(published, "publish")["status"] == "succeeded"
+    if seed is not None:
+        with SessionLocal() as db:
+            seed(db, uuid.UUID(published["content_asset_id"]))
+            db.commit()
+    detail = _run_to(client, admin, flow_id, "human_retest_review")
+    assert _step(detail, "human_retest_review")["status"] == "awaiting_human"
+    return detail["retest"]
+
+
+def _r1_brand(admin, label: str):
+    return create_brand(admin[0], f"M34-R1-{label}-{uuid.uuid4().hex[:6]}")
+
+
+def test_r1_01_boundary_day_same_date_not_double_counted(client, admin, approver, llm, wp):
+    """1. 前后窗口交界在同一自然日时，交界日记录不重复计入任何一侧；午夜整点边界也不跨界。"""
+    wp.install(FakeClient())
+    base = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    d = [ (base + timedelta(days=i)).date() for i in range(6) ]
+
+    # 子场景 A：非整点交界（day2 12:00），两端均有非整点起始/结束，部分覆盖日不纳入日指标。
+    brand1 = _r1_brand(admin, "boundary-non-midnight")
+    conn1 = _connection(brand1, _headers(admin[0]))["id"]
+
+    def seed1(db, asset_id):
+        for idx, clicks in ((0, 100), (1, 10), (2, 999), (3, 20), (4, 500)):
+            _add_gsc_ga4(db, brand1, d[idx], clicks, clicks * 10, clicks * 2)
+
+    r1 = _run_retest_flow(client, admin, approver, brand1, conn1, {
+        "before_window_start": base + timedelta(hours=6),
+        "before_window_end": base + timedelta(days=2, hours=12),
+        "after_window_start": base + timedelta(days=2, hours=12),
+        "after_window_end": base + timedelta(days=4, hours=6),
+    }, seed=seed1)
+    assert r1["before_metrics"]["gsc_clicks"] == 10
+    assert r1["after_metrics"]["gsc_clicks"] == 20
+    assert r1["before_metrics"]["ga4_sessions"] == 20
+    assert r1["after_metrics"]["ga4_sessions"] == 40
+    assert r1["sample_sizes"]["before"]["search_performance_daily_rows"] == 1
+    assert r1["sample_sizes"]["after"]["search_performance_daily_rows"] == 1
+    assert r1["comparison_meta"]["before_window"]["daily_first_date"] == d[1].isoformat()
+    assert r1["comparison_meta"]["before_window"]["daily_last_date"] == d[1].isoformat()
+    assert r1["comparison_meta"]["after_window"]["daily_first_date"] == d[3].isoformat()
+    assert d[2].isoformat() in r1["comparison_meta"]["before_window"]["excluded_partial_boundary_dates"]
+    assert d[2].isoformat() in r1["comparison_meta"]["after_window"]["excluded_partial_boundary_dates"]
+
+    # 子场景 B：午夜整点相接（before 结束 = after 开始 = day2 00:00），day2 只能进入 after。
+    brand2 = _r1_brand(admin, "boundary-midnight")
+    conn2 = _connection(brand2, _headers(admin[0]))["id"]
+
+    def seed2(db, asset_id):
+        for idx, clicks in ((0, 1), (1, 2), (2, 50), (3, 80)):
+            _add_gsc_ga4(db, brand2, d[idx], clicks, clicks * 10, clicks)
+
+    r2 = _run_retest_flow(client, admin, approver, brand2, conn2, {
+        "before_window_start": base,
+        "before_window_end": base + timedelta(days=2),
+        "after_window_start": base + timedelta(days=2),
+        "after_window_end": base + timedelta(days=4),
+    }, seed=seed2)
+    assert r2["before_metrics"]["gsc_clicks"] == 3  # 仅 day0+day1，不含交界日 day2
+    assert r2["after_metrics"]["gsc_clicks"] == 130  # day2+day3
+    assert r2["sample_sizes"]["before"]["search_performance_daily_rows"] == 2
+    assert r2["sample_sizes"]["after"]["search_performance_daily_rows"] == 2
+    assert r2["comparison_meta"]["daily_granularity_limited"] is False
+
+
+def test_r1_02_real_zero_values_are_valid_observations(client, admin, approver, llm, wp):
+    """2. 前后均有真实采集记录但指标均为 0 时，是有效观测，不得判为 insufficient_data 或 None。"""
+    wp.install(FakeClient())
+    brand = _r1_brand(admin, "real-zero")
+    conn = _connection(brand, _headers(admin[0]))["id"]
+    b0 = datetime(2026, 4, 1, tzinfo=timezone.utc)
+    b1 = datetime(2026, 4, 8, tzinfo=timezone.utc)
+    b2 = datetime(2026, 4, 15, tzinfo=timezone.utc)
+
+    def seed(db, asset_id):
+        for start in (b0, b1):
+            _add_gsc_ga4(db, brand, start.date(), 0, 0, 0)
+            db.add(ContentPerformance(
+                brand_id=brand, asset_id=asset_id, platform="website",
+                url=f"https://zero.example.com/{start.date().isoformat()}",
+                published_at=start + timedelta(days=1), page_status="404",
+                access_data_status="FETCHED", access_data={"views": 0},
+            ))
+
+    retest = _run_retest_flow(client, admin, approver, brand, conn, {
+        "before_window_start": b0, "before_window_end": b1,
+        "after_window_start": b1, "after_window_end": b2,
+    }, seed=seed)
+    for key in ("gsc_clicks", "gsc_impressions", "ga4_sessions", "content_live_pages"):
+        assert retest["before_metrics"][key] == 0
+        assert retest["after_metrics"][key] == 0
+    assert retest["data_sufficiency"] == "sufficient"
+    assert retest["outcome"] == "no_observed_improvement"
+    assert retest["missing_data"] == []
+    assert retest["sample_sizes"]["before"] == {
+        "search_performance_daily_rows": 1,
+        "web_analytics_daily_rows": 1,
+        "content_performance_rows": 1,
+    }
+
+
+def test_r1_03_no_collection_records_still_insufficient(client, admin, approver, llm, wp):
+    """3. 前后均无采集记录时，指标保持 None（不转为 0）并返回 insufficient_data。"""
+    wp.install(FakeClient())
+    brand = _r1_brand(admin, "no-rows")
+    conn = _connection(brand, _headers(admin[0]))["id"]
+    b0 = datetime(2026, 4, 1, tzinfo=timezone.utc)
+    retest = _run_retest_flow(client, admin, approver, brand, conn, {
+        "before_window_start": b0, "before_window_end": b0 + timedelta(days=7),
+        "after_window_start": b0 + timedelta(days=7), "after_window_end": b0 + timedelta(days=14),
+    })
+    assert retest["data_sufficiency"] == "insufficient"
+    assert retest["outcome"] == "insufficient_data"
+    for key in ("gsc_clicks", "gsc_impressions", "gsc_ctr", "ga4_sessions", "content_live_pages"):
+        assert retest["before_metrics"][key] is None
+        assert retest["after_metrics"][key] is None
+    assert retest["sample_sizes"]["before"] == {
+        "search_performance_daily_rows": 0, "web_analytics_daily_rows": 0, "content_performance_rows": 0,
+    }
+    assert set(retest["missing_data"]) == {
+        "search_performance_daily", "web_analytics_daily", "content_performance",
+    }
+
+
+def test_r1_04_partial_sources_missing_coverage_and_counts(client, admin, approver, llm, wp):
+    """4. 部分数据源缺失时按实际覆盖计算，missing_data 与 sample_sizes 精确反映行数与缺失来源。"""
+    wp.install(FakeClient())
+    brand = _r1_brand(admin, "partial-source")
+    conn = _connection(brand, _headers(admin[0]))["id"]
+    b0 = datetime(2026, 5, 1, tzinfo=timezone.utc)
+    b1 = datetime(2026, 5, 8, tzinfo=timezone.utc)
+    b2 = datetime(2026, 5, 15, tzinfo=timezone.utc)
+
+    def seed(db, asset_id):
+        # 前窗口 2 行 GSC（合计 clicks=10），后窗口 1 行 GSC（clicks=25）；GA4 与 ContentPerformance 均不采集。
+        db.add(SearchPerformanceDaily(brand_id=brand, date=b0.date(), query="q1", clicks=4, impressions=100,
+                                      ctr=0.04, average_position=5.0, synced_at=datetime.now(timezone.utc)))
+        db.add(SearchPerformanceDaily(brand_id=brand, date=(b0 + timedelta(days=1)).date(), query="q2", clicks=6,
+                                      impressions=120, ctr=0.05, average_position=5.0,
+                                      synced_at=datetime.now(timezone.utc)))
+        db.add(SearchPerformanceDaily(brand_id=brand, date=b1.date(), query="q1", clicks=25, impressions=260,
+                                      ctr=25 / 260, average_position=4.0,
+                                      synced_at=datetime.now(timezone.utc)))
+
+    retest = _run_retest_flow(client, admin, approver, brand, conn, {
+        "before_window_start": b0, "before_window_end": b1,
+        "after_window_start": b1, "after_window_end": b2,
+    }, seed=seed)
+    assert retest["before_metrics"]["gsc_clicks"] == 10
+    assert retest["after_metrics"]["gsc_clicks"] == 25
+    assert retest["before_metrics"]["ga4_sessions"] is None
+    assert retest["after_metrics"]["ga4_sessions"] is None
+    assert retest["before_metrics"]["content_live_pages"] is None
+    assert retest["missing_data"] == ["content_performance", "web_analytics_daily"]
+    assert retest["comparison_meta"]["missing_data_by_window"] == {
+        "before": ["content_performance", "web_analytics_daily"],
+        "after": ["content_performance", "web_analytics_daily"],
+    }
+    assert retest["sample_sizes"] == {
+        "before": {"search_performance_daily_rows": 2, "web_analytics_daily_rows": 0, "content_performance_rows": 0},
+        "after": {"search_performance_daily_rows": 1, "web_analytics_daily_rows": 0, "content_performance_rows": 0},
+    }
+    assert retest["data_sufficiency"] == "limited"  # 部分来源覆盖，不伪装为全来源完整充分
+    assert retest["outcome"] == "observed_improvement"  # 按实际有覆盖的 GSC 指标计算
+    assert "web_analytics_daily" in retest["conclusion"] and "未参与比较" in retest["conclusion"]
+    assert any("缺失数据来源" in line for line in retest["limitations"])
+
+
+def test_r1_05_granularity_limit_blocks_fake_precise_comparison(client, admin, approver, llm, wp):
+    """5. 窗口边界不能由日粒度精确区分时，明确标记粒度限制，即使数值大涨也不输出精确增长结论。"""
+    wp.install(FakeClient())
+    brand = _r1_brand(admin, "granularity-limit")
+    conn = _connection(brand, _headers(admin[0]))["id"]
+    b0 = datetime(2026, 6, 1, 9, 30, tzinfo=timezone.utc)
+    mid = datetime(2026, 6, 8, 9, 30, tzinfo=timezone.utc)
+    b2 = datetime(2026, 6, 15, 9, 30, tzinfo=timezone.utc)
+
+    def seed(db, asset_id):
+        _add_gsc_ga4(db, brand, (b0 + timedelta(days=2)).date(), 5, 50, 5)
+        _add_gsc_ga4(db, brand, (mid + timedelta(days=2)).date(), 500, 5000, 500)
+        # 交界日 mid.date() 上有大额记录，日粒度无法区分 mid 前/后部分
+        _add_gsc_ga4(db, brand, mid.date(), 888, 8880, 888)
+
+    retest = _run_retest_flow(client, admin, approver, brand, conn, {
+        "before_window_start": b0, "before_window_end": mid,
+        "after_window_start": mid, "after_window_end": b2,
+    }, seed=seed)
+    assert retest["comparison_meta"]["daily_granularity_limited"] is True
+    assert retest["comparison_meta"]["compared_metrics"] == []
+    assert retest["data_sufficiency"] == "limited"
+    assert retest["outcome"] == "inconclusive"
+    assert "不构成因果证明" in retest["causality_boundary"]
+    assert any("无法精确区分同一自然日内的前后边界" in line for line in retest["limitations"])
+    assert "不产生虚假的精确比较" in retest["conclusion"]
+
+
+def test_r1_06_four_outcomes_and_metric_definitions_scope(client, admin, approver, llm, wp):
+    """6. 正向改善、下降、无改善、混合变化结论口径保持克制；自定义指标定义不冒充已参与计算。"""
+    wp.install(FakeClient())
+    b0 = datetime(2026, 7, 1, tzinfo=timezone.utc)
+    b1 = datetime(2026, 7, 8, tzinfo=timezone.utc)
+    b2 = datetime(2026, 7, 15, tzinfo=timezone.utc)
+    windows = {"before_window_start": b0, "before_window_end": b1, "after_window_start": b1, "after_window_end": b2}
+
+    cases = [
+        ("improve", (10, 100, 50, 1), (20, 200, 90, 2), "observed_improvement"),
+        ("regress", (20, 200, 90, 2), (10, 100, 50, 1), "observed_regression"),
+        ("flat", (10, 100, 50, 1), (10, 100, 50, 1), "no_observed_improvement"),
+        ("mixed", (10, 100, 100, 1), (20, 200, 40, 1), "inconclusive"),
+    ]
+    for label, (bc, bi, bs, bl), (ac, ai, as_, al), expected in cases:
+        brand = _r1_brand(admin, label)
+        conn = _connection(brand, _headers(admin[0]))["id"]
+
+        def seed(db, asset_id, bc=bc, bi=bi, bs=bs, bl=bl, ac=ac, ai=ai, as_=as_, al=al):
+            for start, clicks, impr, sess, live_n in ((b0, bc, bi, bs, bl), (b1, ac, ai, as_, al)):
+                _add_gsc_ga4(db, brand, start.date(), clicks, impr, sess)
+                for idx in range(live_n):
+                    db.add(ContentPerformance(
+                        brand_id=brand, asset_id=asset_id, platform="website",
+                        url=f"/{label}-{idx}-{start.date().isoformat()}",
+                        published_at=start + timedelta(days=1 + idx),
+                        page_status="live", access_data_status="FETCHED", access_data={},
+                    ))
+
+        retest = _run_retest_flow(client, admin, approver, brand, conn, windows, seed=seed)
+        assert retest["outcome"] == expected, label
+        assert retest["data_sufficiency"] == "sufficient", label
+        assert "不构成因果证明" in retest["causality_boundary"]
+        assert "不得将任务完成或发布成功视为增长成功" in retest["conclusion"]
+
+    # 自定义 metric_definitions：接口保存请求元数据，但只按内置口径计算并明确声明未应用自定义定义。
+    brand_c = _r1_brand(admin, "custom-defs")
+    conn_c = _connection(brand_c, _headers(admin[0]))["id"]
+
+    def seed_c(db, asset_id):
+        _add_gsc_ga4(db, brand_c, b0.date(), 10, 100, 20)
+        _add_gsc_ga4(db, brand_c, b1.date(), 15, 120, 30)
+
+    custom_defs = {"custom_roi": "收入 / 成本（自定义公式）", "gsc_clicks": "用户自定义的点击口径说明"}
+    retest_c = _run_retest_flow(client, admin, approver, brand_c, conn_c, windows,
+                                seed=seed_c, metric_definitions=custom_defs)
+    assert retest_c["outcome"] == "observed_improvement"
+    assert "custom_roi" not in retest_c["before_metrics"]
+    assert "custom_roi" not in retest_c["metric_definitions"]
+    assert retest_c["comparison_meta"]["requested_metric_definitions"] == custom_defs
+    assert retest_c["comparison_meta"]["custom_metric_definitions_applied"] is False
+    assert any("未参与计算" in line and "内置固定口径" in line for line in retest_c["limitations"])
