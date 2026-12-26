@@ -220,6 +220,7 @@ def serialize_retest(retest: GrowthLoopRetest | None) -> dict[str, Any] | None:
         "after_window_start": retest.after_window_start.isoformat(),
         "after_window_end": retest.after_window_end.isoformat(),
         "metric_definitions": retest.metric_definitions or {},
+        "comparison_meta": retest.comparison_meta or {},
         "before_metrics": retest.before_metrics or {},
         "after_metrics": retest.after_metrics or {},
         "sample_sizes": retest.sample_sizes or {},

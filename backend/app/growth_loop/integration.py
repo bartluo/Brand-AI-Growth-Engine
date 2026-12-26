@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import time, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -546,14 +546,17 @@ async def _publish(db: Session, flow: GrowthLoopFlow, step: GrowthLoopFlowStep) 
 
 
 DEFAULT_METRIC_DEFINITIONS = {
-    "gsc_clicks": "search_performance_daily.clicks 求和（同品牌、同时间窗、全维度聚合）",
-    "gsc_impressions": "search_performance_daily.impressions 求和（同品牌、同时间窗）",
+    "gsc_clicks": "search_performance_daily.clicks 求和（同品牌、窗口完整覆盖的 UTC 自然日、全维度聚合）",
+    "gsc_impressions": "search_performance_daily.impressions 求和（同品牌、窗口完整覆盖的 UTC 自然日）",
     "gsc_ctr": "search_performance_daily.clicks / impressions（无曝光时为 null，不记 0）",
-    "ga4_sessions": "web_analytics_daily.sessions 求和（同品牌、同时间窗）",
-    "content_live_pages": "content_performance 中 page_status='live' 的记录数",
-    "publish_status": "publishing_records.publish_status 实际状态",
-    "content_status": "content_assets.status 实际状态",
+    "ga4_sessions": "web_analytics_daily.sessions 求和（同品牌、窗口完整覆盖的 UTC 自然日）",
+    "content_live_pages": "content_performance 中 page_status='live' 的记录数（published_at 落在 [start, end) 内）",
+    "publish_status": "publishing_records.publish_status 实际状态（当前时点状态快照，不参与前后差值）",
+    "content_status": "content_assets.status 实际状态（当前时点状态快照，不参与前后差值）",
 }
+
+# 仅支持上述内置固定口径指标参与计算；自定义 metric_definitions 仅作元数据留存，不执行未经验证的自定义公式。
+COMPARABLE_METRIC_KEYS = ("gsc_clicks", "gsc_impressions", "ga4_sessions", "content_live_pages")
 
 
 def _sum_metric(rows: list, attr: str) -> int | None:
@@ -562,29 +565,49 @@ def _sum_metric(rows: list, attr: str) -> int | None:
     return sum(int(getattr(r, attr) or 0) for r in rows)
 
 
+def _daily_date_bounds(begin: Any, finish: Any) -> tuple[Any, Any]:
+    """每日数据归属规则：仅纳入完整落在 [begin, finish) 内的 UTC 自然日。
+
+    - 起点恰为 00:00 时首日为 begin.date()，否则当日不完整、顺延至次日；
+    - 末日一律满足 date < finish.date()（finish 非 00:00 时，finish 当日不完整、不纳入）。
+    因 before_end <= after_start，前后窗口的日集合严格不相交，交界日绝不重复计入。
+    """
+    first_date = begin.date() if begin.time() == time.min else begin.date() + timedelta(days=1)
+    last_date_excl = finish.date()
+    return first_date, last_date_excl
+
+
 def _window_metrics(
     db: Session, brand_id: uuid.UUID, start: Any, end: Any, asset_id: uuid.UUID | None
-) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+) -> tuple[dict[str, Any], dict[str, Any], list[str], dict[str, Any]]:
     begin, finish = as_utc(start), as_utc(end)
+    first_date, last_date_excl = _daily_date_bounds(begin, finish)
+    start_aligned = begin.time() == time.min
+    end_aligned = finish.time() == time.min
+    daily_granularity_limited = not (start_aligned and end_aligned)
+    partial_dates = sorted({
+        d.isoformat() for d, aligned in ((begin.date(), start_aligned), (finish.date(), end_aligned)) if not aligned
+    })
     gsc = db.scalars(
         select(SearchPerformanceDaily).where(
             SearchPerformanceDaily.brand_id == brand_id,
-            SearchPerformanceDaily.date >= begin.date(),
-            SearchPerformanceDaily.date <= finish.date(),
+            SearchPerformanceDaily.date >= first_date,
+            SearchPerformanceDaily.date < last_date_excl,
         )
     ).all()
     ga4 = db.scalars(
         select(WebAnalyticsDaily).where(
             WebAnalyticsDaily.brand_id == brand_id,
-            WebAnalyticsDaily.date >= begin.date(),
-            WebAnalyticsDaily.date <= finish.date(),
+            WebAnalyticsDaily.date >= first_date,
+            WebAnalyticsDaily.date < last_date_excl,
         )
     ).all()
+    # 精确时间戳数据按半开区间 [begin, finish) 过滤，保证首尾相接窗口边界点不重复计入。
     perf = db.scalars(
         select(ContentPerformance).where(
             ContentPerformance.brand_id == brand_id,
             ContentPerformance.published_at >= begin,
-            ContentPerformance.published_at <= finish,
+            ContentPerformance.published_at < finish,
         )
     ).all()
     clicks = _sum_metric(gsc, "clicks")
@@ -609,7 +632,13 @@ def _window_metrics(
         missing.append("web_analytics_daily")
     if not perf:
         missing.append("content_performance")
-    return metrics, samples, missing
+    window_meta = {
+        "daily_first_date": first_date.isoformat() if first_date < last_date_excl else None,
+        "daily_last_date": (last_date_excl - timedelta(days=1)).isoformat() if first_date < last_date_excl else None,
+        "daily_granularity_limited": daily_granularity_limited,
+        "excluded_partial_boundary_dates": partial_dates,
+    }
+    return metrics, samples, missing, window_meta
 
 
 def create_retest_snapshot(db: Session, flow: GrowthLoopFlow, step: GrowthLoopFlowStep) -> GrowthLoopRetest:
@@ -632,10 +661,10 @@ def create_retest_snapshot(db: Session, flow: GrowthLoopFlow, step: GrowthLoopFl
     after_end = as_utc(cfg["after_window_end"]) if cfg.get("after_window_end") else published_at + timedelta(days=14)
     if not (before_start < before_end and after_start < after_end and before_end <= after_start):
         raise GrowthLoopStateError("INVALID_RETEST_WINDOW", "复测窗口起止时间必须不重叠且起止合法", 422)
-    before_metrics, before_samples, before_missing = _window_metrics(
+    before_metrics, before_samples, before_missing, before_window_meta = _window_metrics(
         db, flow.brand_id, before_start, before_end, asset.id if asset else None
     )
-    after_metrics, after_samples, after_missing = _window_metrics(
+    after_metrics, after_samples, after_missing, after_window_meta = _window_metrics(
         db, flow.brand_id, after_start, after_end, asset.id if asset else None
     )
     before_metrics["content_status"] = "published" if asset and asset.status == "published" else (
@@ -644,23 +673,62 @@ def create_retest_snapshot(db: Session, flow: GrowthLoopFlow, step: GrowthLoopFl
     after_metrics["content_status"] = before_metrics["content_status"]
     before_metrics["publish_status"] = record.publish_status if record else None
     after_metrics["publish_status"] = record.publish_status if record else None
-    definitions = cfg.get("metric_definitions") or DEFAULT_METRIC_DEFINITIONS
+    requested_definitions = cfg.get("metric_definitions") or {}
+    definitions = dict(DEFAULT_METRIC_DEFINITIONS)
     missing_data = sorted(set(before_missing + after_missing))
+    # 真实 0 值是有效观测：只要前后两侧都有采集记录（非 None）即可比较；无记录才为 None。
     comparable = [
-        key for key in ("gsc_clicks", "gsc_impressions", "ga4_sessions", "content_live_pages")
-        if (before_metrics.get(key) is not None and after_metrics.get(key) is not None
-            and (before_metrics.get(key) != 0 or after_metrics.get(key) != 0))
+        key for key in COMPARABLE_METRIC_KEYS
+        if before_metrics.get(key) is not None and after_metrics.get(key) is not None
     ]
+    daily_granularity_limited = (
+        before_window_meta["daily_granularity_limited"] or after_window_meta["daily_granularity_limited"]
+    )
+    limitations = [
+        "仅基于同品牌聚合观测数据，未控制外部流量、季节性与并行变更，不构成因果证明",
+    ]
+    if missing_data:
+        limitations.append(
+            f"缺失数据来源：{', '.join(missing_data)}；无记录指标保留为 null（不转为 0），缺失来源未参与差值比较"
+        )
+    if daily_granularity_limited:
+        limitations.append(
+            "窗口起止未对齐 UTC 自然日 00:00 边界，日粒度统计仅汇总完整覆盖的自然日，"
+            "无法精确区分同一自然日内的前后边界，不作为精确前后对照依据"
+        )
+    if requested_definitions:
+        limitations.append(
+            "自定义 metric_definitions 仅作为请求元数据保存于 comparison_meta.requested_metric_definitions，"
+            "未参与计算；实际计算仅采用 metric_definitions 中列出的内置固定口径指标"
+        )
+
+    comparison_meta = {
+        "daily_rule": "complete_utc_calendar_days_within_[start,end): start 非 00:00 顺延至次日，date < end.date()",
+        "timestamp_rule": "half_open_[start,end): published_at >= start and published_at < end",
+        "daily_granularity_limited": daily_granularity_limited,
+        "before_window": before_window_meta,
+        "after_window": after_window_meta,
+        "missing_data_by_window": {"before": sorted(before_missing), "after": sorted(after_missing)},
+        "requested_metric_definitions": requested_definitions,
+        "custom_metric_definitions_applied": False,
+        "supported_metric_keys": sorted(DEFAULT_METRIC_DEFINITIONS.keys()),
+        "candidate_comparable_metrics": comparable,
+    }
+
     if not comparable:
         sufficiency, outcome = "insufficient", "insufficient_data"
         conclusion = "执行前后指标数据不足，无法判定增长效果；不得将任务完成或发布成功视为增长成功。"
+    elif daily_granularity_limited:
+        # 日粒度边界无法精确区分前后，即使有数据也不能输出虚假的精确改善/下降结论。
+        sufficiency, outcome = "limited", "inconclusive"
+        conclusion = (
+            f"前后窗口存在非整自然日边界，日粒度指标虽记录完整自然日汇总（候选可比较 {len(comparable)} 项），"
+            "但无法精确区分交界自然日内的前后变化，结论为 inconclusive（limited），不产生虚假的精确比较；"
+            "不得将任务完成或发布成功视为增长成功。"
+        )
     else:
-        sufficiency = "sufficient"
         deltas = {key: after_metrics[key] - before_metrics[key] for key in comparable}
-        improvements = sum(1 for key, delta in deltas.items() if (
-            (key == "content_live_pages" and delta > 0) or
-            (key in ("gsc_clicks", "gsc_impressions", "ga4_sessions") and delta > 0)
-        ))
+        improvements = sum(1 for key, delta in deltas.items() if delta > 0)
         regressions = sum(1 for key, delta in deltas.items() if delta < 0)
         if improvements and not regressions:
             outcome = "observed_improvement"
@@ -670,10 +738,15 @@ def create_retest_snapshot(db: Session, flow: GrowthLoopFlow, step: GrowthLoopFl
             outcome = "inconclusive"
         else:
             outcome = "no_observed_improvement"
-        conclusion = (
-            f"观测窗口内可比较指标 {len(comparable)} 项，变化量 {deltas}；"
-            "仅为相关性观测，不构成因果证明。"
+        sufficiency = "limited" if missing_data else "sufficient"
+        coverage_note = (
+            f"仅覆盖部分数据来源，缺失来源（{', '.join(missing_data)}）未参与比较；" if missing_data else ""
         )
+        conclusion = (
+            f"观测窗口内可比较指标 {len(comparable)} 项，变化量 {deltas}；{coverage_note}"
+            "仅为相关性观测，不构成因果证明；不得将任务完成或发布成功视为增长成功。"
+        )
+    comparison_meta["compared_metrics"] = [] if (not comparable or daily_granularity_limited) else comparable
     payload = {
         "flow_id": str(flow.id),
         "signal_id": str(flow.signal_id) if flow.signal_id else None,
@@ -689,6 +762,7 @@ def create_retest_snapshot(db: Session, flow: GrowthLoopFlow, step: GrowthLoopFl
         },
         "before_metrics": before_metrics,
         "after_metrics": after_metrics,
+        "comparison_meta": comparison_meta,
         "outcome": outcome,
     }
     retest = GrowthLoopRetest(
@@ -707,6 +781,7 @@ def create_retest_snapshot(db: Session, flow: GrowthLoopFlow, step: GrowthLoopFl
         after_window_start=after_start,
         after_window_end=after_end,
         metric_definitions=definitions,
+        comparison_meta=comparison_meta,
         before_metrics=before_metrics,
         after_metrics=after_metrics,
         sample_sizes={"before": before_samples, "after": after_samples},
@@ -715,10 +790,7 @@ def create_retest_snapshot(db: Session, flow: GrowthLoopFlow, step: GrowthLoopFl
         data_sufficiency=sufficiency,
         outcome=outcome,
         conclusion=conclusion,
-        limitations=(
-            ["观测窗口内无真实数据来源行，缺失指标保留为 null，未转换为 0"] if missing_data
-            else ["仅基于同品牌聚合观测数据，未控制外部流量、季节性与并行变更"]
-        ),
+        limitations=limitations,
         causality_boundary=CAUSALITY_BOUNDARY,
         evidence_hash=stable_hash(payload),
         executed_by="m34:service",

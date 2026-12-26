@@ -267,6 +267,7 @@ class GrowthLoopRetest(Base):
     after_window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     after_window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     metric_definitions: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    comparison_meta: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     before_metrics: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     after_metrics: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     sample_sizes: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)

@@ -74,7 +74,7 @@ def _join_org(client, env, name: str, role_code: str, owner_auth):
     return auth, user_id
 
 API = "/api/v1/growth-loop"
-NOW = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)
+NOW = datetime.combine((datetime.now(timezone.utc) - timedelta(days=1)).date(), datetime.min.time(), tzinfo=timezone.utc)
 
 
 @pytest.fixture(autouse=True)
