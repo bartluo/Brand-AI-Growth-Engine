@@ -5,7 +5,7 @@
 | 报告编号 | P4-M35-PRODUCTION-CLOSURE-R2 |
 | 阶段 | P4 / M35 生产准入收尾（定点修复） |
 | 执行前 HEAD | `e5d7050`（P4-M35-R1 主体工程准备完成，等待 R2 修复验收） |
-| 最终 HEAD | `1b21cb1`（`5392b8d` fix(ops) 三脚本修复 → `aafa65d` test(ops) 测试与 CI Job → `1b21cb1` docs(ops) 本报告；CI 在最终 HEAD 验证） |
+| 最终 HEAD | `654f09b`（`5392b8d` fix(ops) 三脚本修复 → `aafa65d` test(ops) 测试与 CI Job → `1b21cb1` docs(ops) 本报告 → `654f09b` docs(ops) 引用最终 HEAD/CI；CI 在最终 HEAD 验证） |
 | 任务性质 | 仓库内部定点修复（三个可靠性/安全缺陷），非业务开发、非生产变更 |
 | 状态 | **PASS**（三个缺陷全部修复，新增测试全部通过，CI 全绿） |
 
@@ -168,7 +168,7 @@
 
 ## 八、CI Run ID 与 Job 结果
 
-最终 CI Run：`52099013309`（在最终 HEAD `1b21cb1` 上，4 个 Job 全部 success）
+最终 CI Run：`52100261291`（在最终 HEAD `654f09b` 上，4 个 Job 全部 success）
 
 | Job | 结果 |
 |---|---|
@@ -229,5 +229,5 @@
 - 提交最终报告后停止，等待项目负责人验收。
 
 ---
-*报告状态：PASS。三个缺陷全部修复，自动化测试 46/46 通过，最终 CI Run `52099013309`（最终 HEAD `1b21cb1`）全部 4 个 Job success，生产准入仍 BLOCKED（真实依据见 §九/§十/§十一）。*
+*报告状态：PASS。三个缺陷全部修复，自动化测试 46/46 通过，最终 CI Run `52100261291`（最终 HEAD `654f09b`）全部 4 个 Job success，生产准入仍 BLOCKED（真实依据见 §九/§十/§十一）。*
 
