@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# m35_preflight.sh — 生产部署前自动检查（P4-M35-PRODUCTION-CLOSURE-R2 / WP-03 修复）
+# m35_preflight.sh — 生产部署前自动检查（P4-M35-PRODUCTION-CLOSURE-R3 / WP-02 授权证据真实性）
 #
 # 用途：
 #   - ENGINEERING_PREFLIGHT：工程配置检查（环境变量 / Compose / 备份 / n8n / 迁移）。
@@ -8,20 +8,30 @@
 #   - 最终状态：仅当"工程配置全部通过" 且 "生产授权门禁通过" 才为 READY；
 #     否则 BLOCKED。未授权 / 未验证项绝不判为 PASS。
 #
-# R2 状态机修复（fail-closed）：
-#   - OAR-4/5/6：仅显式 APPROVED 判 PASS；PENDING/缺失/未知一律 BLOCKED。
-#   - EV-EXT-01~07：仅显式 ACCEPTED 判 PASS；NOT_PROVIDED/PROVIDED/未知一律 BLOCKED（PROVIDED 只代表收到，不代表审核接受）。
+# R2 状态机（fail-closed，技术状态）：
 #   - RLS：ENABLED 仅表示技术状态（判该检查 PASS）；不代表 OAR 授权自动通过（OAR 为独立门禁）。
 #   - bage_ro_audit：CREATED 仅表示技术状态（判该检查 PASS）；不代表授权自动通过。
 #   - n8n / Compose：仅 VERIFIED 判 PASS；DEPLOYED/RUNNING 不等于端到端验收通过（记为 NOT_VERIFIED，仍阻断最终准入）。
 #   - 默认不提供任何 PASS；缺失/未知/状态冲突/输入伪造一律 fail-closed。
-#   - 状态来源：env 注入（生产部署时提供真实状态）→ 若无，则读取阻断清单文档 → 否则用安全默认值。
+#
+# R3 授权证据真实性（fail-closed，授权证明）：
+#   - OAR-4/5/6：仅当存在**经受信任公钥验证签名**的正式批准记录（OAR_APPROVAL）且字段齐全
+#     （决策=APPROVED、审批人、证据引用、审批时间有效、未过期）才判 PASS；否则 BLOCKED。
+#   - EV-EXT-01~07：仅当存在**经受信任公钥验证签名**的审核接受记录（EVIDENCE_ACCEPTANCE）且字段齐全
+#     （决策=ACCEPTED、审核人、证据引用、审核时间有效、未过期）才判 PASS；否则 BLOCKED。
+#   - 环境变量（OAR4_STATUS=APPROVED / EVEXT01_STATUS=ACCEPTED 等）**只能用于诊断/非授权状态**，
+#     绝不能单独构成有效的 APPROVED / ACCEPTED 证明；无验证记录一律 BLOCKED。
+#   - 受信任验证公钥必须由外部可信渠道提供（--trusted-pubkey / --trusted-pubkey-file /
+#     BAGE_AUTH_TRUSTED_PUBKEY / BAGE_AUTH_TRUSTED_PUBKEY_FILE）；缺失一律 fail-closed，
+#     绝不信任仓库自带公钥。
+#   - 审批记录：<AUTH_EVIDENCE_DIR>/OAR-4.json + OAR-4.json.sig（Ed25519 签名，base64）。
+#   - 当前无真实外部审批证据时，最终状态保持 BLOCKED；绝不为了测试通过而降低授权门槛。
 #
 # 安全：
 #   - 只读取环境变量，绝不输出 Secret 值（只输出 存在/缺失/通过/失败）。
 #   - 检查失败返回非零退出码；缺少必要配置 fail-closed。
 #   - 不自动执行数据库变更、不创建角色、不启用 RLS、不启动服务、不部署工作流。
-#   - JSON 输出始终为合法 JSON（经 python 编码，特殊字符不破坏结构）。
+#   - JSON 输出始终为合法 JSON（经 python 编码，特殊字符不破坏结构），只暴露验证结果/证据引用/阻断原因，不暴露密钥。
 #
 # 用法：
 #   scripts/m35_preflight.sh                          # 全部检查（engineering + authorization）
@@ -30,6 +40,7 @@
 #   scripts/m35_preflight.sh --format json            # 输出 JSON
 #   scripts/m35_preflight.sh --output /tmp/preflight.json
 #   scripts/m35_preflight.sh --status-file docs/ops/PRODUCTION_BLOCKERS_AND_EXIT_CRITERIA.md
+#   scripts/m35_preflight.sh --evidence-dir docs/ops/evidence --trusted-pubkey-file /path/to/pub.pem
 #
 # 退出码：
 #   0 = 检查范围内全部通过（且授权门禁通过，若包含 authorization）
@@ -42,6 +53,10 @@ MODE="all"
 FORMAT="text"
 OUTFILE=""
 STATUS_FILE="${STATUS_FILE:-docs/ops/PRODUCTION_BLOCKERS_AND_EXIT_CRITERIA.md}"
+# R3：授权证据验证（可验证审批记录 + 受信任公钥签名）
+AUTH_EVIDENCE_DIR="${AUTH_EVIDENCE_DIR:-docs/ops/evidence}"
+BAGE_AUTH_TRUSTED_PUBKEY="${BAGE_AUTH_TRUSTED_PUBKEY:-}"
+BAGE_AUTH_TRUSTED_PUBKEY_FILE="${BAGE_AUTH_TRUSTED_PUBKEY_FILE:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -49,6 +64,9 @@ while [[ $# -gt 0 ]]; do
     --format) FORMAT="${2:?--format 需要 text|json}"; shift 2 ;;
     --output) OUTFILE="${2:?--output 需要文件路径}"; shift 2 ;;
     --status-file) STATUS_FILE="${2:?--status-file 需要文件路径}"; shift 2 ;;
+    --evidence-dir) AUTH_EVIDENCE_DIR="${2:?--evidence-dir 需要目录}"; shift 2 ;;
+    --trusted-pubkey) BAGE_AUTH_TRUSTED_PUBKEY="${2:?--trusted-pubkey 需要 PEM 内容}"; shift 2 ;;
+    --trusted-pubkey-file) BAGE_AUTH_TRUSTED_PUBKEY_FILE="${2:?--trusted-pubkey-file 需要文件}"; shift 2 ;;
     -h|--help) grep -E '^#( |$)' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "用法错误: 未知参数 $1" >&2; exit 2 ;;
   esac
@@ -302,18 +320,156 @@ run_engineering() {
 }
 
 # =============================================================================
-# PRODUCTION_AUTHORIZATION_GATE（R2 状态机，fail-closed）
+# R3：授权证据真实性验证（可验证审批记录 + 受信任公钥签名）
+#
+# 原则（fail-closed）：
+#   - 环境变量只能用于诊断/非授权状态，绝不能单独构成 APPROVED / ACCEPTED 证明。
+#   - 只有经受信任公钥验证签名、且字段齐全有效的审批/审核记录，才允许产生 PASS。
+#   - 无受信任公钥、记录缺失、签名无效、缺审批人/证据引用、时间无效、过期一律 BLOCKED。
+#   - 生产验证公钥必须由外部可信渠道提供（--trusted-pubkey / --trusted-pubkey-file /
+#     BAGE_AUTH_TRUSTED_PUBKEY / BAGE_AUTH_TRUSTED_PUBKEY_FILE）；绝不信任仓库自带公钥。
+# =============================================================================
+
+# 规范化 JSON（sort_keys + 紧凑分隔符），保证签名与空白/键序无关。
+normalize_json() { # <in> <out> -> 0 成功 / 非0 失败
+  "$PYBIN" -c 'import json,sys
+try:
+    d=json.load(open(sys.argv[1],encoding="utf-8"))
+    open(sys.argv[2],"w",encoding="utf-8").write(json.dumps(d,sort_keys=True,separators=(",",":")))
+except Exception:
+    sys.exit(1)' "$1" "$2" 2>/dev/null
+}
+
+# 获取受信任验证公钥文件：优先文件，其次内容（写临时文件）。无公钥 -> 1（fail-closed）。
+TRUSTED_PUBKEY_FILE=""
+TRUSTED_PUBKEY_CREATED=0
+get_trusted_pubkey() {
+  TRUSTED_PUBKEY_FILE=""; TRUSTED_PUBKEY_CREATED=0
+  if [ -n "$BAGE_AUTH_TRUSTED_PUBKEY_FILE" ] && [ -f "$BAGE_AUTH_TRUSTED_PUBKEY_FILE" ]; then
+    TRUSTED_PUBKEY_FILE="$BAGE_AUTH_TRUSTED_PUBKEY_FILE"; return 0
+  fi
+  if [ -n "$BAGE_AUTH_TRUSTED_PUBKEY" ]; then
+    local pf; pf="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/bage_pub_$$.pem")"
+    printf '%s' "$BAGE_AUTH_TRUSTED_PUBKEY" > "$pf"
+    TRUSTED_PUBKEY_FILE="$pf"; TRUSTED_PUBKEY_CREATED=1; return 0
+  fi
+  return 1
+}
+
+# Ed25519 验证：<norm_file> <sig_base64_file> <pubkey_file> -> 0 有效 / 非0 无效
+verify_ed25519() {
+  local norm="$1" sigb64="$2" pub="$3"
+  local sigbin; sigbin="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/bage_sig_$$.bin")"
+  openssl base64 -d -A -in "$sigb64" -out "$sigbin" 2>/dev/null || return 1
+  openssl pkeyutl -verify -rawin -pubin -inkey "$pub" -in "$norm" -sigfile "$sigbin" 2>/dev/null
+}
+
+# 记录字段读取：<record_file> <field> -> 输出值（无则空）
+rec_field() {
+  "$PYBIN" -c 'import json,sys
+try:
+    d=json.load(open(sys.argv[1],encoding="utf-8"))
+    print(d.get(sys.argv[2],"") if isinstance(d,dict) else "")
+except Exception:
+    print("")' "$1" "$2" 2>/dev/null
+}
+
+# 验证一个签名记录：<record_file> <sig_file> <expected_type> <expected_id> <id_field>
+# 成功返回 0；失败返回非0 且输出原因到 stderr。
+verify_signed_record() {
+  local rec="$1" sig="$2" etype="$3" eid="$4" idfield="$5"
+  [ -f "$rec" ] || { echo "无证据记录（$rec）" >&2; return 1; }
+  [ -f "$sig" ] || { echo "缺签名文件（$sig）" >&2; return 1; }
+  get_trusted_pubkey || { echo "无受信任验证公钥（fail-closed）" >&2; return 1; }
+  local typ oid
+  typ=$(rec_field "$rec" "type"); oid=$(rec_field "$rec" "$idfield")
+  [ "$typ" = "$etype" ] || { echo "记录类型不匹配（$typ≠$etype）" >&2; return 1; }
+  [ "$oid" = "$eid" ] || { echo "记录 ID 不匹配（$oid≠$eid）" >&2; return 1; }
+  local norm; norm="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/bage_norm_$$.json")"
+  normalize_json "$rec" "$norm" || { echo "记录 JSON 无效" >&2; rm -f "$norm"; return 1; }
+  if ! verify_ed25519 "$norm" "$sig" "$TRUSTED_PUBKEY_FILE"; then
+    echo "签名无效" >&2; rm -f "$norm"; return 1
+  fi
+  rm -f "$norm"
+  return 0
+}
+
+# 时间有效性：<iso8601> -> 0 有效 / 非0 无效
+time_valid() { date -d "$1" >/dev/null 2>&1; }
+
+# 已过期：<iso8601_expires> -> 0 已过期 / 非0 未过期
+is_expired() {
+  time_valid "$1" || return 1
+  local exp_s now_s; exp_s=$(date -d "$1" +%s); now_s=$(date +%s)
+  [ "$exp_s" -le "$now_s" ]
+}
+
+# OAR 审批验证：<oar_id> -> 设置 VERIFY_STATUS / VERIFY_DETAIL
+VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL=""
+verify_oar_approval() {
+  local oar="$1"
+  local rec="$AUTH_EVIDENCE_DIR/$oar.json" sig="$AUTH_EVIDENCE_DIR/$oar.json.sig"
+  local err env_st
+  env_st=$(read_gate_status "$oar" "PENDING")
+  if ! err=$(verify_signed_record "$rec" "$sig" "OAR_APPROVAL" "$oar" "oar_id" 2>&1); then
+    VERIFY_STATUS="BLOCKED"
+    VERIFY_DETAIL="OAR 授权未验证（$err）；env 状态: $env_st 仅诊断，不构成批准证明"
+    return
+  fi
+  local dec approver evref at exp
+  dec=$(rec_field "$rec" "decision"); approver=$(rec_field "$rec" "approver")
+  evref=$(rec_field "$rec" "evidence_ref"); at=$(rec_field "$rec" "approved_at")
+  exp=$(rec_field "$rec" "expires_at")
+  [ "$dec" = "APPROVED" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="批准决策非 APPROVED（$dec）"; return; }
+  [ -n "$approver" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="缺审批人"; return; }
+  [ -n "$evref" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="缺证据引用"; return; }
+  time_valid "$at" || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审批时间无效（$at）"; return; }
+  if [ -n "$exp" ]; then
+    if is_expired "$exp"; then VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审批记录已过期（$exp）"; return; fi
+  fi
+  VERIFY_STATUS="PASS"
+  VERIFY_DETAIL="经签名验证的批准记录（审批人: $approver，时间: $at，证据: $evref）"
+}
+
+# EV 审核接受验证：<ev_id> -> 设置 VERIFY_STATUS / VERIFY_DETAIL
+verify_ev_acceptance() {
+  local ev="$1"
+  local rec="$AUTH_EVIDENCE_DIR/$ev.json" sig="$AUTH_EVIDENCE_DIR/$ev.json.sig"
+  local err env_st
+  env_st=$(read_gate_status "$ev" "NOT_PROVIDED")
+  if ! err=$(verify_signed_record "$rec" "$sig" "EVIDENCE_ACCEPTANCE" "$ev" "ev_id" 2>&1); then
+    VERIFY_STATUS="BLOCKED"
+    VERIFY_DETAIL="外部证据未验证（$err）；env 状态: $env_st 仅诊断，不构成审核接受证明"
+    return
+  fi
+  local dec reviewer eref at exp
+  dec=$(rec_field "$rec" "decision"); reviewer=$(rec_field "$rec" "reviewer")
+  eref=$(rec_field "$rec" "evidence_ref"); at=$(rec_field "$rec" "accepted_at")
+  exp=$(rec_field "$rec" "expires_at")
+  [ "$dec" = "ACCEPTED" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审核决策非 ACCEPTED（$dec）"; return; }
+  [ -n "$reviewer" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="缺审核人"; return; }
+  [ -n "$eref" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="缺证据引用"; return; }
+  time_valid "$at" || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审核时间无效（$at）"; return; }
+  if [ -n "$exp" ]; then
+    if is_expired "$exp"; then VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审核记录已过期（$exp）"; return; fi
+  fi
+  VERIFY_STATUS="PASS"
+  VERIFY_DETAIL="经签名验证的审核接受记录（审核人: $reviewer，时间: $at，证据: $eref）"
+}
+
+# =============================================================================
+# PRODUCTION_AUTHORIZATION_GATE（R2 状态机，fail-closed；R3 授权证据真实性）
 # =============================================================================
 run_authorization() {
   local st
 
-  # --- OAR-4/5/6：仅显式 APPROVED 判 PASS；PENDING/缺失/未知一律 BLOCKED ---
+  # --- OAR-4/5/6：仅经签名验证的正式批准记录判 PASS；无证据/无公钥/签名无效/字段缺失/过期一律 BLOCKED ---
   for gate in OAR-4 OAR-5 OAR-6; do
-    st=$(read_gate_status "$gate" "PENDING")
-    if [[ "$st" == "APPROVED" ]]; then
-      add_result "AUTHORIZATION" "$gate" "$PASS" "OAR 已获书面批准（DEC-${gate}=APPROVED）"
+    verify_oar_approval "$gate"
+    if [[ "$VERIFY_STATUS" == "PASS" ]]; then
+      add_result "AUTHORIZATION" "$gate" "$PASS" "$VERIFY_DETAIL"
     else
-      add_result "AUTHORIZATION" "$gate" "$BLOCKED" "OAR 授权未完成（状态: $st）；仅 APPROVED 可通过，不得在批准前执行生产变更"
+      add_result "AUTHORIZATION" "$gate" "$BLOCKED" "$VERIFY_DETAIL"
     fi
   done
 
@@ -353,15 +509,13 @@ run_authorization() {
     add_result "AUTHORIZATION" "compose_real_prod_run" "$NOT_VERIFIED" "真实生产 Compose 未运行验证（状态: $st）"
   fi
 
-  # --- EV-EXT-01~07：仅显式 ACCEPTED 判 PASS；NOT_PROVIDED/PROVIDED/未知一律 BLOCKED ---
+  # --- EV-EXT-01~07：仅经签名验证的审核接受记录判 PASS；无证据/无公钥/签名无效/字段缺失/过期一律 BLOCKED ---
   for ev in EV-EXT-01 EV-EXT-02 EV-EXT-03 EV-EXT-04 EV-EXT-05 EV-EXT-06 EV-EXT-07; do
-    st=$(read_gate_status "$ev" "NOT_PROVIDED")
-    if [[ "$st" == "ACCEPTED" ]]; then
-      add_result "AUTHORIZATION" "$ev" "$PASS" "外部证据已提交并经审核接受（ACCEPTED）"
-    elif [[ "$st" == "PROVIDED" ]]; then
-      add_result "AUTHORIZATION" "$ev" "$BLOCKED" "外部证据已收到但未审核通过（PROVIDED≠ACCEPTED）"
+    verify_ev_acceptance "$ev"
+    if [[ "$VERIFY_STATUS" == "PASS" ]]; then
+      add_result "AUTHORIZATION" "$ev" "$PASS" "$VERIFY_DETAIL"
     else
-      add_result "AUTHORIZATION" "$ev" "$BLOCKED" "外部证据未提交/未接受（状态: $st）"
+      add_result "AUTHORIZATION" "$ev" "$BLOCKED" "$VERIFY_DETAIL"
     fi
   done
 }
@@ -444,6 +598,14 @@ for cand in python3 python; do
   if command -v "$cand" >/dev/null 2>&1; then PYBIN="$cand"; break; fi
 done
 [[ -n "$PYBIN" ]] || { echo "错误: 需要 python3 或 python 来生成合法 JSON" >&2; exit 1; }
+
+# 清理临时公钥文件（仅当由内容创建）
+cleanup_auth_tmp() {
+  if [ "${TRUSTED_PUBKEY_CREATED:-0}" -eq 1 ] && [ -n "${TRUSTED_PUBKEY_FILE:-}" ]; then
+    rm -f "$TRUSTED_PUBKEY_FILE"
+  fi
+}
+trap 'cleanup_auth_tmp' EXIT
 
 [[ "$MODE" == "engineering" || "$MODE" == "all" ]] && run_engineering
 [[ "$MODE" == "authorization" || "$MODE" == "all" ]] && run_authorization

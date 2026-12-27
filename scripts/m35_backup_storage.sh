@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P4-M35-PRODUCTION-CLOSURE-R2：app_storage 上传文件备份与恢复（修复开发/生产模式不一致）。
+# P4-M35-PRODUCTION-CLOSURE-R3：app_storage 上传文件备份与恢复（修复默认恢复目录被自动删除）。
 #
 # 覆盖 WP-02 数据资产：上传文件（UPLOAD_DIR / app_storage 卷），与 PostgreSQL 备份相互独立。
 #
@@ -13,6 +13,13 @@
 #     绝不生成明文备份（无降级）。
 #   - 开发：未指定 --encrypt 时允许明文 tar.gz；指定 --encrypt 时必须要求 BACKUP_ENCRYPTION_KEY。
 #   - 开发明文行为绝不带入生产模式。
+#
+# 恢复持久性（R3 修复）：
+#   - 默认恢复目录（RESTORE_ROOT，默认 <BACKUP_DIR>/restore）为**持久目录**，脚本退出后仍存在；
+#     不放在临时目录内，不随 EXIT trap 删除。
+#   - 临时解密文件在恢复完成后清理，但绝不删除实际恢复目录。
+#   - 恢复失败时清理本次创建的不完整恢复目录；--target-dir 复用已有目录时不删除用户数据。
+#   - 恢复结果必须包含至少一个文件（实际内容校验），否则拒绝报告成功。
 #
 # 安全要求（与 m35_backup_restore.sh 一致，但针对文件资产）：
 #   - 密钥 BACKUP_ENCRYPTION_KEY 由外部 Secret 管理；生产/加密模式缺失则拒绝（fail-closed）。
@@ -47,15 +54,31 @@ require_encryption_key() {
   fi
 }
 
-# 失败清理：删除未完成的备份成品，避免残缺文件被误认为有效
+# 统一失败清理（R3）：
+#   - 备份未完成成品（避免残缺文件被误认为有效备份）。
+#   - 恢复临时解密文件（恢复完成后清理，但绝不删除实际恢复目录）。
+#   - 恢复失败时清理本次创建的不完整恢复目录（成功时保留）。
 CURRENT_OUT=""
-cleanup_incomplete() {
+RESTORE_TMP_DIR=""
+CURRENT_RESTORE_DIR=""
+RESTORE_DONE=0
+cleanup_on_exit() {
+  # 1) 备份未完成成品
   if [ -n "${CURRENT_OUT:-}" ] && [ -f "${CURRENT_OUT:-}" ]; then
     echo "[storage] 清理未完成备份: $CURRENT_OUT" >&2
     rm -f "$CURRENT_OUT" "${CURRENT_OUT}.sha256"
   fi
+  # 2) 恢复临时解密文件（非恢复目录本身）
+  if [ -n "${RESTORE_TMP_DIR:-}" ] && [ -d "${RESTORE_TMP_DIR:-}" ]; then
+    rm -rf "$RESTORE_TMP_DIR"
+  fi
+  # 3) 恢复未成功时，清理本次创建的不完整恢复目录（成功保留）
+  if [ "${RESTORE_DONE:-0}" -eq 0 ] && [ -n "${CURRENT_RESTORE_DIR:-}" ] && [ -d "${CURRENT_RESTORE_DIR:-}" ]; then
+    echo "[storage] 清理不完整恢复目录: $CURRENT_RESTORE_DIR" >&2
+    rm -rf "$CURRENT_RESTORE_DIR"
+  fi
 }
-trap 'cleanup_incomplete' EXIT
+trap 'cleanup_on_exit' EXIT
 
 # 解析参数
 SRC="$SRC_DIR"
@@ -197,20 +220,18 @@ storage_restore() {
   # 恢复顺序：先校验完整性（sha256 + 解密/解压校验），再解密，再路径安全检查，再解压到隔离目录
   storage_verify >/dev/null 2>&1 || { echo "[storage] 校验失败，拒绝恢复" >&2; exit 2; }
 
-  # 准备明文 tar 文件供路径检查与解压（加密则解密到临时文件）
-  local tmp_dir; tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT
-  local tar_file
+  # 临时解密目录（仅存放解密后的 tar，恢复完成后清理；不存放恢复目录本身）
+  local tmp_dir="" tar_file="$FILE"
   if [[ "$FILE" == *.enc ]]; then
     require_encryption_key "恢复"
+    tmp_dir="$(mktemp -d)"
+    RESTORE_TMP_DIR="$tmp_dir"
     tar_file="$tmp_dir/restore_$$.tar.gz"
     if ! openssl enc -d -aes-256-cbc -salt -pbkdf2 -pass env:BACKUP_ENCRYPTION_KEY \
         -in "$FILE" -out "$tar_file" 2>/dev/null; then
       echo "[storage] 解密失败（密钥错误或文件损坏），拒绝恢复" >&2
       exit 3
     fi
-  else
-    tar_file="$FILE"
   fi
 
   # 路径安全检查
@@ -219,29 +240,53 @@ storage_restore() {
     exit 2
   fi
 
-  local restore_dir
+  # 恢复目录：
+  #   - --target-dir：保留原有行为（已有目录 + 未 --overwrite + 非空 -> 拒绝；目录已存在则复用不标记清理）。
+  #   - 默认：持久隔离目录（RESTORE_ROOT，独立于临时目录），脚本退出后仍存在，不随 EXIT trap 删除。
+  local restore_dir created=0
   if [ -n "$TARGET_DIR" ]; then
     restore_dir="$TARGET_DIR"
     if [ "$OVERWRITE" -eq 0 ] && [ -e "$restore_dir" ] && [ -n "$(ls -A "$restore_dir" 2>/dev/null)" ]; then
       echo "[storage] 错误: 目标目录非空且未指定 --overwrite，拒绝覆盖: $restore_dir" >&2
       exit 2
     fi
+    if [ -d "$restore_dir" ]; then
+      created=0   # 复用已有目录：失败时不删除用户既有目录
+    else
+      mkdir -p "$restore_dir"; created=1
+    fi
   else
-    restore_dir="$tmp_dir/restore_target"
-    echo "[storage] 隔离恢复目录: $restore_dir"
+    local root="${RESTORE_ROOT:-${BACKUP_DIR%/}/restore}"
+    restore_dir="$root/restore_$(date -u +%Y%m%d_%H%M%S)_$$"
+    mkdir -p "$restore_dir"; created=1
   fi
-  mkdir -p "$restore_dir"
+  # 仅对本次创建的恢复目录标记失败清理
+  if [ "$created" -eq 1 ]; then
+    CURRENT_RESTORE_DIR="$restore_dir"
+  fi
 
-  echo "[storage] 解密并解压到 $restore_dir ..."
-  tar -C "$restore_dir" -xzf "$tar_file"
+  echo "[storage] 恢复目录: $restore_dir"
+  if ! tar -C "$restore_dir" -xzf "$tar_file"; then
+    echo "[storage] 解压失败，不完整恢复目录将被清理" >&2
+    exit 4
+  fi
 
+  # 实际文件内容校验：恢复结果必须包含至少一个文件，否则拒绝报告成功
   local n; n=$(find "$restore_dir" -type f | wc -l)
+  if [ "$n" -eq 0 ]; then
+    echo "[storage] 错误: 恢复结果为空（无文件），拒绝报告成功" >&2
+    exit 4
+  fi
+
+  # 恢复成功：标记完成，保留恢复目录；清理临时解密文件（不删除恢复目录）
+  RESTORE_DONE=1
   echo "[storage] 恢复完成: $n 个文件到 $restore_dir"
   echo "STORAGE_RESTORE_DIR=$restore_dir"
   echo "STORAGE_RESTORE_FILES=$n"
-  if [[ "$FILE" == *.enc ]]; then
-    rm -rf "$tmp_dir"
-    trap - EXIT
+  echo "STORAGE_RESTORE_STATUS=verified"
+  if [ -n "$RESTORE_TMP_DIR" ] && [ -d "$RESTORE_TMP_DIR" ]; then
+    rm -rf "$RESTORE_TMP_DIR"
+    RESTORE_TMP_DIR=""
   fi
 }
 
