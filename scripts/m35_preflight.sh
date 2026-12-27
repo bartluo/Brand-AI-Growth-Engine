@@ -25,6 +25,11 @@
 #     BAGE_AUTH_TRUSTED_PUBKEY / BAGE_AUTH_TRUSTED_PUBKEY_FILE）；缺失一律 fail-closed，
 #     绝不信任仓库自带公钥。
 #   - 审批记录：<AUTH_EVIDENCE_DIR>/OAR-4.json + OAR-4.json.sig（Ed25519 签名，base64）。
+#   - R4 适用范围：OAR/EV 记录必须含 scope=production-deployment（缺失/空/未知/其他用途一律
+#     BLOCKED；scope 在签名验证的规范化 JSON 内，修改后签名失效）；不可被环境变量覆盖。
+#   - R4 时间：审批/审核时间必须为带明确时区的 ISO 8601；拒绝无时区/未来时间；expires_at（若提供）
+#     必须带时区、有效、且晚于审批/审核时间；已过期记录 BLOCKED；缺失 expires_at = 无过期期限（不过期），
+#     满足其余条件即可，不改动原有授权语义；时间比较统一用 UTC 时间戳。
 #   - 当前无真实外部审批证据时，最终状态保持 BLOCKED；绝不为了测试通过而降低授权门槛。
 #
 # 安全：
@@ -57,6 +62,8 @@ STATUS_FILE="${STATUS_FILE:-docs/ops/PRODUCTION_BLOCKERS_AND_EXIT_CRITERIA.md}"
 AUTH_EVIDENCE_DIR="${AUTH_EVIDENCE_DIR:-docs/ops/evidence}"
 BAGE_AUTH_TRUSTED_PUBKEY="${BAGE_AUTH_TRUSTED_PUBKEY:-}"
 BAGE_AUTH_TRUSTED_PUBKEY_FILE="${BAGE_AUTH_TRUSTED_PUBKEY_FILE:-}"
+# R4：授权记录适用范围——生产准入统一要求 production-deployment；不可被环境变量覆盖。
+AUTH_SCOPE="production-deployment"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -394,14 +401,40 @@ verify_signed_record() {
   return 0
 }
 
-# 时间有效性：<iso8601> -> 0 有效 / 非0 无效
-time_valid() { date -d "$1" >/dev/null 2>&1; }
+# R4 时间校验：要求明确时区的 ISO 8601；时间比较统一用 UTC 时间戳。
+# 是否带时区信息（Z / ±hh:mm / ±hhmm / ±hh）。<iso8601> -> 0 带时区 / 非0 无时区
+has_tz() {
+  printf '%s' "$1" | grep -Eq '(Z|z)$|([+-][0-9]{2}:?[0-9]{2})$|([+-][0-9]{2})$'
+}
 
-# 已过期：<iso8601_expires> -> 0 已过期 / 非0 未过期
+# 转 UTC 时间戳：<iso8601> -> 输出秒（需带时区），失败返回非0
+iso_ts() {
+  has_tz "$1" || return 1
+  date -d "$1" +%s 2>/dev/null || return 1
+}
+
+# 时间有效性（ISO 8601 + 明确时区）：<iso8601> -> 0 有效 / 非0 无效
+time_valid() { iso_ts "$1" >/dev/null 2>&1; }
+
+# 已过期：<iso8601_expires> -> 0 已过期 / 非0 未过期（需带时区）
 is_expired() {
-  time_valid "$1" || return 1
-  local exp_s now_s; exp_s=$(date -d "$1" +%s); now_s=$(date +%s)
+  local exp_s now_s; exp_s=$(iso_ts "$1") || return 1
+  now_s=$(date +%s)
   [ "$exp_s" -le "$now_s" ]
+}
+
+# 未来时间：<iso8601> -> 0 未来 / 非0 非未来（需带时区）
+is_future() {
+  local ts now_s; ts=$(iso_ts "$1") || return 1
+  now_s=$(date +%s)
+  [ "$ts" -gt "$now_s" ]
+}
+
+# expires_at 早于或等于基准时间（审批/审核时间）：<expires> <at> -> 0 无效 / 非0 有效
+expires_not_after_at() {
+  local exp_s at_s; exp_s=$(iso_ts "$1") || return 1
+  at_s=$(iso_ts "$2") || return 1
+  [ "$exp_s" -gt "$at_s" ]
 }
 
 # OAR 审批验证：<oar_id> -> 设置 VERIFY_STATUS / VERIFY_DETAIL
@@ -416,19 +449,23 @@ verify_oar_approval() {
     VERIFY_DETAIL="OAR 授权未验证（$err）；env 状态: $env_st 仅诊断，不构成批准证明"
     return
   fi
-  local dec approver evref at exp
+  local dec approver evref at exp scope
   dec=$(rec_field "$rec" "decision"); approver=$(rec_field "$rec" "approver")
   evref=$(rec_field "$rec" "evidence_ref"); at=$(rec_field "$rec" "approved_at")
-  exp=$(rec_field "$rec" "expires_at")
+  exp=$(rec_field "$rec" "expires_at"); scope=$(rec_field "$rec" "scope")
   [ "$dec" = "APPROVED" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="批准决策非 APPROVED（$dec）"; return; }
   [ -n "$approver" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="缺审批人"; return; }
   [ -n "$evref" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="缺证据引用"; return; }
-  time_valid "$at" || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审批时间无效（$at）"; return; }
+  [ "$scope" = "$AUTH_SCOPE" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="授权范围非 $AUTH_SCOPE（scope=${scope:-<空>}）"; return; }
+  time_valid "$at" || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审批时间无效或缺失时区（$at）"; return; }
+  if is_future "$at"; then VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审批时间在未来（$at）"; return; fi
   if [ -n "$exp" ]; then
+    if ! time_valid "$exp"; then VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="expires_at 无效或缺失时区（$exp）"; return; fi
+    if ! expires_not_after_at "$exp" "$at"; then VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="expires_at 早于或等于审批时间（$exp ≤ $at）"; return; fi
     if is_expired "$exp"; then VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审批记录已过期（$exp）"; return; fi
   fi
   VERIFY_STATUS="PASS"
-  VERIFY_DETAIL="经签名验证的批准记录（审批人: $approver，时间: $at，证据: $evref）"
+  VERIFY_DETAIL="经签名验证的批准记录（审批人: $approver，时间: $at，证据: $evref，范围: $scope）"
 }
 
 # EV 审核接受验证：<ev_id> -> 设置 VERIFY_STATUS / VERIFY_DETAIL
@@ -442,19 +479,23 @@ verify_ev_acceptance() {
     VERIFY_DETAIL="外部证据未验证（$err）；env 状态: $env_st 仅诊断，不构成审核接受证明"
     return
   fi
-  local dec reviewer eref at exp
+  local dec reviewer eref at exp scope
   dec=$(rec_field "$rec" "decision"); reviewer=$(rec_field "$rec" "reviewer")
   eref=$(rec_field "$rec" "evidence_ref"); at=$(rec_field "$rec" "accepted_at")
-  exp=$(rec_field "$rec" "expires_at")
+  exp=$(rec_field "$rec" "expires_at"); scope=$(rec_field "$rec" "scope")
   [ "$dec" = "ACCEPTED" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审核决策非 ACCEPTED（$dec）"; return; }
   [ -n "$reviewer" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="缺审核人"; return; }
   [ -n "$eref" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="缺证据引用"; return; }
-  time_valid "$at" || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审核时间无效（$at）"; return; }
+  [ "$scope" = "$AUTH_SCOPE" ] || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审核范围非 $AUTH_SCOPE（scope=${scope:-<空>}）"; return; }
+  time_valid "$at" || { VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审核时间无效或缺失时区（$at）"; return; }
+  if is_future "$at"; then VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审核时间在未来（$at）"; return; fi
   if [ -n "$exp" ]; then
+    if ! time_valid "$exp"; then VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="expires_at 无效或缺失时区（$exp）"; return; fi
+    if ! expires_not_after_at "$exp" "$at"; then VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="expires_at 早于或等于审核时间（$exp ≤ $at）"; return; fi
     if is_expired "$exp"; then VERIFY_STATUS="BLOCKED"; VERIFY_DETAIL="审核记录已过期（$exp）"; return; fi
   fi
   VERIFY_STATUS="PASS"
-  VERIFY_DETAIL="经签名验证的审核接受记录（审核人: $reviewer，时间: $at，证据: $eref）"
+  VERIFY_DETAIL="经签名验证的审核接受记录（审核人: $reviewer，时间: $at，证据: $eref，范围: $scope）"
 }
 
 # =============================================================================
