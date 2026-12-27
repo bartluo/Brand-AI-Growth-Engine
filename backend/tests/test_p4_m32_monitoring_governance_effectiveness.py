@@ -49,9 +49,11 @@ API = "/api/v1/growth-experiment-monitoring/governance"
 POLICY_API = "/api/v1/growth-experiment-monitoring/policies"
 MONITOR_API = "/api/v1/growth-experiment-monitoring"
 
-NOW = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+NOW = datetime.now(UTC)
 START = NOW - timedelta(days=7)
-END = NOW
+# 窗口 end 加缓冲，覆盖测试运行期间服务端创建的记录（server_default=func.now() 为创建瞬间，
+# 若 end 恰好等于模块 import 时刻，创建瞬间 > end 会被窗口过滤）。生产里 now 与窗口自洽，无此问题。
+END = NOW + timedelta(hours=1)
 
 
 @pytest.fixture(scope="module")

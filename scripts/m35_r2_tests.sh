@@ -120,6 +120,61 @@ else
 fi
 
 # ============================================================
+echo "=== 2b) m35_backup_storage.sh 恢复持久性（R3 WP-01，独立子进程）==="
+# 默认恢复目录必须在脚本退出后仍存在；临时解密文件不残留；失败清理不完整恢复目录。
+RR="$WORK/restore_root"; mkdir -p "$RR"
+# 2b.1 加密归档默认恢复：脚本退出后目录仍存在 + 文件数正确 + 内容一致
+OUT=$(APP_ENV=dev BACKUP_ENCRYPTION_KEY="$KEY" BACKUP_DIR="$BK" RESTORE_ROOT="$RR" bash "$BS" restore --file "$ENC_FILE" 2>&1)
+if [ $? -eq 0 ]; then
+  RDIR=$(echo "$OUT" | grep '^STORAGE_RESTORE_DIR=' | cut -d= -f2)
+  if [ -n "$RDIR" ] && [ -d "$RDIR" ]; then ok "加密默认恢复：退出后目录仍存在"; else bad "加密默认恢复目录不存在"; fi
+  NF=$(find "$RDIR" -type f 2>/dev/null | wc -l)
+  check "加密恢复文件数=2" "$NF" "2"
+  CA=$(cat "$(find "$RDIR" -type f -name 'a.txt' 2>/dev/null | head -1)" 2>/dev/null)
+  check "加密恢复 a.txt 内容" "$CA" "hello"
+  # 临时解密文件不残留（恢复目录内无 tar）
+  TL=$(find "$RDIR" -type f \( -name '*.tar.gz' -o -name '*.tar' \) 2>/dev/null | wc -l)
+  check "恢复目录无临时 tar 残留" "$TL" "0"
+else
+  bad "加密默认恢复失败: $OUT"
+fi
+
+# 2b.2 明文归档默认恢复：脚本退出后目录仍存在
+PLAIN_FILE2=$(APP_ENV=dev UPLOAD_DIR="$SRC" BACKUP_DIR="$BK" RESTORE_ROOT="$RR" bash "$BS" backup --src "$SRC" --out "$BK/plain2" 2>&1 | grep '^STORAGE_BACKUP_FILE=' | cut -d= -f2)
+OUT=$(APP_ENV=dev BACKUP_DIR="$BK" RESTORE_ROOT="$RR" bash "$BS" restore --file "$PLAIN_FILE2" 2>&1)
+if [ $? -eq 0 ]; then
+  RDIR2=$(echo "$OUT" | grep '^STORAGE_RESTORE_DIR=' | cut -d= -f2)
+  if [ -n "$RDIR2" ] && [ -d "$RDIR2" ]; then ok "明文默认恢复：退出后目录仍存在"; else bad "明文默认恢复目录不存在"; fi
+else
+  bad "明文默认恢复失败: $OUT"
+fi
+
+# 2b.3 恢复中途失败不留下不完整恢复目录（恶意路径归档）
+MAL2="$WORK/mal2.tar.gz"; rm -f "$MAL2"
+python3 -c 'import tarfile,io
+with tarfile.open("'"$MAL2"'","w:gz") as tf:
+    info=tarfile.TarInfo("../evil.txt"); d=b"evil"; info.size=len(d); tf.addfile(info, io.BytesIO(d))' 2>/dev/null
+KEY="$KEY" openssl enc -aes-256-cbc -salt -pbkdf2 -pass env:KEY -in "$MAL2" -out "$MAL2.enc" 2>/dev/null
+printf '%s  %s\n' "$(sha256sum "$MAL2.enc" | awk '{print $1}')" "$MAL2.enc" > "$MAL2.enc.sha256"
+BEFORE=$(ls -d "$RR"/restore_* 2>/dev/null | wc -l)
+OUT=$(APP_ENV=dev BACKUP_ENCRYPTION_KEY="$KEY" BACKUP_DIR="$BK" RESTORE_ROOT="$RR" bash "$BS" restore --file "$MAL2.enc" 2>&1); RC=$?
+AFTER=$(ls -d "$RR"/restore_* 2>/dev/null | wc -l)
+if [ $RC -ne 0 ] && [ "$AFTER" -eq "$BEFORE" ]; then ok "恢复失败不残留不完整恢复目录"; else bad "恢复失败残留目录 rc=$RC before=$BEFORE after=$AFTER"; fi
+
+# 2b.4 显式 --target-dir 恢复后数据仍存在
+TGT="$WORK/tgt1"; rm -rf "$TGT"
+OUT=$(APP_ENV=dev BACKUP_ENCRYPTION_KEY="$KEY" BACKUP_DIR="$BK" RESTORE_ROOT="$RR" bash "$BS" restore --file "$ENC_FILE" --target-dir "$TGT" 2>&1)
+if [ $? -eq 0 ] && [ -d "$TGT" ] && [ "$(find "$TGT" -type f | wc -l)" -eq 2 ]; then ok "--target-dir 恢复数据存在"; else bad "--target-dir 恢复失败"; fi
+
+# 2b.5 非空目录未 --overwrite 拒绝覆盖
+OUT=$(APP_ENV=dev BACKUP_ENCRYPTION_KEY="$KEY" BACKUP_DIR="$BK" RESTORE_ROOT="$RR" bash "$BS" restore --file "$ENC_FILE" --target-dir "$TGT" 2>&1)
+if [ $? -ne 0 ]; then ok "非空目录未 --overwrite 拒绝覆盖"; else bad "非空目录应拒绝覆盖"; fi
+
+# 2b.6 --overwrite 允许覆盖
+OUT=$(APP_ENV=dev BACKUP_ENCRYPTION_KEY="$KEY" BACKUP_DIR="$BK" RESTORE_ROOT="$RR" bash "$BS" restore --file "$ENC_FILE" --target-dir "$TGT" --overwrite 2>&1)
+if [ $? -eq 0 ] && [ "$(find "$TGT" -type f | wc -l)" -eq 2 ]; then ok "--overwrite 允许覆盖"; else bad "--overwrite 覆盖失败"; fi
+
+# ============================================================
 echo "=== 3) m35_n8n_import.sh API 失败不虚报成功 ==="
 N8N="$SCRIPTS/m35_n8n_import.sh"
 # 构造一个真实工作流 JSON
@@ -262,9 +317,9 @@ pf_check_status() { # pf_check_status <env...> <check_name> -> echo status
 ST=$(pf_status)
 if [ "$ST" = "BLOCKED_AUTHORIZATION" ]; then ok "OAR PENDING 默认 -> BLOCKED"; else bad "OAR PENDING 默认应 BLOCKED: $ST"; fi
 
-# 4.2 OAR APPROVED -> 对应 OAR 检查 PASS
+# 4.2 R3：只有 env APPROVED，无审批证据 -> BLOCKED（env 不构成批准证明，须签名证据）
 ST=$(pf_check_status "OAR4_STATUS=APPROVED" "OAR5_STATUS=APPROVED" "OAR6_STATUS=APPROVED" "OAR-4")
-if [ "$ST" = "PASS" ]; then ok "OAR APPROVED -> OAR-4 PASS"; else bad "OAR APPROVED 应 OAR-4 PASS: $ST"; fi
+if [ "$ST" = "BLOCKED" ]; then ok "env APPROVED 无证据 -> OAR-4 BLOCKED"; else bad "env APPROVED 无证据应 BLOCKED: $ST"; fi
 
 # 4.3 EV NOT_PROVIDED -> BLOCKED
 ST=$(pf_check_status "EVEXT01_STATUS=NOT_PROVIDED" "EV-EXT-01")
@@ -274,9 +329,9 @@ if [ "$ST" = "BLOCKED" ]; then ok "EV NOT_PROVIDED -> BLOCKED"; else bad "EV NOT
 ST=$(pf_check_status "EVEXT01_STATUS=PROVIDED" "EV-EXT-01")
 if [ "$ST" = "BLOCKED" ]; then ok "EV PROVIDED -> 未审核通过"; else bad "EV PROVIDED 应 BLOCKED: $ST"; fi
 
-# 4.5 EV ACCEPTED -> PASS
+# 4.5 R3：只有 env ACCEPTED，无审核证据 -> BLOCKED（env 不构成审核接受证明）
 ST=$(pf_check_status "EVEXT01_STATUS=ACCEPTED" "EV-EXT-01")
-if [ "$ST" = "PASS" ]; then ok "EV ACCEPTED -> PASS"; else bad "EV ACCEPTED 应 PASS: $ST"; fi
+if [ "$ST" = "BLOCKED" ]; then ok "env ACCEPTED 无证据 -> EV-EXT-01 BLOCKED"; else bad "env ACCEPTED 无证据应 BLOCKED: $ST"; fi
 
 # 4.6 RLS BLOCKED -> 总门禁 BLOCKED（默认文档）
 ST=$(pf_status)
@@ -302,22 +357,22 @@ if [ "$ST" = "NOT_VERIFIED" ]; then ok "n8n DEPLOYED -> NOT_VERIFIED（≠验收
 ST=$(pf_check_status "PROD_RUNNING_STATUS=RUNNING" "compose_real_prod_run")
 if [ "$ST" = "NOT_VERIFIED" ]; then ok "Compose RUNNING -> NOT_VERIFIED（≠验收通过）"; else bad "Compose RUNNING 应 NOT_VERIFIED: $ST"; fi
 
-# 4.12 全部条件满足才 READY
+# 4.12 R3：即使 env 全 APPROVED + 技术状态满足，无签名证据 -> 仍 BLOCKED（授权须可验证证据）
 ST=$(pf_status "OAR4_STATUS=APPROVED" "OAR5_STATUS=APPROVED" "OAR6_STATUS=APPROVED" \
   "RLS_STATUS=ENABLED" "BAGE_RO_AUDIT_STATUS=CREATED" \
   "N8N_DEPLOYED_STATUS=VERIFIED" "PROD_RUNNING_STATUS=VERIFIED" \
   "EVEXT01_STATUS=ACCEPTED" "EVEXT02_STATUS=ACCEPTED" "EVEXT03_STATUS=ACCEPTED" \
   "EVEXT04_STATUS=ACCEPTED" "EVEXT05_STATUS=ACCEPTED" "EVEXT06_STATUS=ACCEPTED" "EVEXT07_STATUS=ACCEPTED")
-if [ "$ST" = "READY" ]; then ok "全部条件满足 -> READY"; else bad "全部条件满足应 READY: $ST"; fi
+if [ "$ST" = "BLOCKED_AUTHORIZATION" ]; then ok "env 全 APPROVED 无证据 -> 仍 BLOCKED"; else bad "env 全 APPROVED 无证据应 BLOCKED: $ST"; fi
 
-# 4.13 单项缺失 -> 仍 BLOCKED
+# 4.13 R3：单项缺失（EVEXT07 未设置）且无签名证据 -> 总门禁 BLOCKED
 ST=$(pf_status "OAR4_STATUS=APPROVED" "OAR5_STATUS=APPROVED" "OAR6_STATUS=APPROVED" \
   "RLS_STATUS=ENABLED" "BAGE_RO_AUDIT_STATUS=CREATED" \
   "N8N_DEPLOYED_STATUS=VERIFIED" "PROD_RUNNING_STATUS=VERIFIED" \
   "EVEXT01_STATUS=ACCEPTED" "EVEXT02_STATUS=ACCEPTED" "EVEXT03_STATUS=ACCEPTED" \
   "EVEXT04_STATUS=ACCEPTED" "EVEXT05_STATUS=ACCEPTED" "EVEXT06_STATUS=ACCEPTED")
-# EVEXT07 未设置 -> NOT_PROVIDED -> BLOCKED
-if [ "$ST" = "BLOCKED_AUTHORIZATION" ]; then ok "单项缺失 -> 总门禁 BLOCKED"; else bad "单项缺失应 BLOCKED: $ST"; fi
+# 无签名证据，即使多数 env APPROVED，仍因授权未验证而 BLOCKED
+if [ "$ST" = "BLOCKED_AUTHORIZATION" ]; then ok "单项缺失+无证据 -> 总门禁 BLOCKED"; else bad "单项缺失应 BLOCKED: $ST"; fi
 
 # 4.14 未知状态 fail-closed
 ST=$(pf_check_status "OAR4_STATUS=UNKNOWN" "OAR-4")
@@ -341,6 +396,116 @@ if echo "$OUT" | grep -q "TOPSECRETPG123456\|TOPSECRETJWT123456\|TOPSECRETWH1234
 else
   ok "preflight JSON 无 Secret 泄漏"
 fi
+
+# ============================================================
+echo "=== 4b) m35_preflight.sh 授权证据真实性（R3 WP-02，临时测试密钥）==="
+# 临时测试密钥/记录只存在于测试目录，测试结束清理；绝不作为生产信任根。
+EVD="$WORK/evd"; KEYDIR="$WORK/keys"; mkdir -p "$EVD" "$KEYDIR"
+openssl genpkey -algorithm ed25519 -out "$KEYDIR/priv.pem" 2>/dev/null
+openssl pkey -in "$KEYDIR/priv.pem" -pubout -out "$KEYDIR/pub.pem" 2>/dev/null
+openssl genpkey -algorithm ed25519 -out "$KEYDIR/priv2.pem" 2>/dev/null
+openssl pkey -in "$KEYDIR/priv2.pem" -pubout -out "$KEYDIR/pub2.pem" 2>/dev/null
+PUBK="$KEYDIR/pub.pem"
+
+sign_rec() { # <record> <priv> -> <record>.sig (base64)
+  local rec="$1" priv="$2" norm; norm="$(mktemp)"
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d,sort_keys=True,separators=(",",":")),end="")' "$rec" > "$norm" 2>/dev/null || { rm -f "$norm"; return 1; }
+  openssl pkeyutl -sign -rawin -inkey "$priv" -in "$norm" -out "$norm.sig" 2>/dev/null || { rm -f "$norm" "$norm.sig"; return 1; }
+  openssl base64 -A -in "$norm.sig" -out "$rec.sig" 2>/dev/null
+  rm -f "$norm" "$norm.sig"
+}
+mk_oar() { # <dir> <oar_id> [approver] [ref] [expires]
+  local dir="$1" oid="$2" ap="${3:-OPS-负责人}" rf="${4:-docs/ops/evidence/EV-EXT-01.md}" ex="${5:-2027-12-31T23:59:59Z}"
+  mkdir -p "$dir"
+  python3 -c 'import json,sys
+d={"type":"OAR_APPROVAL","oar_id":sys.argv[1],"decision":"APPROVED"}
+if sys.argv[2]!="__NONE__": d["approver"]=sys.argv[2]
+if sys.argv[3]!="__NONE__": d["evidence_ref"]=sys.argv[3]
+d["approved_at"]="2026-12-27T12:00:00Z"
+if sys.argv[4]!="__NONE__": d["expires_at"]=sys.argv[4]
+d["scope"]="production-deployment"
+open(sys.argv[5],"w").write(json.dumps(d,ensure_ascii=False))' "$oid" "$ap" "$rf" "$ex" "$dir/$oid.json"
+}
+mk_ev() { # <dir> <ev_id> [reviewer] [ref] [expires]
+  local dir="$1" eid="$2" rv="${3:-SO}" rf="${4:-docs/ops/evidence/$2.md}" ex="${5:-2027-12-31T23:59:59Z}"
+  mkdir -p "$dir"
+  python3 -c 'import json,sys
+d={"type":"EVIDENCE_ACCEPTANCE","ev_id":sys.argv[1],"decision":"ACCEPTED"}
+if sys.argv[2]!="__NONE__": d["reviewer"]=sys.argv[2]
+if sys.argv[3]!="__NONE__": d["evidence_ref"]=sys.argv[3]
+d["accepted_at"]="2026-12-27T12:00:00Z"
+if sys.argv[4]!="__NONE__": d["expires_at"]=sys.argv[4]
+d["scope"]="production-deployment"
+open(sys.argv[5],"w").write(json.dumps(d,ensure_ascii=False))' "$eid" "$rv" "$rf" "$ex" "$dir/$eid.json"
+}
+# pf2：传证据目录 + 受信任公钥
+pf2_overall() { # pf2_overall <env...> <evidence_dir> <pubkey> -> overall_status
+  local evd="${@: -2:1}" pub="${@: -1}"; local rest="${@:1:$#-2}"
+  env $rest bash "$PF" --check authorization --format json --status-file "$STATUS_FILE" \
+    --evidence-dir "$evd" --trusted-pubkey-file "$pub" 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["overall_status"])' 2>/dev/null
+}
+pf2_check() { # pf2_check <env...> <evidence_dir> <pubkey> <check_name> -> status
+  local name="${!#}"; local pub="${@: -2:1}" evd="${@: -3:1}"; local rest="${@:1:$#-3}"
+  env $rest bash "$PF" --check authorization --format json --status-file "$STATUS_FILE" \
+    --evidence-dir "$evd" --trusted-pubkey-file "$pub" 2>/dev/null \
+    | python3 -c "import json,sys; d=json.load(sys.stdin); print(next((c['status'] for c in d['checks'] if c['check']=='$name'),'MISSING'))" 2>/dev/null
+}
+
+# 完整有效证据集
+for o in OAR-4 OAR-5 OAR-6; do mk_oar "$EVD" "$o"; sign_rec "$EVD/$o.json" "$KEYDIR/priv.pem"; done
+for e in EV-EXT-01 EV-EXT-02 EV-EXT-03 EV-EXT-04 EV-EXT-05 EV-EXT-06 EV-EXT-07; do mk_ev "$EVD" "$e"; sign_rec "$EVD/$e.json" "$KEYDIR/priv.pem"; done
+
+# 4b.1 只有 env APPROVED，无审批证据 -> BLOCKED
+ST=$(pf2_check "OAR4_STATUS=APPROVED" "$WORK/empty" "$PUBK" "OAR-4")
+[ "$ST" = "BLOCKED" ] && ok "env APPROVED 无证据 -> BLOCKED" || bad "env APPROVED 无证据应 BLOCKED: $ST"
+# 4b.2 只有 env ACCEPTED，无审核证据 -> BLOCKED
+ST=$(pf2_check "EVEXT01_STATUS=ACCEPTED" "$WORK/empty" "$PUBK" "EV-EXT-01")
+[ "$ST" = "BLOCKED" ] && ok "env ACCEPTED 无证据 -> BLOCKED" || bad "env ACCEPTED 无证据应 BLOCKED: $ST"
+# 4b.3 缺审批人 -> BLOCKED
+D="$WORK/noap"; mkdir -p "$D"; mk_oar "$D" OAR-4 "__NONE__"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "缺审批人 -> BLOCKED" || bad "缺审批人应 BLOCKED: $ST"
+# 4b.4 缺证据引用 -> BLOCKED
+D="$WORK/noref"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "__NONE__"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "缺证据引用 -> BLOCKED" || bad "缺证据引用应 BLOCKED: $ST"
+# 4b.5 签名无效 -> BLOCKED
+D="$WORK/badsig"; mkdir -p "$D"; mk_oar "$D" OAR-4; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"; printf 'AAAA' > "$D/OAR-4.json.sig"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "签名无效 -> BLOCKED" || bad "签名无效应 BLOCKED: $ST"
+# 4b.6 非受信任公钥签名 -> BLOCKED
+D="$WORK/wrong"; mkdir -p "$D"; mk_oar "$D" OAR-4; sign_rec "$D/OAR-4.json" "$KEYDIR/priv2.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "非受信任公钥签名 -> BLOCKED" || bad "非受信任公钥签名应 BLOCKED: $ST"
+# 4b.7 过期审批记录 -> BLOCKED
+D="$WORK/exp"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "docs/ops/evidence/EV-EXT-01.md" "2020-01-01T00:00:00Z"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "过期审批记录 -> BLOCKED" || bad "过期应 BLOCKED: $ST"
+# 4b.8 有效测试签名 + 可信公钥 + 完整记录 -> OAR PASS
+ST=$(pf2_check "" "$EVD" "$PUBK" "OAR-4"); [ "$ST" = "PASS" ] && ok "OAR-4 有效证据 -> PASS" || bad "OAR-4 有效证据应 PASS: $ST"
+# 4b.9 EV 有效签名 + 完整审核记录 -> PASS
+ST=$(pf2_check "" "$EVD" "$PUBK" "EV-EXT-01"); [ "$ST" = "PASS" ] && ok "EV-EXT-01 有效证据 -> PASS" || bad "EV-EXT-01 有效证据应 PASS: $ST"
+# 4b.10 任一 OAR 未通过 -> 总门禁 BLOCKED
+D="$WORK/oarpart"; mkdir -p "$D"; mk_oar "$D" OAR-4; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"; mk_oar "$D" OAR-6; sign_rec "$D/OAR-6.json" "$KEYDIR/priv.pem"
+ST=$(pf2_overall "" "$D" "$PUBK"); [ "$ST" = "BLOCKED_AUTHORIZATION" ] && ok "任一 OAR 未通过 -> 总门禁 BLOCKED" || bad "任一 OAR 未通过应 BLOCKED: $ST"
+# 4b.11 任一 EV 未通过 -> 总门禁 BLOCKED
+D="$WORK/evpart"; mkdir -p "$D"
+for o in OAR-4 OAR-5 OAR-6; do mk_oar "$D" "$o"; sign_rec "$D/$o.json" "$KEYDIR/priv.pem"; done
+for e in EV-EXT-01 EV-EXT-02 EV-EXT-03 EV-EXT-04 EV-EXT-05 EV-EXT-06; do mk_ev "$D" "$e"; sign_rec "$D/$e.json" "$KEYDIR/priv.pem"; done
+ST=$(pf2_overall "" "$D" "$PUBK"); [ "$ST" = "BLOCKED_AUTHORIZATION" ] && ok "任一 EV 未通过 -> 总门禁 BLOCKED" || bad "任一 EV 未通过应 BLOCKED: $ST"
+# 4b.12 全部 OAR+EV+技术状态满足 -> READY；技术状态缺失仍 BLOCKED
+ALL=$(pf2_overall "RLS_STATUS=ENABLED" "BAGE_RO_AUDIT_STATUS=CREATED" "N8N_DEPLOYED_STATUS=VERIFIED" "PROD_RUNNING_STATUS=VERIFIED" "$EVD" "$PUBK")
+[ "$ALL" = "READY" ] && ok "全部满足 -> READY" || bad "全部满足应 READY: $ALL"
+MISS=$(pf2_overall "" "$EVD" "$PUBK"); [ "$MISS" = "BLOCKED_AUTHORIZATION" ] && ok "技术状态缺失 -> 仍 BLOCKED" || bad "技术状态缺失应 BLOCKED: $MISS"
+# 4b.13 无受信任公钥 -> fail-closed BLOCKED（即使有记录）
+ST=$(env OAR4_STATUS=APPROVED bash "$PF" --check authorization --format json --status-file "$STATUS_FILE" \
+  --evidence-dir "$EVD" 2>/dev/null \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next((c["status"] for c in d["checks"] if c["check"]=="OAR-4"),"MISSING"))' 2>/dev/null)
+[ "$ST" = "BLOCKED" ] && ok "无受信任公钥 -> BLOCKED" || bad "无受信任公钥应 BLOCKED: $ST"
+# 4b.14 JSON 合法且不泄露 Secret/密钥
+OUT=$(env RLS_STATUS=ENABLED BAGE_RO_AUDIT_STATUS=CREATED N8N_DEPLOYED_STATUS=VERIFIED PROD_RUNNING_STATUS=VERIFIED \
+  bash "$PF" --check authorization --format json --status-file "$STATUS_FILE" \
+  --evidence-dir "$EVD" --trusted-pubkey-file "$PUBK" 2>/dev/null)
+echo "$OUT" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && ok "授权 JSON 合法可解析" || bad "授权 JSON 不可解析"
+if echo "$OUT" | grep -q "PRIVATE KEY\|PUBLIC KEY\|priv.pem\|BEGIN"; then bad "授权 JSON 泄露密钥材料"; else ok "授权 JSON 不泄露密钥材料"; fi
+# 测试结束清理临时密钥/记录
+rm -rf "$EVD" "$KEYDIR"
 
 # ============================================================
 echo ""
