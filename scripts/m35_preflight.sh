@@ -30,6 +30,10 @@
 #   - R4 时间：审批/审核时间必须为带明确时区的 ISO 8601；拒绝无时区/未来时间；expires_at（若提供）
 #     必须带时区、有效、且晚于审批/审核时间；已过期记录 BLOCKED；缺失 expires_at = 无过期期限（不过期），
 #     满足其余条件即可，不改动原有授权语义；时间比较统一用 UTC 时间戳。
+#   - R5 严格 ISO 8601：时间必须是严格子集 YYYY-MM-DDTHH:MM:SSZ 或 YYYY-MM-DDTHH:MM:SS±HH:MM；
+#     拒绝仅日期/缺时间/自然语言/英文月份/相对日期/无时区/非法月日时分秒/非法偏移（|offset|>14:00）/
+#     多余空白或前后缀/额外字符；用 Python 标准库严格解析并统一输出 UTC epoch，不依赖 date -d 宽松解析；
+#     OAR 与 EV 共用同一严格解析函数 iso_ts()，避免实现不一致。
 #   - 当前无真实外部审批证据时，最终状态保持 BLOCKED；绝不为了测试通过而降低授权门槛。
 #
 # 安全：
@@ -402,18 +406,30 @@ verify_signed_record() {
 }
 
 # R4 时间校验：要求明确时区的 ISO 8601；时间比较统一用 UTC 时间戳。
-# 是否带时区信息（Z / ±hh:mm / ±hhmm / ±hh）。<iso8601> -> 0 带时区 / 非0 无时区
-has_tz() {
-  printf '%s' "$1" | grep -Eq '(Z|z)$|([+-][0-9]{2}:?[0-9]{2})$|([+-][0-9]{2})$'
-}
-
-# 转 UTC 时间戳：<iso8601> -> 输出秒（需带时区），失败返回非0
+# R5 严格 ISO 8601：<iso8601> -> 输出 UTC epoch 秒；失败返回非0。
+# 严格子集：YYYY-MM-DDTHH:MM:SSZ 或 YYYY-MM-DDTHH:MM:SS±HH:MM。
+# 用 Python 标准库严格解析：正则 fullmatch 拒绝空白/前后缀/额外字符/仅日期/无时区，
+# datetime.strptime 拒绝非法月/日/时/分/秒与非法偏移，偏移绝对值 <=14:00 才接受（ISO 8601 上限）。
+# OAR 与 EV 共用此函数，避免实现不一致；不依赖 date -d 的宽松解析作为格式合法性唯一依据。
 iso_ts() {
-  has_tz "$1" || return 1
-  date -d "$1" +%s 2>/dev/null || return 1
+  "$PYBIN" -c 'import sys,re
+from datetime import datetime, timezone, timedelta
+s=sys.argv[1]
+m=re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(Z|[+-]\d{2}:\d{2})", s)
+if not m: sys.exit(1)
+try:
+    if m.group(2)=="Z":
+        dt=datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    else:
+        dt=datetime.strptime(s, "%Y-%m-%dT%H:%M:%S%z")
+except ValueError:
+    sys.exit(1)
+off=dt.utcoffset()
+if off is None or abs(off) > timedelta(hours=14): sys.exit(1)
+print(int(dt.timestamp()))' "$1" 2>/dev/null
 }
 
-# 时间有效性（ISO 8601 + 明确时区）：<iso8601> -> 0 有效 / 非0 无效
+# 时间有效性（严格 ISO 8601 + 明确时区）：<iso8601> -> 0 有效 / 非0 无效
 time_valid() { iso_ts "$1" >/dev/null 2>&1; }
 
 # 已过期：<iso8601_expires> -> 0 已过期 / 非0 未过期（需带时区）
