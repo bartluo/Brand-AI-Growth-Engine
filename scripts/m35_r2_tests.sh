@@ -407,6 +407,10 @@ openssl genpkey -algorithm ed25519 -out "$KEYDIR/priv2.pem" 2>/dev/null
 openssl pkey -in "$KEYDIR/priv2.pem" -pubout -out "$KEYDIR/pub2.pem" 2>/dev/null
 PUBK="$KEYDIR/pub.pem"
 
+# R4：默认时间动态——approved_at/accepted_at 取过去（1h 前），expires_at 取未来（+1y），
+# 确保非未来且 expires 晚于 at；支持自定义时间/scope 用于边界测试。
+NOW_PAST=$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1H +%Y-%m-%dT%H:%M:%SZ)
+NOW_FUT=$(date -u -d '+1 year' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+1y +%Y-%m-%dT%H:%M:%SZ)
 sign_rec() { # <record> <priv> -> <record>.sig (base64)
   local rec="$1" priv="$2" norm; norm="$(mktemp)"
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps(d,sort_keys=True,separators=(",",":")),end="")' "$rec" > "$norm" 2>/dev/null || { rm -f "$norm"; return 1; }
@@ -414,29 +418,29 @@ sign_rec() { # <record> <priv> -> <record>.sig (base64)
   openssl base64 -A -in "$norm.sig" -out "$rec.sig" 2>/dev/null
   rm -f "$norm" "$norm.sig"
 }
-mk_oar() { # <dir> <oar_id> [approver] [ref] [expires]
-  local dir="$1" oid="$2" ap="${3:-OPS-负责人}" rf="${4:-docs/ops/evidence/EV-EXT-01.md}" ex="${5:-2027-12-31T23:59:59Z}"
+mk_oar() { # <dir> <oar_id> [approver] [ref] [expires] [approved_at] [scope]
+  local dir="$1" oid="$2" ap="${3:-OPS-负责人}" rf="${4:-docs/ops/evidence/EV-EXT-01.md}" ex="${5:-$NOW_FUT}" at="${6:-$NOW_PAST}" sc="${7-production-deployment}"
   mkdir -p "$dir"
   python3 -c 'import json,sys
 d={"type":"OAR_APPROVAL","oar_id":sys.argv[1],"decision":"APPROVED"}
 if sys.argv[2]!="__NONE__": d["approver"]=sys.argv[2]
 if sys.argv[3]!="__NONE__": d["evidence_ref"]=sys.argv[3]
-d["approved_at"]="2026-12-27T12:00:00Z"
-if sys.argv[4]!="__NONE__": d["expires_at"]=sys.argv[4]
-d["scope"]="production-deployment"
-open(sys.argv[5],"w").write(json.dumps(d,ensure_ascii=False))' "$oid" "$ap" "$rf" "$ex" "$dir/$oid.json"
+d["approved_at"]=sys.argv[4]
+if sys.argv[5]!="__NONE__": d["expires_at"]=sys.argv[5]
+if sys.argv[6]!="__NONE__": d["scope"]=sys.argv[6]
+open(sys.argv[7],"w").write(json.dumps(d,ensure_ascii=False))' "$oid" "$ap" "$rf" "$at" "$ex" "$sc" "$dir/$oid.json"
 }
-mk_ev() { # <dir> <ev_id> [reviewer] [ref] [expires]
-  local dir="$1" eid="$2" rv="${3:-SO}" rf="${4:-docs/ops/evidence/$2.md}" ex="${5:-2027-12-31T23:59:59Z}"
+mk_ev() { # <dir> <ev_id> [reviewer] [ref] [expires] [accepted_at] [scope]
+  local dir="$1" eid="$2" rv="${3:-SO}" rf="${4:-docs/ops/evidence/$2.md}" ex="${5:-$NOW_FUT}" at="${6:-$NOW_PAST}" sc="${7-production-deployment}"
   mkdir -p "$dir"
   python3 -c 'import json,sys
 d={"type":"EVIDENCE_ACCEPTANCE","ev_id":sys.argv[1],"decision":"ACCEPTED"}
 if sys.argv[2]!="__NONE__": d["reviewer"]=sys.argv[2]
 if sys.argv[3]!="__NONE__": d["evidence_ref"]=sys.argv[3]
-d["accepted_at"]="2026-12-27T12:00:00Z"
-if sys.argv[4]!="__NONE__": d["expires_at"]=sys.argv[4]
-d["scope"]="production-deployment"
-open(sys.argv[5],"w").write(json.dumps(d,ensure_ascii=False))' "$eid" "$rv" "$rf" "$ex" "$dir/$eid.json"
+d["accepted_at"]=sys.argv[4]
+if sys.argv[5]!="__NONE__": d["expires_at"]=sys.argv[5]
+if sys.argv[6]!="__NONE__": d["scope"]=sys.argv[6]
+open(sys.argv[7],"w").write(json.dumps(d,ensure_ascii=False))' "$eid" "$rv" "$rf" "$at" "$ex" "$sc" "$dir/$eid.json"
 }
 # pf2：传证据目录 + 受信任公钥
 pf2_overall() { # pf2_overall <env...> <evidence_dir> <pubkey> -> overall_status
@@ -504,6 +508,89 @@ OUT=$(env RLS_STATUS=ENABLED BAGE_RO_AUDIT_STATUS=CREATED N8N_DEPLOYED_STATUS=VE
   --evidence-dir "$EVD" --trusted-pubkey-file "$PUBK" 2>/dev/null)
 echo "$OUT" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null && ok "授权 JSON 合法可解析" || bad "授权 JSON 不可解析"
 if echo "$OUT" | grep -q "PRIVATE KEY\|PUBLIC KEY\|priv.pem\|BEGIN"; then bad "授权 JSON 泄露密钥材料"; else ok "授权 JSON 不泄露密钥材料"; fi
+
+# ============================================================
+echo "=== 4c) m35_preflight.sh 授权范围(scope) 与 时间校验（R4 WP-01/02，临时测试密钥）==="
+# 复用 KEYDIR 测试密钥（pub.pem=PUBK，priv.pem），独立证据目录 EVD4；测试结束清理。
+EVD4="$WORK/evd4"; rm -rf "$EVD4"; mkdir -p "$EVD4"
+
+# ---- scope 测试 ----
+# OAR 缺失 scope -> BLOCKED
+D="$EVD4/no_scope_oar"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$NOW_PAST" "__NONE__"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "OAR 缺失 scope -> BLOCKED" || bad "OAR 缺失 scope 应 BLOCKED: $ST"
+# OAR 空 scope -> BLOCKED
+D="$EVD4/empty_scope_oar"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$NOW_PAST" ""; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "OAR 空 scope -> BLOCKED" || bad "OAR 空 scope 应 BLOCKED: $ST"
+# OAR 错误 scope -> BLOCKED
+D="$EVD4/bad_scope_oar"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$NOW_PAST" "staging-deploy"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "OAR 错误 scope -> BLOCKED" || bad "OAR 错误 scope 应 BLOCKED: $ST"
+# EV 缺失 scope -> BLOCKED
+D="$EVD4/no_scope_ev"; mkdir -p "$D"; mk_ev "$D" EV-EXT-01 "SO" "ref" "$NOW_FUT" "$NOW_PAST" "__NONE__"; sign_rec "$D/EV-EXT-01.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "EV-EXT-01"); [ "$ST" = "BLOCKED" ] && ok "EV 缺失 scope -> BLOCKED" || bad "EV 缺失 scope 应 BLOCKED: $ST"
+# EV 错误 scope -> BLOCKED
+D="$EVD4/bad_scope_ev"; mkdir -p "$D"; mk_ev "$D" EV-EXT-01 "SO" "ref" "$NOW_FUT" "$NOW_PAST" "dev-deploy"; sign_rec "$D/EV-EXT-01.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "EV-EXT-01"); [ "$ST" = "BLOCKED" ] && ok "EV 错误 scope -> BLOCKED" || bad "EV 错误 scope 应 BLOCKED: $ST"
+# 正确 scope + 有效签名 -> PASS
+D="$EVD4/good_scope"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$NOW_PAST" "production-deployment"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "PASS" ] && ok "正确 scope + 有效签名 -> PASS" || bad "正确 scope 应 PASS: $ST"
+# 修改已签名记录的 scope（不重签）-> 签名验证失败
+D="$EVD4/tamper_scope"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$NOW_PAST" "production-deployment"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+python3 -c 'import json; p="'$D'/OAR-4.json"; d=json.load(open(p)); d["scope"]="tampered"; json.dump(d,open(p,"w"),ensure_ascii=False)'
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "修改已签名 scope -> 签名验证失败(BLOCKED)" || bad "修改 scope 应 BLOCKED: $ST"
+
+# ---- 时间测试 ----
+# 审批时间无时区 -> BLOCKED
+D="$EVD4/no_tz_oar"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "2026-12-27T12:00:00"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "审批时间无时区 -> BLOCKED" || bad "审批时间无时区应 BLOCKED: $ST"
+# 审核时间无时区 -> BLOCKED
+D="$EVD4/no_tz_ev"; mkdir -p "$D"; mk_ev "$D" EV-EXT-01 "SO" "ref" "$NOW_FUT" "2026-12-27T12:00:00"; sign_rec "$D/EV-EXT-01.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "EV-EXT-01"); [ "$ST" = "BLOCKED" ] && ok "审核时间无时区 -> BLOCKED" || bad "审核时间无时区应 BLOCKED: $ST"
+# 未来审批时间 -> BLOCKED
+FUT_TS=$(date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+1d +%Y-%m-%dT%H:%M:%SZ)
+D="$EVD4/fut_oar"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$FUT_TS"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "未来审批时间 -> BLOCKED" || bad "未来审批时间应 BLOCKED: $ST"
+# 未来审核时间 -> BLOCKED
+D="$EVD4/fut_ev"; mkdir -p "$D"; mk_ev "$D" EV-EXT-01 "SO" "ref" "$NOW_FUT" "$FUT_TS"; sign_rec "$D/EV-EXT-01.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "EV-EXT-01"); [ "$ST" = "BLOCKED" ] && ok "未来审核时间 -> BLOCKED" || bad "未来审核时间应 BLOCKED: $ST"
+# expires_at 格式错误 -> BLOCKED
+D="$EVD4/bad_exp_oar"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "not-a-date" "$NOW_PAST"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "expires_at 格式错误 -> BLOCKED" || bad "expires_at 格式错误应 BLOCKED: $ST"
+# expires_at 早于审批时间 -> BLOCKED
+D="$EVD4/exp_early_oar"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "2025-01-01T00:00:00Z" "$NOW_PAST"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "expires_at 早于审批时间 -> BLOCKED" || bad "expires_at 早于审批时间应 BLOCKED: $ST"
+# expires_at 早于审核时间 -> BLOCKED
+D="$EVD4/exp_early_ev"; mkdir -p "$D"; mk_ev "$D" EV-EXT-01 "SO" "ref" "2025-01-01T00:00:00Z" "$NOW_PAST"; sign_rec "$D/EV-EXT-01.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "EV-EXT-01"); [ "$ST" = "BLOCKED" ] && ok "expires_at 早于审核时间 -> BLOCKED" || bad "expires_at 早于审核时间应 BLOCKED: $ST"
+# 已过期记录 -> BLOCKED（at 过去 + expires 也过去）
+D="$EVD4/expired_now"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "2020-01-01T00:00:00Z" "2021-01-01T00:00:00Z"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "已过期记录 -> BLOCKED" || bad "已过期应 BLOCKED: $ST"
+# 正常有效时间 -> PASS（at 过去 + expires 未来）
+D="$EVD4/valid_time"; mkdir -p "$D"; mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$NOW_PAST"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "PASS" ] && ok "正常有效时间 -> PASS" || bad "正常有效时间应 PASS: $ST"
+
+# ---- 总门禁测试 ----
+# 任一记录 scope 错误（签名仍有效）-> 总门禁 BLOCKED
+D="$EVD4/gate_scope"; mkdir -p "$D"
+for o in OAR-4 OAR-5 OAR-6; do mk_oar "$D" "$o" "OPS" "ref" "$NOW_FUT" "$NOW_PAST" "production-deployment"; sign_rec "$D/$o.json" "$KEYDIR/priv.pem"; done
+for e in EV-EXT-01 EV-EXT-02 EV-EXT-03 EV-EXT-04 EV-EXT-05 EV-EXT-06 EV-EXT-07; do mk_ev "$D" "$e" "SO" "ref" "$NOW_FUT" "$NOW_PAST" "production-deployment"; sign_rec "$D/$e.json" "$KEYDIR/priv.pem"; done
+python3 -c 'import json; p="'$D'/OAR-5.json"; d=json.load(open(p)); d["scope"]="staging"; json.dump(d,open(p,"w"),ensure_ascii=False)'
+sign_rec "$D/OAR-5.json" "$KEYDIR/priv.pem"
+ST=$(pf2_overall "" "$D" "$PUBK"); [ "$ST" = "BLOCKED_AUTHORIZATION" ] && ok "scope 错误(签名仍有效) -> 总门禁 BLOCKED" || bad "scope 错误总门禁应 BLOCKED: $ST"
+# 任一记录时间无效（未来审核，签名仍有效）-> 总门禁 BLOCKED
+D="$EVD4/gate_time"; mkdir -p "$D"
+for o in OAR-4 OAR-5 OAR-6; do mk_oar "$D" "$o" "OPS" "ref" "$NOW_FUT" "$NOW_PAST" "production-deployment"; sign_rec "$D/$o.json" "$KEYDIR/priv.pem"; done
+for e in EV-EXT-01 EV-EXT-02 EV-EXT-03 EV-EXT-04 EV-EXT-05 EV-EXT-06 EV-EXT-07; do mk_ev "$D" "$e" "SO" "ref" "$NOW_FUT" "$NOW_PAST" "production-deployment"; sign_rec "$D/$e.json" "$KEYDIR/priv.pem"; done
+python3 -c 'import json; p="'$D'/EV-EXT-03.json"; d=json.load(open(p)); d["accepted_at"]="2030-01-01T00:00:00Z"; json.dump(d,open(p,"w"),ensure_ascii=False)'
+sign_rec "$D/EV-EXT-03.json" "$KEYDIR/priv.pem"
+ST=$(pf2_overall "" "$D" "$PUBK"); [ "$ST" = "BLOCKED_AUTHORIZATION" ] && ok "时间无效(签名仍有效) -> 总门禁 BLOCKED" || bad "时间无效总门禁应 BLOCKED: $ST"
+# 全部有效（scope+时间+签名）+ 技术状态满足 -> READY
+D="$EVD4/gate_ok"; mkdir -p "$D"
+for o in OAR-4 OAR-5 OAR-6; do mk_oar "$D" "$o" "OPS" "ref" "$NOW_FUT" "$NOW_PAST" "production-deployment"; sign_rec "$D/$o.json" "$KEYDIR/priv.pem"; done
+for e in EV-EXT-01 EV-EXT-02 EV-EXT-03 EV-EXT-04 EV-EXT-05 EV-EXT-06 EV-EXT-07; do mk_ev "$D" "$e" "SO" "ref" "$NOW_FUT" "$NOW_PAST" "production-deployment"; sign_rec "$D/$e.json" "$KEYDIR/priv.pem"; done
+ALL=$(pf2_overall "RLS_STATUS=ENABLED" "BAGE_RO_AUDIT_STATUS=CREATED" "N8N_DEPLOYED_STATUS=VERIFIED" "PROD_RUNNING_STATUS=VERIFIED" "$D" "$PUBK")
+[ "$ALL" = "READY" ] && ok "全部有效 + 技术满足 -> READY" || bad "全部有效应 READY: $ALL"
+rm -rf "$EVD4"
+
 # 测试结束清理临时密钥/记录
 rm -rf "$EVD" "$KEYDIR"
 
