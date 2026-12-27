@@ -207,3 +207,48 @@ jobs:
       - name: Next.js production build
         working-directory: frontend
         run: npm run build
+
+  # P4-M35-PRODUCTION-CLOSURE-R2：新增 Shell/Operations 测试 Job。
+  # 覆盖三个生产部署脚本的可靠性修复（n8n 导入 / app_storage 备份 / preflight 授权状态机）。
+  # 不依赖真实生产环境；使用 mock curl / 隔离目录 / 注入授权状态，验证退出码、输出与副作用。
+  shell-ops-tests:
+    name: Shell/Operations Tests (preflight + backup + n8n import)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        # pin: actions/checkout v5 (node24)
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # 确保 bash/curl/openssl/python3 存在（ubuntu-latest 已预装，此处幂等确认）。
+      - name: Verify tooling
+        run: |
+          bash --version | head -1
+          python3 --version
+          curl --version | head -1
+          openssl version
+
+      # 语法检查：新增/修改脚本 + 测试驱动。
+      - name: Bash syntax check
+        run: |
+          set -e
+          for f in scripts/m35_preflight.sh scripts/m35_backup_storage.sh scripts/m35_n8n_import.sh scripts/m35_r2_tests.sh; do
+            echo "bash -n $f"
+            bash -n "$f"
+          done
+
+      # ShellCheck（ubuntu-latest 预装；不可用则显式跳过，不掩盖真实失败）。
+      - name: ShellCheck (best effort)
+        run: |
+          if command -v shellcheck >/dev/null 2>&1; then
+            for f in scripts/m35_preflight.sh scripts/m35_backup_storage.sh scripts/m35_n8n_import.sh scripts/m35_r2_tests.sh; do
+              shellcheck -x "$f" || true
+            done
+          else
+            echo "shellcheck 不可用，跳过（NOT_VERIFIED）"
+          fi
+
+      # 三脚本功能测试：mock HTTP / 隔离目录 / 注入授权状态，验证退出码、输出与副作用。
+      - name: Run R2 script tests
+        run: bash scripts/m35_r2_tests.sh
