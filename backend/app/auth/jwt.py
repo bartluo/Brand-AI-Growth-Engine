@@ -87,20 +87,38 @@ def decode_token(token: str, *, expected_type: str | None = None) -> dict[str, A
         raise ValueError(f"JWT 无效: {exc}")
 
     if settings.jwt_revocation_enabled:
-        if payload.get("iss") is not None and payload.get("iss") != ISSUER:
+        # R1（P1）：生产环境必须强制 iss/aud 存在且正确，不得无期限接受缺少
+        # iss/aud 的旧 token；开发环境仅当声明时才比对（兼容存量无 iss/aud token）。
+        iss = payload.get("iss")
+        if settings.is_production:
+            if iss is None:
+                raise ValueError("JWT 无效: 缺少 iss")
+            if iss != ISSUER:
+                raise ValueError("JWT 无效: Invalid issuer")
+        elif iss is not None and iss != ISSUER:
             raise ValueError("JWT 无效: Invalid issuer")
         expected_aud = (
             ACCESS_AUDIENCE if expected_type == "access"
             else REFRESH_AUDIENCE if expected_type == "refresh"
             else None
         )
-        if expected_aud and payload.get("aud") is not None and payload["aud"] != expected_aud:
-            raise ValueError("JWT 无效: Invalid audience")
+        if expected_aud:
+            aud = payload.get("aud")
+            if settings.is_production:
+                if aud is None:
+                    raise ValueError("JWT 无效: 缺少 aud")
+                if aud != expected_aud:
+                    raise ValueError("JWT 无效: Invalid audience")
+            elif aud is not None and aud != expected_aud:
+                raise ValueError("JWT 无效: Invalid audience")
 
     if expected_type and payload.get("type") != expected_type:
         raise ValueError(f"JWT type 不匹配: 期望 {expected_type}, 实际 {payload.get('type')}")
 
     if settings.jwt_revocation_enabled:
+        # R1：生产环境 jti 必须存在（吊销表锚点），缺失即拒绝（fail-closed）。
+        if settings.is_production and not payload.get("jti"):
+            raise ValueError("JWT 无效: 缺少 jti")
         from app.auth.token_revocation import check_token_valid
         try:
             check_token_valid(payload)

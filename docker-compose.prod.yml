@@ -28,16 +28,19 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?必须设置数据库密码}
       POSTGRES_DB: ${POSTGRES_DB:-bage}
       RETENTION_DAYS: "30"
+      # P4-M35-R1：备份加密密钥由外部 Secret 管理（绝不写入仓库/镜像），
+      # 生产缺失时 pg_backup 拒绝备份，不得明文降级。
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:?生产备份必须提供 BACKUP_ENCRYPTION_KEY（外部 Secret）}
+      APP_ENV: production
     volumes:
       - backup_data:/backups
-    # 每天 03:00 UTC 备份一次（P4-M35：备份文件在 /backups 卷，容器外持久化，非容器内）
-    command: >
-      bash -c "
-        apt-get update -qq && apt-get install -y -qq cron > /dev/null &&
-        echo '0 3 * * * root /bin/bash -c \"PGPASSWORD=\$\$POSTGRES_PASSWORD pg_dump -h \$\$POSTGRES_HOST -U \$\$POSTGRES_USER -d \$\$POSTGRES_DB --no-owner --no-privileges --clean --if-exists | gzip > /backups/\$\$(date -u +%Y%m%d_%H%M%S)_\$\$POSTGRES_DB.sql.gz && find /backups -name \\\"*.sql.gz\\\" -mtime +RETENTION_DAYS -delete\" > /var/log/pg_backup.log 2>&1' > /etc/cron.d/pg_backup &&
-        chmod 0644 /etc/cron.d/pg_backup &&
-        cron && tail -f /var/log/pg_backup.log
-      "
+      # P4-M35-R1：加密备份入口脚本（挂载只读；脚本内部用运行时 environment: 变量，
+      # cron 作业 source /etc/cron.env 获取 POSTGRES_* 与 BACKUP_ENCRYPTION_KEY）
+      - ./deployment/pg_backup_entrypoint.sh:/pg_backup_entrypoint.sh:ro
+    # 每天 03:00 UTC 备份一次（P4-M35-R1：生产强制 AES-256-CBC 加密后落盘，
+    # 管道 set -o pipefail 使 pg_dump 失败不被 gzip/openssl 成功掩盖）。
+    # 容器启动即执行一次加密备份验证密钥/管道；失败保持 fail-closed 不落明文。
+    command: ["bash", "/pg_backup_entrypoint.sh"]
 
   redis:
     image: redis:7-alpine
@@ -64,14 +67,14 @@ services:
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
-      REDIS_URL: ${REDIS_URL}
+      REDIS_URL: ${REDIS_URL:?必须设置带密码的 REDIS_URL（redis://:密码@host:port）}
       # 阶段 16.1 安全基线 + P4-M35：显式声明（缺一即启动失败，fail-closed）
       APP_ENV: production
       RBAC_STRICT: "true"
       REQUIRE_API_KEY: "true"
       ENV_API_KEY_FULL_ACCESS: "false"
       JWT_REVOCATION_ENABLED: "true"
-      SYSTEM_IDENTITY_PRIVATE_KEY: ${SYSTEM_IDENTITY_PRIVATE_KEY}
+      SYSTEM_IDENTITY_PRIVATE_KEY: ${SYSTEM_IDENTITY_PRIVATE_KEY:?签发端必须设置 SYSTEM_IDENTITY_PRIVATE_KEY}
       N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET}
       N8N_API_URL: ${N8N_API_URL}
       N8N_API_KEY: ${N8N_API_KEY}
@@ -99,12 +102,14 @@ services:
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
-      REDIS_URL: ${REDIS_URL}
+      REDIS_URL: ${REDIS_URL:?必须设置带密码的 REDIS_URL（redis://:密码@host:port）}
       APP_ENV: production
       RBAC_STRICT: "true"
       REQUIRE_API_KEY: "true"
       JWT_REVOCATION_ENABLED: "true"
-      SYSTEM_IDENTITY_PRIVATE_KEY: ${SYSTEM_IDENTITY_PRIVATE_KEY}
+      # P4-M35-R1：Worker 不持签发私钥（私钥隔离）——只使用数据库公钥独立验签。
+      # 私钥仅注入 backend（签发端）；Worker 缺失私钥不校验签发能力，拒绝入队/执行由
+      # fail-closed 路径承担（_verify_system_credential 生产环境禁止回退旧信任链）。
       N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET}
       ARQ_MAX_JOBS: ${ARQ_MAX_JOBS:-16}
     depends_on:

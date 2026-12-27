@@ -221,18 +221,27 @@ def _attach_system_credential(
     correlation_id: str = "",
     request_id: str = "",
 ) -> None:
-    """为 system 源任务签发系统身份凭证并附加到队列参数（best-effort）。
+    """为 system 源任务签发系统身份凭证并附加到队列参数（fail-closed）。
 
-    仅当存在 active 且未撤销的 SystemIdentity 记录 + 私钥已配置时签发；
-    否则跳过（不抛异常，保持现有 ARQ HMAC 信任链兼容）。签发失败也仅告警，
-    由 Worker 侧对存在凭证的任务强制验证（fail-closed），凭证缺失任务按现有链执行。
+    P4-M35-R1：生产环境（APP_ENV=production）下，系统任务必须具有有效独立
+    SystemCredential——
+      - 缺少 subject/operations、身份记录不存在、签发失败、私钥缺失、品牌越权，
+        一律抛异常拒绝入队（不得回退 ARQ HMAC 信任链）；
+      - 非生产环境（开发/测试）若显式需要兼容旧任务，仅当配置齐全时签发；
+        配置不齐时保持现有 ARQ HMAC 信任链（不影响生产路径）。
+    签发的完整凭证仅附加到队列参数，不记录任何私钥材料。
     """
     subject = system_subject or settings.system_identity_subject
     operations = system_operations or settings.system_identity_operation_list
     if not subject or not operations:
+        if settings.is_production:
+            raise PermissionError(
+                f"[{task_type or 'system'}] 生产环境系统任务缺少 "
+                "SYSTEM_IDENTITY_SUBJECT/OPERATIONS，拒绝入队（禁止回退旧信任链）"
+            )
         logger.warning(
             "[system-credential] 系统任务缺少 subject/operations（SYSTEM_IDENTITY_SUBJECT/"
-            "SYSTEM_IDENTITY_OPERATIONS），跳过系统身份签发，回退现有信任链"
+            "SYSTEM_IDENTITY_OPERATIONS），跳过系统身份签发，回退现有信任链（仅开发/测试）"
         )
         return
     try:
@@ -247,9 +256,25 @@ def _attach_system_credential(
             correlation_id=correlation_id,
             request_id=request_id,
         )
-    except (SystemIdentityError, Exception) as exc:  # noqa: BLE001
+    except SystemIdentityError as exc:
+        if settings.is_production:
+            raise PermissionError(
+                f"[{task_type or 'system'}] 生产环境系统任务凭证签发失败"
+                f"（{exc}），拒绝入队（禁止回退旧信任链）"
+            ) from exc
         logger.warning(
-            "[system-credential] 系统任务凭证签发失败（%s），回退现有信任链: %s",
+            "[system-credential] 系统任务凭证签发失败（%s），回退现有信任链（仅开发/测试）: %s",
+            subject, exc,
+        )
+        return
+    except Exception as exc:  # noqa: BLE001
+        if settings.is_production:
+            raise PermissionError(
+                f"[{task_type or 'system'}] 生产环境系统任务凭证签发异常"
+                f"（{exc}），拒绝入队（禁止回退旧信任链）"
+            ) from exc
+        logger.warning(
+            "[system-credential] 系统任务凭证签发异常（%s），回退现有信任链（仅开发/测试）: %s",
             subject, exc,
         )
         return
@@ -1030,13 +1055,22 @@ def _verify_entity_and_authorize(entity_brand_id: uuid.UUID, expected_brand_id: 
 
 def _verify_system_credential(expected_brand_id: uuid.UUID, entity_label: str,
                               cred: SystemCredential | None) -> int:
-    """系统任务身份验证链（P4-M35）：验签 → nonce 单次消费 → 原子领取 fencing。
+    """系统任务身份验证链（P4-M35-R1，fail-closed）。
 
-    - 凭证存在：完整验证（fail-closed），任一环节失败抛 SystemIdentityError；
-    - 凭证缺失：回退现有 ARQ HMAC 信任链（M17/M25/M26/M34 兼容），仅校验 brand_id。
-    返回领取后的 fencing_version（无凭证返回 0）。
+    - 凭证存在：完整验证（验签 → 主体状态 → scope → nonce → 原子领取 fencing），
+      任一环节失败抛 SystemIdentityError；
+    - 凭证缺失：
+        * 生产环境（APP_ENV=production）：**拒绝执行**，不得回退 ARQ HMAC 信任链；
+        * 非生产环境（开发/测试）：仅当显式兼容旧任务时按现有 ARQ HMAC 信任链
+          （M17/M25/M26/M34）执行，仅校验 brand_id。
+    返回领取后的 fencing_version（无凭证且非生产返回 0）。
     """
     if cred is None:
+        if settings.is_production:
+            raise PermissionError(
+                f"[{entity_label}] 生产环境系统任务缺少系统身份凭证，"
+                "拒绝执行（禁止回退 ARQ HMAC 信任链）"
+            )
         # 兼容路径：旧系统任务（无独立凭证）依赖 ARQ HMAC 签名 + brand_id 归属校验
         return 0
     try:

@@ -5,6 +5,7 @@ import base64
 import binascii
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -182,6 +183,24 @@ class Settings(BaseSettings):
         """解析系统任务默认操作 scope（逗号分隔 → 列表，空返回空列表）。"""
         return [o.strip() for o in self.system_identity_operations.split(",") if o.strip()]
 
+    def _extract_redis_password(self) -> str | None:
+        """从 redis_url 提取密码（无密码返回 ''；URL 解析失败返回 None）。
+
+        支持 redis://:password@host:port/db 与 rediss:// 形式。
+        """
+        try:
+            parsed = urlparse(self.redis_url)
+            if parsed.username is not None:
+                return parsed.password or ""
+            # redis://:pass@host 形式：username 为 None 时从 netloc 提取密码
+            if parsed.netloc.startswith(":"):
+                rest = parsed.netloc[1:]
+                pw = rest.split("@", 1)[0]
+                return pw if pw else ""
+            return ""
+        except (ValueError, AttributeError):
+            return None
+
     def validate_production(self) -> list[str]:
         """生产环境启动前校验，返回错误列表（空列表 = 通过）。
 
@@ -210,6 +229,13 @@ class Settings(BaseSettings):
             errors.append("生产环境必须设置非空 POSTGRES_PASSWORD")
         elif pw.lower() in _WEAK_DB_PASSWORDS:
             errors.append("生产环境 POSTGRES_PASSWORD 不能使用已知开发默认值或弱占位符")
+        # R1（P1）：Redis 密码必须强制配置——生产 redis_url 必须携带非空、非弱密码。
+        # 缺失或默认值一律拒绝启动，防止生产 Redis 无鉴权或弱鉴权。
+        redis_pw = self._extract_redis_password()
+        if redis_pw is None or redis_pw == "":
+            errors.append("生产环境必须设置带密码的 REDIS_URL（redis://:密码@host:port，禁止无鉴权）")
+        elif redis_pw.lower() in _WEAK_DB_PASSWORDS:
+            errors.append("生产环境 REDIS_URL 密码不能使用已知开发默认值或弱占位符")
         # 必须：REQUIRE_API_KEY=true
         if not self.require_api_key:
             errors.append("生产环境必须 REQUIRE_API_KEY=true")

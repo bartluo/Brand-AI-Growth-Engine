@@ -201,6 +201,25 @@ def issue_credential(
             requested_ops = set(operation_scope or [])
             if not requested_ops or not requested_ops.issubset(set(db_ops)):
                 raise SystemIdentityError("请求操作不在身份授权范围内，拒绝签发")
+            # R1-02：expected_entity_brand_id 必须属于身份允许的 brand_scope（若指定）。
+            # brand_scope 权威来自身份记录，不信任调用方；调用方不得越过身份品牌范围。
+            if expected_entity_brand_id is not None:
+                scope_brand_ids = {
+                    uuid.UUID(str(b)) for b in db_brand_scope
+                }
+                if not scope_brand_ids:
+                    raise SystemIdentityError(
+                        f"系统身份 {subject} 无品牌范围授权，拒绝签发该品牌任务"
+                    )
+                if expected_entity_brand_id not in scope_brand_ids:
+                    raise SystemIdentityError(
+                        f"系统身份 {subject} 无权访问品牌 {expected_entity_brand_id}，拒绝签发"
+                    )
+            # R1-02：organization_scope 不得由调用方任意扩大——权威组织范围来自身份记录，
+            # 仅允许调用方声明为身份范围的子集（当前身份仅支持受限品牌集，组织范围恒为空）。
+            requested_org_scope = set(organization_scope or [])
+            if requested_org_scope and not requested_org_scope.issubset(set(_db_org_scope)):
+                raise SystemIdentityError("请求组织范围超出身份授权范围，拒绝签发")
     else:
         raise SystemIdentityError("缺少系统身份 subject，拒绝签发")
 
@@ -325,6 +344,18 @@ def verify_credential(cred: SystemCredential | None) -> SystemCredential:
     if not cred.operation_scope:
         raise SystemIdentityError("系统任务凭证无操作权限，拒绝执行")
 
+    # R1-02：凭证声明的 expected_entity_brand_id 必须属于凭证 brand_scope，
+    # 且 brand_scope 必须非空（默认拒绝，不信任空范围放行）。调用方无法在
+    # 签发时越过身份记录 scope（issue_credential 已校验），此处复核防凭证伪造/篡改。
+    if not cred.brand_scope:
+        raise SystemIdentityError("系统任务凭证无品牌范围授权，拒绝执行")
+    if cred.expected_entity_brand_id is not None:
+        scope_brand_ids = {uuid.UUID(str(b)) for b in cred.brand_scope}
+        if cred.expected_entity_brand_id not in scope_brand_ids:
+            raise SystemIdentityError(
+                f"系统任务凭证品牌 {cred.expected_entity_brand_id} 不在品牌范围内，拒绝执行"
+            )
+
     # 主体状态复核（数据库权威）
     with SessionLocal() as db:
         identity = db.query(SystemIdentity).filter(
@@ -345,10 +376,15 @@ def verify_credential(cred: SystemCredential | None) -> SystemCredential:
 def consume_nonce(cred: SystemCredential, *, redis_client=None) -> None:
     """nonce 单次消费（跨 Worker 实例防重放，fail-closed）。
 
-    - Redis SETNX（fast path）：同一 jti 凭证只允许一个执行者抢占；失败即已被消费。
-    - DB 兜底：签发时已写入 PENDING 初始记录（nonce_hash 锚点），此处仅检查
-      终态不可重放；Redis 不可用时依赖 claim_task 的原子领取 + 租约保证单次执行。
-    Redis 与 DB 均不可用时 fail-closed（由调用方异常传播拒绝执行）。
+    原子性来源（任一可用即保证单次执行，不做非原子降级）：
+      1. Redis SETNX（fast path）：同一 jti 凭证只允许一个执行者抢占；失败即已被消费。
+      2. 数据库原子领取（claim_task 的 with_for_update + 状态机）：Redis 不可用时，
+         由 claim_task 提供等价的原子消费保障——同一凭证只有一个 Worker 能成功
+         领取并递增 fencing_version，其余 Worker 被"租约有效/已领取"拒绝。
+    若 Redis 与数据库均不可用，claim_task 会抛异常（fail-closed 拒绝执行）。
+
+    注意：不在此处做"仅查终态"的非原子检查——那不能证明活跃任务不会重复消费。
+    nonce 单次执行的硬保证由 claim_task 的数据库行锁原子领取承担。
     """
     nonce_hash = hashlib.sha256(f"{cred.jti}:{cred.nonce}".encode()).hexdigest()
     if redis_client is not None:
@@ -359,14 +395,11 @@ def consume_nonce(cred: SystemCredential, *, redis_client=None) -> None:
         except SystemIdentityError:
             raise
         except Exception:
-            pass  # noqa: S110 - Redis 失败回退 DB，不中断（fail-open）
-    # Redis 不可用：DB 终态检查（防已完结任务重放）
-    with SessionLocal() as db:
-        record = db.query(SystemTaskExecution).filter(
-            SystemTaskExecution.jti == cred.jti
-        ).first()
-        if record is not None and record.state in TERMINAL_STATES:
-            raise SystemIdentityError("系统任务已结束，拒绝重放执行")
+            # Redis 不可用：不降级放行，交由 claim_task 的数据库原子领取保障单次执行。
+            # 若数据库同样不可用，claim_task 抛异常（fail-closed 拒绝）。
+            return
+    # 无 Redis：交给 claim_task 的数据库原子领取（with_for_update）保证单次执行。
+    return
 
 
 def _record_execution(db, cred: SystemCredential, *, state: str = "PENDING") -> SystemTaskExecution:
