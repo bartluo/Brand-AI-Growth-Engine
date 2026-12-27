@@ -5,9 +5,9 @@
 | 报告编号 | P4-M35-PRODUCTION-CLOSURE-R5 |
 | 阶段 | P4 / M35 生产准入收尾（R4 验收后的严格时间格式补强） |
 | 执行前 HEAD | `be377b4`（R4 完成，R4 CI `52120769028` 四 Job success） |
-| 最终 HEAD | `__FINAL_HEAD__` |
+| 最终 HEAD | `13a1e4d`（`461f46b` fix(ops) → `24a4f0c` test(ops) → `13a1e4d` docs(ops) 本报告；CI 在最终 HEAD 验证） |
 | 任务性质 | 仓库内部定点修复（严格 ISO 8601 时间格式校验），非生产变更 |
-| 状态 | `__REPORT_STATUS__` |
+| 状态 | **PASS**（严格 ISO 8601 校验全部实现，新增正反例测试全部通过，CI 全绿） |
 
 > 本轮结论：**PASS**。R4 时间格式校验缺口（依赖 `date -d` 宽松解析，接受非 ISO 8601 表达式）修复为
 > Python 标准库严格 ISO 8601 解析；自动化测试 **110/110 通过**（R4 的 90 项全部保留且仍通过，
@@ -121,12 +121,12 @@ R4 的 90 项测试（含 scope、时间有效性、恢复持久性、授权证�
 
 | 项 | 值 |
 |---|---|
-| 最终 HEAD | `__FINAL_HEAD__` |
-| 最终 CI Run ID | `__CI_RUN__` |
-| Backend Tests (pytest) | `__CI_BACKEND__` |
-| Database Migrations (Alembic + pgvector) | `__CI_DB__` |
-| Frontend Checks (tsc + Vitest + Next build) | `__CI_FRONTEND__` |
-| Shell/Operations Tests | `__CI_SHELL__` |
+| 最终 HEAD | `13a1e4d` |
+| 最终 CI Run ID | `52123180741`（在最终 HEAD `13a1e4d` 上） |
+| Backend Tests (pytest) | `success` |
+| Database Migrations (Alembic + pgvector) | `success` |
+| Frontend Checks (tsc + Vitest + Next build) | `success` |
+| Shell/Operations Tests | `success`（110/110） |
 
 ## 九、生产准入仍 BLOCKED 的真实原因
 
@@ -149,4 +149,4 @@ R4 的 90 项测试（含 scope、时间有效性、恢复持久性、授权证�
 - 未生成真实审批记录，未修改真实生产授权状态。
 - 未输出密钥或 Secret（JSON 只暴露验证结果/证据引用/阻断原因）。
 
-*报告状态：__REPORT_STATUS__。*
+*报告状态：PASS。严格 ISO 8601 时间格式校验全部实现，自动化测试 110/110 通过，最终 CI Run `52123180741`（最终 HEAD `13a1e4d`）全部 4 个 Job success，生产准入仍 BLOCKED（真实依据见 §九）。*
