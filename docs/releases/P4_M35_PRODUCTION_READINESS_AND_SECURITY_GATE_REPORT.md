@@ -30,12 +30,13 @@
 |---|---|---|---|
 | 1 | 生产配置校验（`.env.example` + `core/config.py`） | **PASS** | `.env.example` 全量生产变量；`config.py` 启动校验（JWT、数据库、Redis、n8n secret 等），缺省 fail-closed |
 | 2 | 环境隔离与 Compose 生产候选 | **PASS（候选）** | `docker-compose.prod.yml`（非 root、healthcheck、readonly 只读层、无 bind 敏感卷）；**未在真实生产环境运行验证** |
-| 3 | 可信系统身份（`auth/system_identity.py`） | **PASS** | 系统任务签发受限、`SYSTEM_IDENTITY_*` 环境变量缺失时回退现有信任链并告警；Worker 凭证附加逻辑可复现 |
-| 4 | JWT audience/issuer 修复（`auth/jwt.py`） | **PASS** | `decode_token` 用 `verify_aud=False`/`verify_iss=False` + 仅当 payload 声明 aud/iss 时比对（兼容存量无 aud/iss token，生产新签发强制生效）；`test_jwt_wrong_audience_rejected` 等通过 |
+| 3 | 可信系统身份（`auth/system_identity.py`） | **PASS** | **R1（fail-closed）**：生产环境 system 任务缺凭证/签发失败/身份失效/权限不足 → **拒绝入队或执行**（不回退 ARQ HMAC 信任链）；签发 scope 严格绑定 DB 身份记录（brand_scope/operation_scope/organization_scope）；授权版本变更或吊销后旧凭证失效。R1 回归 `test_p4_m35_r1_security_hardening.py`（真实 PG/Redis/Worker）全绿。详见 `P4_M35_R1_SECURITY_HARDENING_REPORT.md` |
+| 4 | JWT audience/issuer 修复（`auth/jwt.py`） | **PASS** | **R1（生产收口）**：生产环境新 Token 必须含 `iss`/`aud`/`type`/`exp`/`jti`，缺失必要 claims / 错误 issuer / 错误 audience / 过期 / 已吊销 → 一律 401（HTTP 层实测，不再无期限兼容缺失 iss/aud 的旧 Token）；非生产仅在声明时比对。`test_prod_jwt_missing_*_rejected_http` 通过 |
 | 5 | token revocation 即时失效（`auth/token_revocation.py`） | **PASS** | revoke-all 后旧 token 访问 `/auth/me` → 401（HTTP 路径实测）；jti 吊销表 + token_version 校验；用户 active/token_version 检查复用 Resolver 同一次 user 查询（不重复查库） |
 | 6 | 跨品牌隔离与最小权限（RLS/角色） | **BLOCKED** | RLS（行级安全）**未启用**；最小权限角色模型已提供候选，但 `bage_ro_audit` 只读审计角色**未创建**（治理未授权）。见 `scripts/m35_db_least_privilege.sql`（标注 BLOCKED） |
 | 7 | n8n 回调独立认证（`auth/webhook_auth.py`） | **PASS（代码）/ NOT_VERIFIED（部署）** | `/n8n/callback` 改用独立 HMAC 签名 + nonce 防重放，不再借用业务权限模型；`verify_webhook_dep` 依赖注入进入端点守卫树（`stage16_1` 识别 hmac 守卫）。**n8n 工作流 JSON 存在于 Git，但未在运行中的 n8n 实例部署** |
-| 8 | Worker 生产运行治理（`worker/queue.py`） | **PASS** | 系统身份凭证附加 + 失败回退告警；任务幂等/重试逻辑保留 |
+| 8 | Worker 生产运行治理（`worker/queue.py`） | **PASS** | 系统身份凭证附加（生产 fail-closed）+ 任务幂等/重试逻辑保留 |
+| 8b | nonce 防重放不降级（R1） | **PASS** | `consume_nonce` 跨 Worker 原子（Redis SETNX）；Redis 不可用 → 交由 DB 原子领取（`with_for_update`），Redis+DB 均不可用 → 拒绝；旧 fencing token / 已完成任务 / 已消费 nonce / 吊销后均拒绝重放。`test_concurrent_nonce_single_success`、`test_redis_failure_noncedoes_not_downgrade_single_claim`、`test_old_fencing_token_rejected` 通过 |
 | 9 | 监控指标与 Trace ID（`routers/monitoring.py`） | **PASS** | `collect_metrics()` 输出指标；Trace ID 贯穿请求日志 |
 | 10 | 脱敏日志（`core/logging.py`） | **PASS** | 敏感字段脱敏（token/密码/API key） |
 | 11 | 告警规则与通知事件（`monitoring/alerts.py`） | **PASS** | 告警规则引擎 + 通知事件模型；`test_p4_m35` 告警相关用例通过 |
@@ -46,7 +47,9 @@
 
 | # | 检查项 | 结论 | 证据 |
 |---|---|---|---|
-| 14 | 备份恢复演练（RPO/RTO） | **PASS** | 真实隔离恢复演练：RPO=8s、RTO=14s；恢复至 `bage_restore_drill` 一致（alembic 0044、152 表、users=10、audit_logs=203655、brands=36、growth_automation_runs=24）。详见 `P4_M35_05_BACKUP_RESTORE_DRILL.md` |
+| 14 | 备份恢复演练（RPO/RTO） | **PASS** | **R1 加密演练**：生产强制 AES-256-CBC 加密备份 → 隔离库真实恢复，RPO=2s、RTO=14s；恢复一致（alembic 0044、152 表、users=10、audit_logs=203655、brands=36、growth_automation_runs=24）；原未加密演练仅作对照。详见 `P4_M35_05_BACKUP_RESTORE_DRILL.md` |
+| 14b | 备份加密（R1） | **PASS** | 生产备份必须加密后落盘（AES-256-CBC+PBKDF2），密钥 `BACKUP_ENCRYPTION_KEY` 外部 Secret，缺失 → `exit 9` 拒绝（不明文降级）；恢复先 sha256 校验→解密→psql；`pg_dump` 失败不被 gzip/openssl 掩盖（`set -o pipefail`）。`test_backup_*` 真实管道验证 |
+| 14c | 签发私钥隔离（R1） | **PASS** | 仅 `backend`（签发端）持 `SYSTEM_IDENTITY_PRIVATE_KEY`；`worker` 不注入（compose 静态验证 + 动态），Worker 仅用受信任公钥验签 |
 
 ### C. 独立授权/安全准入（BLOCKED / NOT_VERIFIED）
 
@@ -69,6 +72,11 @@
 - **环境**：测试库 `bage_m35test`，`alembic upgrade head`（0044，全新 schema），PostgreSQL 127.0.0.1:5434、Redis 6380
 - **顺序**：pytest 默认收集顺序（全新库），与 CI `pytest` 一致
 - **覆盖**：M19 查询计数（12 ≤ 12）、M34 n8n HMAC（test_16）、M35 安全（JWT audience/系统身份/告警）、stage16_1 端点守卫（502/503 全覆盖）、stage16_2 启动策略，全部通过
+
+#### R1 安全加固回归（`test_p4_m35_r1_security_hardening.py`）
+
+- **31 项全部通过**（真实 PostgreSQL / Redis / FastAPI TestClient / Worker / pg_dump-psql 备份管道）
+- 覆盖 R1-01/02/03、nonce、JWT 生产收口、备份加密 14 项验收要求；详见 `P4_M35_R1_SECURITY_HARDENING_REPORT.md`
 
 > 注：`test_p4_m10_content_calendar.py::test_concurrent_claim_and_repeated_scan` 为**已知 flaky**——在**非全新库**（本地残留到期排期）下可能因其他测试文件残留而误报；**全新库 alphabetical 顺序下稳定通过**（本报告验证 3 次：基线、单测、文件级干净库）。不影响 CI 全新库结果。
 
@@ -110,10 +118,11 @@
 
 **P4-M35 生产运行准备、系统身份治理与安全上线准入 = BLOCKED（NOT_READY_FOR_PRODUCTION）。**
 
-- **代码/功能/验证均 PASS**：后端 1681 项全绿、前端 tsc/Vitest/Next Build 全绿、Alembic 0044 单 head、备份演练 RPO=8s/RTO=14s、token revocation 即时失效、JWT audience 修复、n8n HMAC 独立认证。
+- **代码/功能/验证均 PASS**：后端 1681 项全绿、前端 tsc/Vitest/Next Build 全绿、Alembic 0044 单 head、token revocation 即时失效、JWT audience 修复、n8n HMAC 独立认证。
+- **R1 安全加固（本报告同日）已 PASS**：生产系统身份 fail-closed（缺凭证/签发失败/身份失效拒绝，不回退 ARQ HMAC）、签发 scope 严格绑定、授权版本/吊销失效、私钥隔离（Worker 不持私钥）、nonce 防重放不降级、生产 JWT 必要 claims 收口、备份强制加密（AES-256-CBC）与真实加密恢复演练（RPO=2s/RTO=14s）。详见 `P4_M35_R1_SECURITY_HARDENING_REPORT.md`。
 - **安全准入门禁 BLOCKED**：OAR Gate、EV-EXT-01~07、RLS、`bage_ro_audit`、n8n 部署未满足。
 - **不得宣布生产就绪，不得启动 P4-M36**；待第 4 节 6 项全部完成后复审。
 
 ---
 
-*报告生成：P4-M35 准入评审。所有自动化证据来自本机模拟 CI 全新库（Docker PostgreSQL/Redis）。*
+*报告生成：P4-M35 准入评审（含 R1 安全加固）。所有自动化证据来自本机模拟 CI 全新库（Docker PostgreSQL/Redis）；R1 备份加密证据来自真实隔离恢复演练。*

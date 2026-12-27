@@ -43,6 +43,21 @@ python -c "from app.core.config import settings; errs=settings.validate_producti
 `SYSTEM_IDENTITY_OPERATIONS`、`N8N_WEBHOOK_SECRET`、`JWT_REVOCATION_ENABLED=true`、
 `SECRET_KEY`、Redis 密码等。
 
+### 4.1 R1 生产安全加固校验（fail-closed）
+
+| 检查项 | 要求 | 违反后果 |
+|---|---|---|
+| Redis 密码 | `redis://:<强密码>@...`（无密码/弱密码拒绝） | 启动拒绝 |
+| PostgreSQL 密码 | 非弱密码（非 `bage_dev_password` 等默认值） | 启动拒绝 |
+| 签发私钥位置 | 仅 `backend` 持有 `SYSTEM_IDENTITY_PRIVATE_KEY`；`worker` **不注入**该变量 | worker 启动仍可，但 system 任务执行将拒绝（无公钥验签路径降级） |
+| Worker 验签公钥 | Worker 仅用受信任公钥（按 key_id 从 `system_identity_keys`）验签 | 无 |
+| 生产 JWT | 新 Token 必含 `iss`/`aud`/`type`/`exp`/`jti`；缺失必要 claims 拒绝 | 401 |
+| 备份加密 | `BACKUP_ENCRYPTION_KEY` 外部 Secret；生产缺失则 `exit 9` 拒绝备份/恢复 | 拒绝（不明文降级） |
+
+> R1 约束：**禁止** Worker 持有签发私钥（私钥隔离 R1-03）；系统身份任务在
+> 生产环境缺少凭证/签发失败/身份失效时**拒绝执行**，不回退 ARQ HMAC 信任链
+> （R1-01 fail-closed）。
+
 ## 5. 启动
 
 ```bash
