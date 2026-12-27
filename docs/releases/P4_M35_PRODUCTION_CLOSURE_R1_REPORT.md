@@ -5,7 +5,7 @@
 | 报告编号 | P4-M35-PRODUCTION-CLOSURE-R1 |
 | 阶段 | P4 / M35 生产准入收尾 |
 | 执行前 HEAD | `fd07cf5`（P4-M35-R1 已关闭，M07-M34 已关闭，M36 未启动，生产准入 BLOCKED） |
-| 最终 HEAD | `432381a`（功能提交：`62f2a78` feat(ops) 部署准备 / `6ad9817` feat(ops) 环境模板 / `251d84a` docs(ops) 文档与报告；后接 `5388937`/`432381a` 报告 HEAD 记录；CI 在此验证） |
+| 最终 HEAD | `46a3712`（功能提交：`62f2a78` feat(ops) 部署准备 / `6ad9817` feat(ops) 环境模板 / `251d84a` docs(ops) 文档与报告；后接报告 HEAD/CI 记录元数据提交；CI 在此验证） |
 | 任务性质 | 仓库内部工程准备（非业务开发、非生产变更） |
 | 状态 | **PASS_WITH_LIMITATIONS**（工程准备完成；生产准入仍 BLOCKED，真实生产部署/运行 NOT_VERIFIED） |
 
@@ -155,15 +155,15 @@
 
 ## 六、CI Run ID 与三个 Job 结果
 
-CI 在 `432381a` 上触发，**Run ID：`52084045713`，结论 success（全部通过）**：
+CI 在最终 HEAD `46a3712` 上触发，**Run ID：`52085342091`，结论 success（全部通过）**：
 
 | Job | 结果 | 耗时 |
 |---|---|---|
-| Backend Tests (pytest) | ✅ success | 8m20s |
-| Database Migrations (Alembic + pgvector) | ✅ success | 1m4s |
-| Frontend Checks (tsc + Vitest + Next build) | ✅ success | 1m6s |
+| Backend Tests (pytest) | ✅ success | 9m16s |
+| Database Migrations (Alembic + pgvector) | ✅ success | 57s |
+| Frontend Checks (tsc + Vitest + Next build) | ✅ success | 1m0s |
 
-> 三个 Job 全部 success。报告 HEAD 记录（`5388937`/`432381a`）为元数据提交，不改动功能与测试。
+> 三个 Job 全部 success（功能提交 `432381a` 的 Run `52084045713` 亦 success）。报告 HEAD/CI 记录为元数据提交，不改动功能与测试。
 
 ---
 
