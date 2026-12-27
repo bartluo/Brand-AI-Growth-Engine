@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import redis
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy import text
 
 from app.adapters.health import check_provider_health
@@ -19,7 +19,7 @@ def health() -> dict:
 
 
 @router.get("/ready")
-def ready() -> dict:
+def ready(response: Response) -> dict:
     checks: dict[str, str] = {}
     try:
         with engine.connect() as conn:
@@ -36,6 +36,9 @@ def ready() -> dict:
         checks["redis"] = f"error: {exc.__class__.__name__}"
 
     overall = "ok" if all(v == "ok" for v in checks.values()) else "degraded"
+    # P4-M35：degraded 必须返回 503，容器/负载均衡 healthcheck 才会真正失败
+    if overall != "ok":
+        response.status_code = 503
     return {"status": overall, "checks": checks}
 
 

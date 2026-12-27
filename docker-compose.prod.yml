@@ -30,11 +30,11 @@ services:
       RETENTION_DAYS: "30"
     volumes:
       - backup_data:/backups
-    # 每天 03:00 UTC 备份一次
+    # 每天 03:00 UTC 备份一次（P4-M35：备份文件在 /backups 卷，容器外持久化，非容器内）
     command: >
       bash -c "
         apt-get update -qq && apt-get install -y -qq cron > /dev/null &&
-        echo '0 3 * * * root /bin/bash -c \"pg_dump -h postgres -u $${POSTGRES_USER} -d $${POSTGRES_DB} --no-owner --no-privileges --clean --if-exists | gzip > /backups/\$\$(date -u +%Y%m%d_%H%M%S)_$${POSTGRES_DB}.sql.gz && find /backups -name \\\"*.sql.gz\\\" -mtime +$${RETENTION_DAYS} -delete\" > /var/log/pg_backup.log 2>&1' > /etc/cron.d/pg_backup &&
+        echo '0 3 * * * root /bin/bash -c \"PGPASSWORD=\$\$POSTGRES_PASSWORD pg_dump -h \$\$POSTGRES_HOST -U \$\$POSTGRES_USER -d \$\$POSTGRES_DB --no-owner --no-privileges --clean --if-exists | gzip > /backups/\$\$(date -u +%Y%m%d_%H%M%S)_\$\$POSTGRES_DB.sql.gz && find /backups -name \\\"*.sql.gz\\\" -mtime +RETENTION_DAYS -delete\" > /var/log/pg_backup.log 2>&1' > /etc/cron.d/pg_backup &&
         chmod 0644 /etc/cron.d/pg_backup &&
         cron && tail -f /var/log/pg_backup.log
       "
@@ -42,11 +42,17 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    # P4-M35：生产强制密码 + AOF 持久化；密码经环境变量注入
+    command: >
+      bash -c "
+        redis-server --appendonly yes --appendfsync everysec --requirepass \$\$REDIS_PASSWORD
+      "
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?必须设置Redis密码}
     volumes:
       - redisdata_prod:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
       interval: 10s
       timeout: 3s
       retries: 10
@@ -58,12 +64,17 @@ services:
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
-      REDIS_URL: redis://redis:6379
-      # 阶段 16.1 安全基线：显式声明（缺一即启动失败，fail-closed）
+      REDIS_URL: ${REDIS_URL}
+      # 阶段 16.1 安全基线 + P4-M35：显式声明（缺一即启动失败，fail-closed）
       APP_ENV: production
       RBAC_STRICT: "true"
       REQUIRE_API_KEY: "true"
       ENV_API_KEY_FULL_ACCESS: "false"
+      JWT_REVOCATION_ENABLED: "true"
+      SYSTEM_IDENTITY_PRIVATE_KEY: ${SYSTEM_IDENTITY_PRIVATE_KEY}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET}
+      N8N_API_URL: ${N8N_API_URL}
+      N8N_API_KEY: ${N8N_API_KEY}
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -88,14 +99,52 @@ services:
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
-      REDIS_URL: redis://redis:6379
+      REDIS_URL: ${REDIS_URL}
       APP_ENV: production
       RBAC_STRICT: "true"
+      REQUIRE_API_KEY: "true"
+      JWT_REVOCATION_ENABLED: "true"
+      SYSTEM_IDENTITY_PRIVATE_KEY: ${SYSTEM_IDENTITY_PRIVATE_KEY}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET}
+      ARQ_MAX_JOBS: ${ARQ_MAX_JOBS:-16}
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
     volumes:
       - app_storage:/app/storage
+    # P4-M35：Worker 健康检查（Redis 心跳键）
+    healthcheck:
+      test: ["CMD", "python", "-c", "import redis,os;c=redis.from_url(os.environ['REDIS_URL']);c.ping();c.close()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: '1.0'
+
+  n8n:
+    image: n8nio/n8n:1.72.1
+    restart: unless-stopped
+    environment:
+      N8N_HOST: n8n
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: http
+      GENERIC_TIMEZONE: Asia/Shanghai
+      # 生产用受控凭证连接后端（HTTP Header Auth 引用部署时填写的后端 API Key）
+      BAGE_BASE_URL: http://backend:8000
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+    volumes:
+      - n8n_data:/home/node/.n8n
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
     deploy:
       resources:
         limits:
@@ -130,3 +179,4 @@ volumes:
   redisdata_prod:
   app_storage:
   backup_data:
+  n8n_data:

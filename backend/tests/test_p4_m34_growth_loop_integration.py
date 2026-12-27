@@ -565,13 +565,36 @@ def test_15_unauthorized_approval(client, admin, viewer, approver, ready_flow):
 
 
 # ------------------------ 16. 重复事件消费幂等 ------------------------
-def test_16_duplicate_event_consumption_idempotent(client, admin, brand_a):
+def test_16_duplicate_event_consumption_idempotent(client, admin, brand_a, monkeypatch):
+    # P4-M35：n8n 回调改用独立 HMAC 签名 + nonce 防重放认证（webhook_auth）。
+    # 为保持 M34 业务幂等语义（断言不变），本测试适配新认证：每次请求生成新 nonce
+    # （防重放通过），同一 execution_id 由业务层幂等去重返回 200。
+    import hashlib
+    import hmac as _hmac
+    import json as _json
+    import time as _time
+
+    from app.core.config import settings
+
+    secret = "m34-test-n8n-webhook-secret"
+    monkeypatch.setattr(settings, "n8n_webhook_secret", secret)
     payload = {
         "workflow_id": "BAGE-M34-01", "execution_id": "exec-dup-001",
         "brand_id": str(brand_a), "status": "success", "payload": {"source": "n8n"},
     }
-    first = client.post(f"{API}/n8n/callback", headers=_idem_headers(admin), json=payload)
-    second = client.post(f"{API}/n8n/callback", headers=_idem_headers(admin), json=payload)
+    body = _json.dumps(payload).encode("utf-8")
+
+    def _n8n_headers() -> dict:
+        ts = str(int(_time.time()))
+        nonce = uuid.uuid4().hex
+        sig = "sha256=" + _hmac.new(
+            secret.encode("utf-8"), f"{ts}.{nonce}.".encode() + body, hashlib.sha256
+        ).hexdigest()
+        return {"X-BAGE-Signature": sig, "X-BAGE-Timestamp": ts, "X-BAGE-Nonce": nonce,
+                "Content-Type": "application/json"}
+
+    first = client.post(f"{API}/n8n/callback", headers=_n8n_headers(), content=body)
+    second = client.post(f"{API}/n8n/callback", headers=_n8n_headers(), content=body)
     assert_status(first, 200)
     assert_status(second, 200)
     assert first.json()["id"] == second.json()["id"]

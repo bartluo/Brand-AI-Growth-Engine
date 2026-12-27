@@ -184,6 +184,15 @@ from app.models.growth_loop import (
     GrowthLoopRetest,
     GrowthLoopN8nExecution,
 )
+from app.models.ops_security import (
+    OpsAlertEvent,
+    OpsBackupRecord,
+    RevokedToken,
+    SystemIdentity,
+    SystemIdentityKey,
+    SystemTaskExecution,
+    WebhookNonce,
+)
 
 __all__ = [
     "Brand", "Product", "BrandFact",
@@ -272,4 +281,7 @@ __all__ = [
     # P4-M34 增长闭环端到端集成
     "GrowthLoopSignal", "GrowthLoopFlow", "GrowthLoopFlowStep",
     "GrowthLoopFlowAudit", "GrowthLoopRetest", "GrowthLoopN8nExecution",
+    # P4-M35 系统身份、吊销与运行治理
+    "SystemIdentity", "SystemIdentityKey", "SystemTaskExecution",
+    "RevokedToken", "WebhookNonce", "OpsAlertEvent", "OpsBackupRecord",
 ]

@@ -30,6 +30,7 @@ from app.auth.context import AuthContext
 from app.auth.jwt import decode_token
 from app.auth.resolver import ResolvedUser
 from app.core.config import settings
+from app.db.session import SessionLocal
 
 logger = logging.getLogger("auth.middleware")
 
@@ -78,6 +79,22 @@ def _build_jwt_context(payload: dict) -> AuthContext:
     user_id = uuid.UUID(payload["sub"])
     resolved = ResolvedUser(user_id)
     resolved.load()
+    # P4-M35：用户不存在/非 active 时 Resolver 返回空权限集且未设 is_super_admin，
+    # 但 auth_type 仍会标成 jwt。这里 fail-closed：无任何可访问品牌且非超管且无权限时，
+    # 若用户非 active 则视为未认证，避免已禁用/已删除用户的未过期 JWT 仍算已认证。
+    if (not resolved.is_super_admin and not resolved.accessible_brand_ids
+            and not resolved.permission_codes):
+        # 进一步确认是否确实是非 active 用户（否则视为无角色用户，仍允许匿名访问公开能力）
+        with SessionLocal() as db:
+            from app.models import User
+            user = db.get(User, user_id)
+            if user is None or user.status != "active":
+                return AuthContext(auth_type="anonymous")
+    # P4-M35：token_version 校验（复用 Resolver 已加载的 user，不额外查库）。
+    # 用户吊销/改密后 token_version +1，旧 JWT 的 token_version 落后 → 视为未认证，
+    # 使登录态变更在下一次请求立即生效（原 check_token_valid 的 user 查询合并于此）。
+    if resolved.token_version and int(payload.get("token_version") or 0) < resolved.token_version:
+        return AuthContext(auth_type="anonymous")
     org_id = next(iter(resolved.org_roles), None)
     # RISK-BE-1：role_code 必须取数据库实时主角色，不再采信 JWT 登录快照，
     # 使角色降级在下一次请求立即生效；角色缺失/未知/空集时 primary_role() 返回 None（fail-closed）。

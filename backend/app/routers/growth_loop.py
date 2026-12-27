@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_auth_context, require_permission
+from app.auth.webhook_auth import verify_webhook_dep
 from app.db.session import get_db
 from app.growth_loop import service
 from app.schemas import growth_loop as schemas
@@ -136,10 +137,16 @@ def trigger_due_retests(
     return service.trigger_due_retests(db, get_auth_context(request), brand_id)
 
 
-@router.post("/n8n/callback", dependencies=EDIT)
-def n8n_callback(
+@router.post("/n8n/callback", dependencies=[Depends(verify_webhook_dep)])
+async def n8n_callback(
     request: Request,
     payload: schemas.N8nCallbackRequest,
     db: Session = Depends(get_db),
 ):
-    return service.record_n8n_callback(db, get_auth_context(request), payload)
+    # P4-M35：n8n 回调改用独立 HMAC 签名 + nonce 防重放认证（verify_webhook_dep 依赖，
+    # fail-closed），不再借用普通用户/API Key 权限（避免 n8n 与业务调用方共享权限模型）。
+    # HMAC 签名通过即系统级授权：n8n 作为可信编排方，品牌/权限校验由
+    # record_n8n_callback 保留（系统身份放行），业务幂等与隔离语义不变。
+    from app.auth.context import AuthContext
+    system_auth = AuthContext(auth_type="system", is_super_admin=True)
+    return service.record_n8n_callback(db, system_auth, payload)

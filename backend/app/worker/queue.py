@@ -31,6 +31,8 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.auth.context import AuthContext
+from app.auth import system_identity
+from app.auth.system_identity import SystemCredential, SystemIdentityError
 from app.growth_loop.worker import (
     dispatch_growth_loop_steps,
     recover_stale_growth_loop_steps,
@@ -207,16 +209,73 @@ def _resolve_source(ctx: AuthContext | None, source: str, entity_label: str) -> 
     raise PermissionError(f"[{entity_label}] 未知 auth_type={ctx.auth_type}，拒绝入队")
 
 
+def _attach_system_credential(
+    params: dict,
+    *,
+    entity_id: str,
+    brand_id: uuid.UUID,
+    task_type: str,
+    system_subject: str,
+    system_operations: list[str],
+    arq_job_id: str | None = None,
+    correlation_id: str = "",
+    request_id: str = "",
+) -> None:
+    """为 system 源任务签发系统身份凭证并附加到队列参数（best-effort）。
+
+    仅当存在 active 且未撤销的 SystemIdentity 记录 + 私钥已配置时签发；
+    否则跳过（不抛异常，保持现有 ARQ HMAC 信任链兼容）。签发失败也仅告警，
+    由 Worker 侧对存在凭证的任务强制验证（fail-closed），凭证缺失任务按现有链执行。
+    """
+    subject = system_subject or settings.system_identity_subject
+    operations = system_operations or settings.system_identity_operation_list
+    if not subject or not operations:
+        logger.warning(
+            "[system-credential] 系统任务缺少 subject/operations（SYSTEM_IDENTITY_SUBJECT/"
+            "SYSTEM_IDENTITY_OPERATIONS），跳过系统身份签发，回退现有信任链"
+        )
+        return
+    try:
+        _jti, cred = system_identity.issue_credential(
+            subject=subject,
+            task_type=task_type or "worker_task",
+            entity_type="brand",
+            entity_id=str(brand_id),
+            expected_entity_brand_id=brand_id,
+            operation_scope=operations,
+            arq_job_id=arq_job_id,
+            correlation_id=correlation_id,
+            request_id=request_id,
+        )
+    except (SystemIdentityError, Exception) as exc:  # noqa: BLE001
+        logger.warning(
+            "[system-credential] 系统任务凭证签发失败（%s），回退现有信任链: %s",
+            subject, exc,
+        )
+        return
+    params["system_credential"] = system_identity.credential_to_dict(cred)
+    params["system_jti"] = _jti
+
+
 def _build_job_params(entity_id: str, brand_id: uuid.UUID,
                       ctx: AuthContext | None,
                       source: str = "user",
                       entity_label: str = "enqueue",
                       originating_run_id: uuid.UUID | str | None = None,
                       trace_context: object | None = None,
-                      enqueue_token: str | None = None) -> dict:
+                      enqueue_token: str | None = None,
+                      task_type: str = "",
+                      system_subject: str = "",
+                      system_operations: list[str] | None = None) -> dict:
     """构建 Worker 安全执行参数（不含任何明文/Hash 等敏感凭据）。
 
     P4-M26：追踪上下文（仅标识字段）写入签名参数；`enqueue_token` 用于入队记录核对。
+
+    P4-M35 系统身份：source="system" 时签发可验证的系统任务凭证（追加身份层），
+    由 Worker 独立验签 + nonce 单次消费 + fencing 领取。若系统身份基础设施未配置
+    （无 SystemIdentity 记录或私钥缺失），则跳过附加凭证，回退现有 ARQ HMAC 信任链
+    （兼容 M17/M25/M26/M34 已关闭语义），由安全门禁在 Worker 侧对存在凭证的
+    任务强制验证。
     """
     resolved = _resolve_source(ctx, source, entity_label)
     params: dict = {
@@ -246,7 +305,20 @@ def _build_job_params(entity_id: str, brand_id: uuid.UUID,
             "auth_type": "jwt",
             "is_super_admin": bool(ctx.is_super_admin) if ctx else False,
         })
-    return _sign_job_params(params)
+    params = _sign_job_params(params)
+    if resolved == "system":
+        _attach_system_credential(
+            params,
+            entity_id=str(entity_id),
+            brand_id=brand_id,
+            task_type=task_type,
+            system_subject=system_subject,
+            system_operations=system_operations or [],
+            arq_job_id=params.get("job_id"),
+            correlation_id=getattr(trace_context, "correlation_id", "") if trace_context else "",
+            request_id=getattr(trace_context, "request_id", "") if trace_context else "",
+        )
+    return params
 
 
 def _verify_brand_access(brand_id: uuid.UUID, ctx: AuthContext | None,
@@ -439,6 +511,7 @@ async def _tracked_enqueue(
         entity_id, brand_id, ctx, source, entity_label,
         originating_run_id=originating_run_id,
         trace_context=context,
+        task_type=job_name,
     )
     return await _enqueue_with_tracking(
         job_name,
@@ -580,6 +653,7 @@ async def enqueue_agent_run(
         run_id, brand_id, ctx, source, "enqueue_agent_run",
         originating_run_id=run_id,
         trace_context=context,
+        task_type="run_growth_agent",
     )
     # 将 fencing token 写入 AgentRun，Worker 每次工具调用都会校验绑定一致。
     # H5-01：该写入与受保护提交/claim 轮换使用同一 AgentRun 行锁，
@@ -692,10 +766,12 @@ def _track_job_outcome(func):
     async def wrapper(ctx: dict, job_params: dict | str) -> dict:
         from app.automation_operations import job_records
 
+        _clear_current_system_credential()
         job_id = ctx.get("job_id")
         try:
             result = await func(ctx, job_params)
         except Exception as exc:
+            _finalize_system_task(success=False, error=f"{type(exc).__name__}: {exc}")
             if job_id:
                 try:
                     job_records.mark_finished(
@@ -706,6 +782,10 @@ def _track_job_outcome(func):
                 except Exception:  # noqa: BLE001
                     logger.exception("ARQ Job %s 失败状态写入异常", job_id)
             raise
+        _finalize_system_task(
+            success=not (isinstance(result, dict) and result.get("status") in {"rejected", "skipped"}),
+            error="" if not isinstance(result, dict) else str(result.get("reason") or ""),
+        )
         if job_id:
             try:
                 succeeded = not (
@@ -721,6 +801,40 @@ def _track_job_outcome(func):
         return result
 
     return wrapper
+
+
+def _finalize_system_task(*, success: bool, error: str) -> None:
+    """任务结束后写入系统身份终态（幂等；无凭证则跳过）。"""
+    cred, fencing_version = _get_current_system_credential()
+    if cred is None:
+        return
+    try:
+        system_identity.complete_task(
+            cred, success=success, error=error, fencing_version=fencing_version
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("系统任务 %s 终态写入失败: %s", cred.jti, exc)
+    finally:
+        _clear_current_system_credential()
+
+
+# P4-M35：当前任务凭证上下文（Worker 单任务执行内有效）。
+# 保存已验签的 SystemCredential + fencing_version，供 _verify_entity_and_authorize
+# 领取、_track_job_outcome 完成时写入终态。
+_CURRENT_SYSTEM_CREDENTIAL: dict = {}
+
+
+def _set_current_system_credential(cred: SystemCredential | None, fencing_version: int = 0) -> None:
+    _CURRENT_SYSTEM_CREDENTIAL["cred"] = cred
+    _CURRENT_SYSTEM_CREDENTIAL["fencing"] = fencing_version
+
+
+def _get_current_system_credential() -> tuple[SystemCredential | None, int]:
+    return _CURRENT_SYSTEM_CREDENTIAL.get("cred"), _CURRENT_SYSTEM_CREDENTIAL.get("fencing", 0)
+
+
+def _clear_current_system_credential() -> None:
+    _CURRENT_SYSTEM_CREDENTIAL.clear()
 
 
 def _validate_job_params(job_params: dict | str, job_name: str) -> dict:
@@ -773,6 +887,8 @@ def _validate_job_params(job_params: dict | str, job_name: str) -> dict:
     api_key_id = job_params.get("api_key_id")
     # P4-M26：Worker 执行期恢复追踪上下文（仅来自已验签参数，缺失即未关联）
     context = TraceContext.from_job_params(job_params)
+    # P4-M35：解析系统身份凭证（不存在则 None，回退现有信任链）
+    system_cred = system_identity.credential_from_dict(job_params.get("system_credential"))
     return {
         "entity_id": str(entity_id),
         "brand_id": brand_uuid,
@@ -790,6 +906,7 @@ def _validate_job_params(job_params: dict | str, job_name: str) -> dict:
         "business_entity_type": job_params.get("business_entity_type"),
         "business_entity_id": job_params.get("business_entity_id"),
         "enqueue_token": job_params.get("enqueue_token"),
+        "system_credential": system_cred,
     }
 
 
@@ -873,10 +990,12 @@ def _verify_api_key_authorization(expected_brand_id: uuid.UUID,
 def _verify_entity_and_authorize(entity_brand_id: uuid.UUID, expected_brand_id: uuid.UUID,
                                   source: str, user_id_str: str | None,
                                   entity_label: str,
-                                  api_key_id_str: str | None = None) -> None:
+                                  api_key_id_str: str | None = None,
+                                  system_credential: SystemCredential | None = None) -> int:
     """Worker 执行前的二次校验：实体归属 + 主体授权（授权可能已撤销）。
 
     fail-closed：任何校验失败都拒绝执行。
+    返回 system 任务领取后的 fencing_version（非 system 返回 0）。
     """
     # 1. 实体归属必须与入队时的 brand_id 一致（防篡改/跨租户）
     if entity_brand_id != expected_brand_id:
@@ -898,14 +1017,43 @@ def _verify_entity_and_authorize(entity_brand_id: uuid.UUID, expected_brand_id: 
             raise PermissionError(
                 f"[{entity_label}] 用户 {user_id_str} 已无权访问品牌 {expected_brand_id}"
             )
+        return 0
     elif source == "api_key":
         # 数据库当前 Key 记录是执行期身份与授权状态的唯一权威来源
         _verify_api_key_authorization(expected_brand_id, api_key_id_str, entity_label)
+        return 0
     elif source == "system":
-        # 系统任务：仅需 brand_id 明确（已在上面校验），不做用户授权检查
-        pass
+        return _verify_system_credential(expected_brand_id, entity_label, system_credential)
     else:
         raise PermissionError(f"[{entity_label}] 未知 source={source}，拒绝执行")
+
+
+def _verify_system_credential(expected_brand_id: uuid.UUID, entity_label: str,
+                              cred: SystemCredential | None) -> int:
+    """系统任务身份验证链（P4-M35）：验签 → nonce 单次消费 → 原子领取 fencing。
+
+    - 凭证存在：完整验证（fail-closed），任一环节失败抛 SystemIdentityError；
+    - 凭证缺失：回退现有 ARQ HMAC 信任链（M17/M25/M26/M34 兼容），仅校验 brand_id。
+    返回领取后的 fencing_version（无凭证返回 0）。
+    """
+    if cred is None:
+        # 兼容路径：旧系统任务（无独立凭证）依赖 ARQ HMAC 签名 + brand_id 归属校验
+        return 0
+    try:
+        verified = system_identity.verify_credential(cred)
+        if verified.expected_entity_brand_id != expected_brand_id:
+            raise SystemIdentityError(
+                f"系统任务凭证品牌 {verified.expected_entity_brand_id} 与任务参数 "
+                f"{expected_brand_id} 不匹配"
+            )
+        system_identity.consume_nonce(verified)
+        fencing_version = system_identity.claim_task(
+            verified, worker_instance_id=entity_label
+        )
+    except SystemIdentityError as exc:
+        raise PermissionError(f"[{entity_label}] 系统身份验证失败: {exc}") from exc
+    _set_current_system_credential(verified, fencing_version)
+    return fencing_version
 
 
 async def process_document(ctx: dict, job_params: dict | str) -> dict:
@@ -931,6 +1079,7 @@ async def process_document(ctx: dict, job_params: dict | str) -> dict:
                 doc.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
                 "process_document", parsed["api_key_id"],
+                system_credential=parsed.get("system_credential"),
             )
         except PermissionError as exc:
             logger.warning("process_document 授权失败: %s", exc)
@@ -967,6 +1116,7 @@ async def run_website_audit(ctx: dict, job_params: dict | str) -> dict:
                 audit.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
                 "run_website_audit", parsed["api_key_id"],
+                system_credential=parsed.get("system_credential"),
             )
         except PermissionError as exc:
             logger.warning("run_website_audit 授权失败: %s", exc)
@@ -1003,6 +1153,7 @@ async def run_ai_test_task(ctx: dict, job_params: dict | str) -> dict:
                 run.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
                 "run_ai_test_task", parsed["api_key_id"],
+                system_credential=parsed.get("system_credential"),
             )
         except PermissionError as exc:
             logger.warning("run_ai_test_task 授权失败: %s", exc)
@@ -1039,6 +1190,7 @@ async def generate_content_asset(ctx: dict, job_params: dict | str) -> dict:
                 asset.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
                 "generate_content_asset", parsed["api_key_id"],
+                system_credential=parsed.get("system_credential"),
             )
         except PermissionError as exc:
             logger.warning("generate_content_asset 授权失败: %s", exc)
@@ -1080,6 +1232,7 @@ async def run_growth_agent(ctx: dict, job_params: dict | str) -> dict:
                 run.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
                 "run_growth_agent", parsed["api_key_id"],
+                system_credential=parsed.get("system_credential"),
             )
         except PermissionError as exc:
             logger.warning("run_growth_agent 授权失败: %s", exc)
@@ -1155,6 +1308,7 @@ async def publish_content_to_wordpress(ctx: dict, job_params: dict | str) -> dic
                 record.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
                 "publish_content_to_wordpress", parsed["api_key_id"],
+                system_credential=parsed.get("system_credential"),
             )
         except PermissionError as exc:
             logger.warning("publish_content_to_wordpress 授权失败: %s", exc)
@@ -1204,7 +1358,8 @@ async def dispatch_due_content_schedules(ctx: dict) -> dict:
         ).scalars().all()
         for row in rows:
             params = _build_job_params(
-                row.id, row.brand_id, None, "system", "dispatch_content_schedule"
+                row.id, row.brand_id, None, "system", "dispatch_content_schedule",
+                task_type="execute_content_schedule",
             )
             row.schedule_status = "dispatching"
             row.dispatched_at = current
@@ -1270,6 +1425,7 @@ async def execute_content_schedule(ctx: dict, job_params: dict | str) -> dict:
             _verify_entity_and_authorize(
                 schedule.brand_id, expected_brand_id, parsed["source"],
                 parsed["user_id"], "execute_content_schedule", parsed["api_key_id"],
+                system_credential=parsed.get("system_credential"),
             )
         except PermissionError as exc:
             logger.warning("execute_content_schedule 品牌校验失败: %s", exc)
@@ -1325,6 +1481,7 @@ async def sync_analytics_connection(ctx: dict, job_params: dict | str) -> dict:
                 job.brand_id, expected_brand_id,
                 parsed["source"], parsed["user_id"],
                 "sync_analytics_connection", parsed["api_key_id"],
+                system_credential=parsed.get("system_credential"),
             )
         except PermissionError as exc:
             logger.warning("sync_analytics_connection 授权失败: %s", exc)
@@ -1392,7 +1549,8 @@ async def sync_due_analytics_connections(ctx: dict) -> dict:
             db.add(job)
             db.flush()
             params = _build_job_params(
-                job.id, connection.brand_id, None, "system", "sync_due_analytics_connections"
+                job.id, connection.brand_id, None, "system", "sync_due_analytics_connections",
+                task_type="sync_analytics_connection",
             )
             created.append((job.id, connection.brand_id, params))
         db.commit()
@@ -1631,6 +1789,14 @@ async def _m27_capacity_tick(ctx: dict) -> dict:
         db.close()
 
 
+# P4-M35：运行告警规则巡检（评估 collect_metrics → 持久化 OpsAlertEvent）。
+# fail-open：告警引擎异常不阻断 Worker。
+async def _m35_alert_scan(ctx: dict) -> dict:
+    from app.monitoring import alerts as alert_engine
+
+    return alert_engine.run_alert_evaluation()
+
+
 class WorkerSettings:
     redis_settings = get_redis_settings()
     functions = [
@@ -1686,6 +1852,8 @@ class WorkerSettings:
     # P4-M34：增长闭环步骤周期领取执行 + 崩溃租约恢复（避免依赖 n8n 在线驱动状态机）
     cron_jobs.append(cron(dispatch_growth_loop_steps, second={2, 12, 22, 32, 42, 52}))
     cron_jobs.append(cron(recover_stale_growth_loop_steps, second={7, 37}))
+    # P4-M35：运行告警规则巡检（每 2 分钟评估一次，持久化可读取告警事件）
+    cron_jobs.append(cron(_m35_alert_scan, minute={0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58}))
     # P4-M25：Worker 运行状态观测（启动登记新实例 / 关闭标记停止 / 任务结果计数）
     on_startup = _m25_on_startup
     on_shutdown = _m25_on_shutdown

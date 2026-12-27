@@ -54,6 +54,7 @@ class ResolvedUser:
     def __init__(self, user_id: uuid.UUID | str):
         self.user_id = uuid.UUID(str(user_id)) if not isinstance(user_id, uuid.UUID) else user_id
         self.is_super_admin = False
+        self.token_version: int = 1
         self.roles: list[str] = []          # 所有 role_code（可能多个）
         self.brand_roles: dict[uuid.UUID, str] = {}   # brand_id → 最高 role
         self.org_roles: dict[uuid.UUID, str] = {}     # org_id → role
@@ -71,6 +72,7 @@ class ResolvedUser:
                 self._loaded = True
                 return
             self.is_super_admin = bool(user.is_super_admin)
+            self.token_version = user.token_version or 1
 
             # 1. super_admin → 所有 brand + 所有 permission
             if self.is_super_admin:

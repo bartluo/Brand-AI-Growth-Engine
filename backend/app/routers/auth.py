@@ -5,14 +5,17 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from app.auth.dependencies import get_resolved_user, require_authenticated
+from app.auth.context import AuthContext
+from app.auth.dependencies import get_auth_context, get_resolved_user, require_authenticated
 from app.auth.jwt import create_access_token, create_refresh_token, decode_token
 from app.auth.password import hash_password, verify_password
 from app.auth.resolver import ResolvedUser
+from app.auth.token_revocation import bump_user_token_version, revoke_token_jti
+from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models import Organization, Team, TeamMember, User, UserBrandPermission
 
@@ -150,13 +153,30 @@ def refresh(body: dict) -> TokenResponse:
         raise HTTPException(status_code=401, detail=str(exc))
 
     user_id = payload["sub"]
+    # P4-M35：refresh 轮换 — 旧 refresh 的 jti 立即吊销，防重放
+    old_jti = payload.get("jti")
     with SessionLocal() as db:
         user = db.get(User, user_id)
         if user is None or user.status != "active":
             raise HTTPException(status_code=401, detail="用户不存在或已禁用")
-
         user_id_ref = user.id
+    if settings.jwt_revocation_enabled and old_jti:
+        revoke_token_jti(old_jti, user_id=user_id, token_type="refresh", reason="refresh_rotated")
     return _issue_tokens(user_id_ref)
+
+
+@router.post("/logout", dependencies=[Depends(require_authenticated())])
+def logout(request: Request, ctx: AuthContext = Depends(get_auth_context)) -> dict:
+    """登出：吊销当前 access token 的 jti（即时失效）。"""
+    auth_header = request.headers.get("authorization", "")
+    if settings.jwt_revocation_enabled and auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        try:
+            payload = decode_token(token, expected_type="access")
+            revoke_token_jti(payload.get("jti"), user_id=ctx.user_id, token_type="access", reason="logout")
+        except ValueError:
+            pass  # 已过期/无效 token 无需吊销
+    return {"status": "logged_out"}
 
 
 @router.get("/me", dependencies=[Depends(require_authenticated())])
@@ -204,12 +224,18 @@ def _issue_tokens(user_id: uuid.UUID) -> TokenResponse:
     else:
         main_role = "viewer"
 
+    # P4-M35：读取用户当前 token_version（吊销后签发的新 token 带上新版本）
+    with SessionLocal() as db:
+        user = db.get(User, user_id)
+        token_version = (user.token_version or 1) if user else 1
+
     access = create_access_token(
         user_id=user_id, role_code=main_role,
         brand_ids=list(resolved.accessible_brand_ids),
         is_super_admin=resolved.is_super_admin,
+        token_version=token_version,
     )
-    refresh = create_refresh_token(user_id)
+    refresh = create_refresh_token(user_id, token_version=token_version)
 
     from app.core.config import settings
     return TokenResponse(
@@ -217,3 +243,12 @@ def _issue_tokens(user_id: uuid.UUID) -> TokenResponse:
         refresh_token=refresh,
         expires_in=settings.jwt_access_token_expire_minutes * 60,
     )
+
+
+@router.post("/revoke-all", dependencies=[Depends(require_authenticated())])
+def revoke_all_tokens(ctx: AuthContext = Depends(get_auth_context)) -> dict:
+    """吊销当前用户所有已签发 token（token_version +1）。"""
+    if ctx.user_id is None:
+        raise HTTPException(status_code=401, detail="需要 JWT 登录用户")
+    new_version = bump_user_token_version(ctx.user_id)
+    return {"status": "revoked", "new_token_version": new_version}

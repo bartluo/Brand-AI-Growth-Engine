@@ -47,6 +47,8 @@ from app.routers import (
     growth_performance,
     health,
     knowledge,
+    monitoring,
+    ops_security,
     platform_adaptation,
     products,
     publishing,
@@ -121,6 +123,8 @@ def create_app() -> FastAPI:
     app.include_router(rbac.router)          # M15 RBAC 组织/团队/成员管理
     app.include_router(api_keys.router)      # 阶段 16.1：API Key 管理
     app.include_router(health.router)
+    app.include_router(monitoring.router)   # P4-M35 运行监控（/live /metrics）
+    app.include_router(ops_security.router) # P4-M35 运维与安全治理（仅 super_admin）
     app.include_router(brands.router)
     app.include_router(campaigns.router)      # P4-M11 增长活动工作台
     app.include_router(analytics.router)      # P4-M12 SEO/GEO 数据分析

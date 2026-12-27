@@ -95,6 +95,26 @@ class Settings(BaseSettings):
     # RBAC 严格模式：true = 强制 JWT 权限检查；false = 开发宽松模式（允许 API Key / 无鉴权）
     rbac_strict: bool = Field(default=False)
 
+    # ===== P4-M35：系统身份（Ed25519 签发私钥）=====
+    # 生产必须注入独立私钥（base64 Ed25519）；Worker 只持数据库公钥验签。
+    # 默认空 = 系统身份签发不可用（fail-closed），不提供弱默认值。
+    system_identity_private_key: str = Field(default="")
+    # 系统任务凭证的默认签发主体（必须已登记为 active SystemIdentity 记录）
+    system_identity_subject: str = Field(default="")
+    # 系统任务默认操作 scope（逗号分隔；仅当任务未显式指定时使用）
+    system_identity_operations: str = Field(default="")
+
+    # ===== P4-M35：JWT 吊销 / jti =====
+    # 是否启用 jti + token_version 吊销检查（生产强制 true）
+    jwt_revocation_enabled: bool = Field(default=True)
+
+    # ===== P4-M35：n8n webhook 签名 =====
+    # n8n 回调专用 HMAC 密钥；生产必须非空，缺失时回调拒绝（fail-closed）
+    n8n_webhook_secret: str = Field(default="")
+    # n8n 实例地址（后端监控/探活用；仅用于状态展示，不强制要求在线）
+    n8n_api_url: str = Field(default="")
+    n8n_api_key: str = Field(default="")
+
     # ===== P4-M07-WP1：WordPress 发布连接器 =====
     # 发布站点凭证（Application Password）的服务端加密密钥；
     # 生产必须显式注入独立随机值，默认值仅用于本地开发。
@@ -157,6 +177,11 @@ class Settings(BaseSettings):
     def is_production(self) -> bool:
         return self.app_env.lower() in ("prod", "production")
 
+    @property
+    def system_identity_operation_list(self) -> list[str]:
+        """解析系统任务默认操作 scope（逗号分隔 → 列表，空返回空列表）。"""
+        return [o.strip() for o in self.system_identity_operations.split(",") if o.strip()]
+
     def validate_production(self) -> list[str]:
         """生产环境启动前校验，返回错误列表（空列表 = 通过）。
 
@@ -208,6 +233,21 @@ class Settings(BaseSettings):
             errors.append("生产环境 CORS 不允许通配符 *")
         if "http://localhost" in self.cors_origins_raw or "http://127.0.0.1" in self.cors_origins_raw:
             errors.append("生产环境 CORS 不应包含 localhost")
+        # 必须：系统身份私钥非空（Ed25519，base64）
+        if not self.system_identity_private_key:
+            errors.append("生产环境必须设置 SYSTEM_IDENTITY_PRIVATE_KEY（系统身份签发私钥）")
+        # 必须：系统身份签发主体非空（凭证 subject 不可由任意字符串决定）
+        if not self.system_identity_subject:
+            errors.append("生产环境必须设置 SYSTEM_IDENTITY_SUBJECT（系统任务签发主体）")
+        # 必须：系统身份操作 scope 非空（scope 默认拒绝）
+        if not self.system_identity_operation_list:
+            errors.append("生产环境必须设置 SYSTEM_IDENTITY_OPERATIONS（系统任务操作 scope 非空）")
+        # 必须：JWT 吊销启用
+        if not self.jwt_revocation_enabled:
+            errors.append("生产环境必须 JWT_REVOCATION_ENABLED=true")
+        # 必须：n8n webhook 签名密钥非空
+        if not self.n8n_webhook_secret:
+            errors.append("生产环境必须设置 N8N_WEBHOOK_SECRET（n8n 回调签名密钥）")
         return errors
 
 

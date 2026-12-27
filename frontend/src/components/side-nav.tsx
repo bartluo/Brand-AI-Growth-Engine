@@ -29,6 +29,8 @@ const ALL_NAV = [
   { href: "/growth-automation", label: "执行自动化" },
   { href: "/growth-automation/governance", label: "规则治理与预警" },
   { href: "/growth-automation/operations", label: "执行运维工作台" },
+  // P4-M35 生产运维工作台（服务健康 / Worker / 队列 / n8n / 迁移 / 备份 / 安全事件）
+  { href: "/ops-dashboard", label: "生产运维工作台" },
   // P2 增长实验工作台（A/B 实验、证据与复盘决策）
   { href: "/experiments", label: "增长实验" },
   { href: "/publishing", label: "内容发布" },

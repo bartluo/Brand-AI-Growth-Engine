@@ -35,6 +35,16 @@ def _reset_env(monkeypatch):
         "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
     )
     monkeypatch.setattr(settings, "publishing_allow_private", False)
+    # P4-M35：系统身份私钥与 n8n webhook 密钥是新增生产必填项（fail-closed）
+    monkeypatch.setattr(
+        settings, "system_identity_private_key",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    )
+    monkeypatch.setattr(settings, "jwt_revocation_enabled", True)
+    monkeypatch.setattr(settings, "n8n_webhook_secret", "test-prod-n8n-webhook-secret")
+    # P4-M35：系统身份签发主体与操作 scope 是新增生产必填项（scope 默认拒绝）
+    monkeypatch.setattr(settings, "system_identity_subject", "bage-internal-orchestrator")
+    monkeypatch.setattr(settings, "system_identity_operations", "worker.execute,growth.step.execute")
     yield
 
 
@@ -103,3 +113,38 @@ def test_production_publishing_allow_private_rejected(monkeypatch) -> None:
     monkeypatch.setattr(settings, "publishing_allow_private", True)
     errors = settings.validate_production()
     assert any("PUBLISHING_ALLOW_PRIVATE" in e for e in errors)
+
+
+def test_production_missing_system_identity_key_rejected(monkeypatch) -> None:
+    """P4-M35：系统身份签发私钥缺失时生产拒绝启动（fail-closed）。"""
+    monkeypatch.setattr(settings, "system_identity_private_key", "")
+    errors = settings.validate_production()
+    assert any("SYSTEM_IDENTITY_PRIVATE_KEY" in e for e in errors)
+
+
+def test_production_missing_n8n_webhook_secret_rejected(monkeypatch) -> None:
+    """P4-M35：n8n webhook 签名密钥缺失时生产拒绝启动（fail-closed）。"""
+    monkeypatch.setattr(settings, "n8n_webhook_secret", "")
+    errors = settings.validate_production()
+    assert any("N8N_WEBHOOK_SECRET" in e for e in errors)
+
+
+def test_production_jwt_revocation_disabled_rejected(monkeypatch) -> None:
+    """P4-M35：JWT 吊销关闭时生产拒绝启动（fail-closed）。"""
+    monkeypatch.setattr(settings, "jwt_revocation_enabled", False)
+    errors = settings.validate_production()
+    assert any("JWT_REVOCATION_ENABLED" in e for e in errors)
+
+
+def test_production_missing_system_identity_subject_rejected(monkeypatch) -> None:
+    """P4-M35：系统身份签发主体缺失时生产拒绝启动（身份不可由任意字符串决定）。"""
+    monkeypatch.setattr(settings, "system_identity_subject", "")
+    errors = settings.validate_production()
+    assert any("SYSTEM_IDENTITY_SUBJECT" in e for e in errors)
+
+
+def test_production_missing_system_identity_operations_rejected(monkeypatch) -> None:
+    """P4-M35：系统身份操作 scope 为空时生产拒绝启动（scope 默认拒绝）。"""
+    monkeypatch.setattr(settings, "system_identity_operations", "")
+    errors = settings.validate_production()
+    assert any("SYSTEM_IDENTITY_OPERATIONS" in e for e in errors)

@@ -14,6 +14,10 @@ from sqlalchemy import select
 PUBLIC_PREFIXES = (
     "/health",
     "/ready",
+    # P4-M35：存活与监控指标。只读健康端点；/metrics 由 nginx 内网白名单限制访问，
+    # 不作为业务端点，无需 RBAC（与 /health /ready 同类）。
+    "/live",
+    "/metrics",
     "/docs",
     "/redoc",
     "/openapi.json",
@@ -31,7 +35,7 @@ PUBLIC_PREFIXES = (
     "/api/v1/experiments/events",
 )
 
-GUARD_KINDS = ("authenticated", "role", "permission")
+GUARD_KINDS = ("authenticated", "role", "permission", "hmac")
 
 
 def _has_guard(dependant) -> bool:
