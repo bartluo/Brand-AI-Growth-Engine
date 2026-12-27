@@ -29,6 +29,8 @@ def _reset_env(monkeypatch):
     monkeypatch.setattr(settings, "queue_job_ttl_seconds", 1800)
     # 数据库密码与运行环境解耦：本文件只验证启动策略，不依赖本地 .env 的 dev 密码
     monkeypatch.setattr(settings, "postgres_password", "Str0ngP@ssw0rd!2026")
+    # R1（P1）：生产 Redis 必须带密码（redis://:密码@host:port，禁止无鉴权）
+    monkeypatch.setattr(settings, "redis_url", "redis://:Str0ngRedis!2026@127.0.0.1:6379/0")
     # P4-M07-WP1：站点应用密码加密密钥必须独立且非默认值；生产禁止发布到内网
     monkeypatch.setattr(
         settings, "publishing_credential_encryption_key",

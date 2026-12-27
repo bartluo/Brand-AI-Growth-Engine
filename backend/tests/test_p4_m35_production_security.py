@@ -246,8 +246,12 @@ def test_ready_ok_with_real_dependencies():
 # 7. Worker 系统身份验证链（真实 DB：签发 → 入队 → 验签 → fencing/重放拒绝）
 # ============================================================
 
-def _register_system_identity(subject: str, operations: list[str]):
-    """登记 SystemIdentity + Ed25519 公钥（返回私钥供注入 settings）。"""
+def _register_system_identity(subject: str, operations: list[str], scoped_brand_ids: list | None = None):
+    """登记 SystemIdentity + Ed25519 公钥（返回私钥供注入 settings）。
+
+    R1：scoped_brand_ids 为身份允许的品牌范围（default: 无品牌授权）。
+    签发必须传身份允许的品牌，否则 issue_credential 按 R1-02 拒绝（越权）。
+    """
     from app.auth.system_identity import generate_signing_keypair
     from app.db.session import SessionLocal
     from app.models import SystemIdentity, SystemIdentityKey
@@ -258,7 +262,7 @@ def _register_system_identity(subject: str, operations: list[str]):
             display_name=subject,
             allowed_operations=operations,
             brand_scope_mode="restricted",
-            scoped_brand_ids=[],
+            scoped_brand_ids=scoped_brand_ids or [],
             authorization_ref="pytest-m35-worker",
         )
         db.add(identity)
@@ -298,10 +302,10 @@ def test_worker_system_credential_build_and_verify(monkeypatch):
     from app.worker import queue as q
 
     subject = f"worker-test-{_uuid.uuid4().hex[:8]}"
-    priv = _register_system_identity(subject, ["worker.execute"])
+    brand_id = _uuid.uuid4()
+    priv = _register_system_identity(subject, ["worker.execute"], scoped_brand_ids=[str(brand_id)])
     try:
         monkeypatch.setattr(_settings, "system_identity_private_key", priv)
-        brand_id = _uuid.uuid4()
         params = q._build_job_params(
             str(_uuid.uuid4()), brand_id, None, source="system",
             entity_label="test_build", task_type="test_worker_task",
@@ -330,10 +334,10 @@ def test_worker_system_credential_replay_rejected(monkeypatch):
     import pytest as _pytest
 
     subject = f"worker-replay-{_uuid.uuid4().hex[:8]}"
-    priv = _register_system_identity(subject, ["worker.execute"])
+    brand_id = _uuid.uuid4()
+    priv = _register_system_identity(subject, ["worker.execute"], scoped_brand_ids=[str(brand_id)])
     try:
         monkeypatch.setattr(_settings, "system_identity_private_key", priv)
-        brand_id = _uuid.uuid4()
         params = q._build_job_params(
             str(_uuid.uuid4()), brand_id, None, source="system",
             entity_label="test_replay", task_type="test_worker_task",
@@ -363,10 +367,10 @@ def test_worker_system_credential_forged_signature_rejected(monkeypatch):
     import pytest as _pytest
 
     subject = f"worker-forge-{_uuid.uuid4().hex[:8]}"
-    priv = _register_system_identity(subject, ["worker.execute"])
+    brand_id = _uuid.uuid4()
+    priv = _register_system_identity(subject, ["worker.execute"], scoped_brand_ids=[str(brand_id)])
     try:
         monkeypatch.setattr(_settings, "system_identity_private_key", priv)
-        brand_id = _uuid.uuid4()
         params = q._build_job_params(
             str(_uuid.uuid4()), brand_id, None, source="system",
             entity_label="test_forge", task_type="test_worker_task",
