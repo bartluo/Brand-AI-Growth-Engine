@@ -5,7 +5,7 @@
 | 报告编号 | P4-M35-PRODUCTION-CLOSURE-R1 |
 | 阶段 | P4 / M35 生产准入收尾 |
 | 执行前 HEAD | `fd07cf5`（P4-M35-R1 已关闭，M07-M34 已关闭，M36 未启动，生产准入 BLOCKED） |
-| 最终 HEAD | `251d84a`（3 个提交：`62f2a78` feat(ops) 部署准备 / `6ad9817` feat(ops) 环境模板 / `251d84a` docs(ops) 文档与报告） |
+| 最终 HEAD | `5388937`（功能提交：`62f2a78` feat(ops) 部署准备 / `6ad9817` feat(ops) 环境模板 / `251d84a` docs(ops) 文档与报告；后接 `5388937` 报告 HEAD 记录） |
 | 任务性质 | 仓库内部工程准备（非业务开发、非生产变更） |
 | 状态 | **PASS_WITH_LIMITATIONS**（工程准备完成；生产准入仍 BLOCKED，真实生产部署/运行 NOT_VERIFIED） |
 
@@ -155,7 +155,7 @@
 
 ## 六、CI Run ID 与三个 Job 结果
 
-> 本轮修改提交后推送，等 CI 执行。最终 CI Run ID 与三个 Job（backend-tests / database-migrations / frontend-checks）结果见"提交"节（提交后补充）。
+> 本轮修改提交后推送，CI 在 `5388937` 上触发。最终 CI Run ID 与三个 Job（backend-tests / database-migrations / frontend-checks）结果见下方（CI 完成后补充）。
 
 ---
 
