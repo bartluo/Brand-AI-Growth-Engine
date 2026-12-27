@@ -26,6 +26,7 @@ storage/
 .env.*
 !.env.example
 !.env.e2e.example
+!.env.production.example
 *.tsbuildinfo
 *.log
 coverage/
