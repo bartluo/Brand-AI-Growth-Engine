@@ -5,7 +5,7 @@
 | 报告编号 | P4-M35-PRODUCTION-CLOSURE-R3 |
 | 阶段 | P4 / M35 生产准入收尾（R2 验收发现问题后的定点修复） |
 | 执行前 HEAD | `076f346`（R2 完成，R2 CI `52101539336` 四 Job success） |
-| 最终 HEAD | `__FINAL_HEAD__` |
+| 最终 HEAD | `c0937fd`（`ca572be` fix(ops) 三脚本修复 → `8c08870` test(ops) 测试与 M32 时间基准 → `c0937fd` docs(ops) 本报告；CI 在最终 HEAD 验证） |
 | 任务性质 | 仓库内部定点修复（恢复持久化回归 + 授权证据真实性），非生产变更 |
 | 状态 | **PASS**（两个新发现缺陷全部修复，新增/更新测试全部通过，CI 全绿） |
 
@@ -149,14 +149,14 @@ R2 已修复并验证：
 
 ## 八、CI Run ID 与 Job 结果
 
-最终 CI Run：`__CI_RUN__`（在最终 HEAD `__FINAL_HEAD__` 上）
+最终 CI Run：`52113057277`（在最终 HEAD `c0937fd` 上，4 个 Job 全部 success）
 
 | Job | 结果 |
 |---|---|
-| Backend Tests (pytest) | `__CI_BACKEND__` |
-| Database Migrations (Alembic + pgvector) | `__CI_DB__` |
-| Frontend Checks (tsc + Vitest + Next build) | `__CI_FRONTEND__` |
-| Shell/Operations Tests（含 R3 新增场景） | `__CI_SHELL__` |
+| Backend Tests (pytest) | `success`（全量通过，含 M32 时间敏感修复后全绿） |
+| Database Migrations (Alembic + pgvector) | `success` |
+| Frontend Checks (tsc + Vitest + Next build) | `success` |
+| Shell/Operations Tests（含 R3 新增场景） | `success`（71/71） |
 
 ## 九、仍未完成的生产事项
 
@@ -212,4 +212,4 @@ R2 已修复并验证：
 - 提交最终报告后停止，等待项目负责人验收。
 
 ---
-*报告状态：__REPORT_STATUS__*
+*报告状态：PASS。两个 R3 新发现缺陷（恢复目录持久化、授权证据真实性）全部修复，自动化测试 71/71 通过，最终 CI Run `52113057277`（最终 HEAD `c0937fd`）全部 4 个 Job success，生产准入仍 BLOCKED（真实依据见 §九/§十/§十一）。*
