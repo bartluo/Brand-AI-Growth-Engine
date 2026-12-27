@@ -75,9 +75,9 @@ services:
       ENV_API_KEY_FULL_ACCESS: "false"
       JWT_REVOCATION_ENABLED: "true"
       SYSTEM_IDENTITY_PRIVATE_KEY: ${SYSTEM_IDENTITY_PRIVATE_KEY:?签发端必须设置 SYSTEM_IDENTITY_PRIVATE_KEY}
-      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET}
-      N8N_API_URL: ${N8N_API_URL}
-      N8N_API_KEY: ${N8N_API_KEY}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:?必须设置 N8N_WEBHOOK_SECRET（与 n8n 一致，用于回调 HMAC 验证）}
+      N8N_API_URL: ${N8N_API_URL:-http://n8n:5678}
+      N8N_API_KEY: ${N8N_API_KEY:-}
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -110,7 +110,7 @@ services:
       # P4-M35-R1：Worker 不持签发私钥（私钥隔离）——只使用数据库公钥独立验签。
       # 私钥仅注入 backend（签发端）；Worker 缺失私钥不校验签发能力，拒绝入队/执行由
       # fail-closed 路径承担（_verify_system_credential 生产环境禁止回退旧信任链）。
-      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:?必须设置 N8N_WEBHOOK_SECRET（与 backend 一致）}
       ARQ_MAX_JOBS: ${ARQ_MAX_JOBS:-16}
     depends_on:
       postgres: { condition: service_healthy }
@@ -140,7 +140,14 @@ services:
       GENERIC_TIMEZONE: Asia/Shanghai
       # 生产用受控凭证连接后端（HTTP Header Auth 引用部署时填写的后端 API Key）
       BAGE_BASE_URL: http://backend:8000
-      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+      # P4-M35：n8n 加密密钥必须由外部 Secret 提供并强制 fail-closed。
+      # 缺失则 n8n 会生成临时密钥，导致已存工作流凭证无法解密恢复（不可逆数据损失）。
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?必须设置 N8N_ENCRYPTION_KEY（外部 Secret，丢失则凭证无法恢复）}
+      # P4-M35：webhook 签名密钥与 backend 一致，保证回调 HMAC 可验证（fail-closed）。
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:?必须设置 N8N_WEBHOOK_SECRET}
+      N8N_API_URL: ${N8N_API_URL:-http://n8n:5678}
+      # 供 n8n 外部管理 API 鉴权（可选；未设置时 n8n 不开放外部 API，仅容器内访问）
+      N8N_API_KEY: ${N8N_API_KEY:-}
     volumes:
       - n8n_data:/home/node/.n8n
     depends_on:
@@ -150,6 +157,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 5
+    # n8n 官方镜像以非 root（node uid=1000）运行；无需提权，不映射 22。
     deploy:
       resources:
         limits:
