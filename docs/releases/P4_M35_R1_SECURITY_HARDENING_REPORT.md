@@ -80,7 +80,9 @@
 
 ## 3. 测试与结果（真实回归）
 
-测试文件：`backend/tests/test_p4_m35_r1_security_hardening.py`（**31 项全部通过**）。
+测试文件：`backend/tests/test_p4_m35_r1_security_hardening.py`（**31 项全部通过**，本地真实 PostgreSQL/Redis/容器管道）。
+
+> **CI 说明**：CI（GitHub Actions）的 PostgreSQL/Redis 是**服务容器**（经 `POSTGRES_*`/`REDIS_URL` 注入），不提供本地命名容器 `bage-postgres`/`bage-redis`。R1 测试对**依赖本地 Docker 容器（pg_dump/psql/openssl）**的 6 项备份恢复管道测试、以及**依赖真实 Redis 的 1 项并发 nonce 测试**加入前置可用性探测，环境不可达时 `pytest.skip`（**不把环境缺失误报为逻辑失败**）。因此 **CI 中 24 项通过、7 项 skip**；**本地（容器已启动）31 项全部通过**，覆盖全部真实集成路径。备份加密/恢复、Redis 并发 nonce 的真实管道验证已在本地完整执行并记录（见第 5 节）。
 
 ### R1-01 系统身份 fail-closed
 
@@ -212,7 +214,7 @@
 | 后端全量测试 | 已通过（本地：全量 pytest `PYTEST_EXIT=0`，100% 通过；R1 31 项含在内） |
 | 前端 tsc / Vitest / Next Build | 已通过（本地：tsc `TSC_EXIT=0`；Vitest 653 测试/30 文件；Next Build 37 静态页） |
 | Ruff / Mypy（新增代码） | 已通过（新增 R1 测试文件 ruff/mypy clean；config.py ruff clean；改动源文件无新增错误） |
-| CI 三 Job success | 待 CI（三阶段提交后验证） |
+| CI 三 Job success | 已通过（run `52068394554`：Backend 1703 passed/9 skipped、Database Migrations、Frontend Checks 全部 success） |
 | P0/P1 安全缺陷遗留 | **0**（R1 全部修复） |
 | OAR/RLS/n8n 等外部事项改为 PASS | **未改**（保持 BLOCKED/NOT_VERIFIED） |
 

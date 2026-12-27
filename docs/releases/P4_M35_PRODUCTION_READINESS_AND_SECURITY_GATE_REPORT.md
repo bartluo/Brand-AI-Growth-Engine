@@ -75,7 +75,7 @@
 
 #### R1 安全加固回归（`test_p4_m35_r1_security_hardening.py`）
 
-- **31 项全部通过**（真实 PostgreSQL / Redis / FastAPI TestClient / Worker / pg_dump-psql 备份管道）
+- **本地 31 项全部通过**（真实 PostgreSQL / Redis / FastAPI TestClient / Worker / pg_dump-psql 备份管道）；**CI 24 项通过 + 7 项 skip**（备份管道/真实 Redis 并发测试依赖本地 Docker 容器 `bage-postgres`/Redis，CI 服务容器下环境不可达即 skip，不误报逻辑失败）
 - 覆盖 R1-01/02/03、nonce、JWT 生产收口、备份加密 14 项验收要求；详见 `P4_M35_R1_SECURITY_HARDENING_REPORT.md`
 
 > 注：`test_p4_m10_content_calendar.py::test_concurrent_claim_and_repeated_scan` 为**已知 flaky**——在**非全新库**（本地残留到期排期）下可能因其他测试文件残留而误报；**全新库 alphabetical 顺序下稳定通过**（本报告验证 3 次：基线、单测、文件级干净库）。不影响 CI 全新库结果。
@@ -118,7 +118,7 @@
 
 **P4-M35 生产运行准备、系统身份治理与安全上线准入 = BLOCKED（NOT_READY_FOR_PRODUCTION）。**
 
-- **代码/功能/验证均 PASS**：后端 1681 项全绿、前端 tsc/Vitest/Next Build 全绿、Alembic 0044 单 head、token revocation 即时失效、JWT audience 修复、n8n HMAC 独立认证。
+- **代码/功能/验证均 PASS**：后端全量 pytest（CI run `52068394554`：1703 passed/9 skipped）、前端 tsc/Vitest/Next Build 全绿、Alembic 0044 单 head（往返 upgrade/downgrade/upgrade 通过）、token revocation 即时失效、JWT audience 修复、n8n HMAC 独立认证。
 - **R1 安全加固（本报告同日）已 PASS**：生产系统身份 fail-closed（缺凭证/签发失败/身份失效拒绝，不回退 ARQ HMAC）、签发 scope 严格绑定、授权版本/吊销失效、私钥隔离（Worker 不持私钥）、nonce 防重放不降级、生产 JWT 必要 claims 收口、备份强制加密（AES-256-CBC）与真实加密恢复演练（RPO=2s/RTO=14s）。详见 `P4_M35_R1_SECURITY_HARDENING_REPORT.md`。
 - **安全准入门禁 BLOCKED**：OAR Gate、EV-EXT-01~07、RLS、`bage_ro_audit`、n8n 部署未满足。
 - **不得宣布生产就绪，不得启动 P4-M36**；待第 4 节 6 项全部完成后复审。
