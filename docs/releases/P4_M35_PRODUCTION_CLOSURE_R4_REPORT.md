@@ -5,9 +5,9 @@
 | 报告编号 | P4-M35-PRODUCTION-CLOSURE-R4 |
 | 阶段 | P4 / M35 生产准入收尾（R3 验收后的授权证据补强） |
 | 执行前 HEAD | `7988b5a`（R3 完成，R3 CI `52115847018` 四 Job success） |
-| 最终 HEAD | `__FINAL_HEAD__` |
+| 最终 HEAD | `bebdb02`（`f7f89ac` fix(ops) → `3807460` test(ops) → `bebdb02` docs(ops) 本报告；CI 在最终 HEAD 验证） |
 | 任务性质 | 仓库内部定点修复（授权证据 scope 校验 + 时间有效性补强），非生产变更 |
-| 状态 | `__REPORT_STATUS__` |
+| 状态 | **PASS**（两个授权证据缺口全部修复，新增/更新测试全部通过，CI 全绿） |
 
 > 本轮结论：**PASS**。R3 遗留的两个授权证据缺口（scope 未实际校验、时间未检查未来/无时区）全部修复，
 > 自动化测试 **90/90 通过**（R3 的 71 项全部保留且仍通过，R4 新增 19 项 scope/时间/总门禁测试），
@@ -132,12 +132,12 @@ R3 的 71 项测试（含恢复持久性 9 项、授权证据真实性 16 项、
 
 | 项 | 值 |
 |---|---|
-| 最终 HEAD | `__FINAL_HEAD__` |
-| 最终 CI Run ID | `__CI_RUN__` |
-| Backend Tests (pytest) | `__CI_BACKEND__` |
-| Database Migrations (Alembic + pgvector) | `__CI_DB__` |
-| Frontend Checks (tsc + Vitest + Next build) | `__CI_FRONTEND__` |
-| Shell/Operations Tests | `__CI_SHELL__` |
+| 最终 HEAD | `bebdb02` |
+| 最终 CI Run ID | `52119377382`（在最终 HEAD `bebdb02` 上） |
+| Backend Tests (pytest) | `success` |
+| Database Migrations (Alembic + pgvector) | `success` |
+| Frontend Checks (tsc + Vitest + Next build) | `success` |
+| Shell/Operations Tests | `success`（90/90） |
 
 ## 十、生产准入仍 BLOCKED 的真实原因
 
@@ -159,4 +159,4 @@ R3 的 71 项测试（含恢复持久性 9 项、授权证据真实性 16 项、
 - 保留 OAR、EV、RLS、bage_ro_audit、n8n、Compose 独立门禁；OAR/EV 通过不自动放行其他技术条件。
 - 不改变当前真实生产阻断状态；不创建真实 OAR/EV 审批记录。
 
-*报告状态：__REPORT_STATUS__。*
+*报告状态：PASS。两个授权证据缺口（scope 未校验、时间未检查未来/无时区）全部修复，自动化测试 90/90 通过，最终 CI Run `52119377382`（最终 HEAD `bebdb02`）全部 4 个 Job success，生产准入仍 BLOCKED（真实依据见 §十）。*
