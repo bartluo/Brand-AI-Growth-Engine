@@ -53,7 +53,7 @@
 | `N8N_WEBHOOK_SECRET` | 是 | ≥32B 随机 | 空 | HMAC 回调签名；缺失回调拒绝（fail-closed） |
 | `N8N_API_URL` | 可选 | 实例地址 | 空 | 仅状态展示 |
 | `N8N_API_KEY` | 可选 | 只读 Key | 空 | 仅状态展示，不写回 |
-| `N8N_ENCRYPTION_KEY` | 可选 | n8n 加密密钥 | 空 | compose 提供 |
+| `N8N_ENCRYPTION_KEY` | 是（生产） | 32B 随机（`openssl rand -hex 32`） | 空 | n8n 凭证加密密钥；**丢失则已存凭证无法解密恢复（不可逆）**；compose `:?` fail-closed 缺失拒绝启动 |
 
 ## 7. Worker / 队列
 

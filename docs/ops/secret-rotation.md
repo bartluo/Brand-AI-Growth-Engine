@@ -12,6 +12,8 @@
 | `N8N_WEBHOOK_SECRET` | 更新环境变量 | 旧签名回调立即 401（HMAC 比对失败） |
 | `REDIS_PASSWORD` | 更新环境变量 + 重启 redis | 旧连接失效 |
 | `POSTGRES_PASSWORD` | 更新环境变量 + ALTER ROLE | 旧连接失效 |
+| `BACKUP_ENCRYPTION_KEY` | 生成新密钥 → **重做全部备份** | 旧备份无法解密（丢失则已存备份不可恢复） |
+| `N8N_ENCRYPTION_KEY` | 生成新密钥 → **重导出全部 n8n 凭证** | 旧凭证无法解密（**丢失则不可恢复，不可逆**） |
 
 ## 2. JWT_SECRET 轮换（双 key，无中断）
 
@@ -51,6 +53,12 @@ POST /api/v1/ops/system-identities/{subject}/revoke
 - [ ] 旧凭证在吊销后返回 401/403（`/api/v1/ops/status` 反映）
 - [ ] 无任何 Secret 明文出现在 Git 历史（`git log -p | grep -i secret` 为空）
 - [ ] 系统身份旧 kid 吊销后，旧凭证 `verify_credential` 拒绝
+- [ ] `BACKUP_ENCRYPTION_KEY` 轮换后：新备份可解密、旧备份（旧密钥）可恢复或已重做
+- [ ] `N8N_ENCRYPTION_KEY` 轮换后：n8n 凭证重导出成功、旧密钥不再需要
+
+> **不可逆密钥**：`BACKUP_ENCRYPTION_KEY` 与 `N8N_ENCRYPTION_KEY` 丢失将导致已存
+> 备份/凭证无法恢复。必须外部 Secret 保管 + 定期验证可恢复；轮换前先确认可重做
+> （重做备份 / 重导出凭证），否则不得轮换。
 
 ## 6. 频率建议
 

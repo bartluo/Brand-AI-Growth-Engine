@@ -1,6 +1,8 @@
 # Brand AI Growth Engine
 
-品牌 AI 可发现性与推荐增长系统。当前版本：**阶段 8（管理后台 + 数据可视化 + 报告中心）**。
+品牌 AI 可发现性与推荐增长系统。当前进度：**M01-M35 已完成（M07-M34 与 P4-M35-R1 已正式关闭）；M36 未启动**。
+生产准入状态：**BLOCKED**——工程准备（P4-M35-PRODUCTION-CLOSURE-R1）已完成，真实生产部署验证条件已具备，
+但外部证据（EV-EXT-01~07）、OAR 授权（OAR-4/5/6）、RLS 与真实生产部署/运行尚未完成（见 `docs/ops/PRODUCTION_BLOCKERS_AND_EXIT_CRITERIA.md`）。
 
 系统通过持续采集公开信息、构建品牌知识资产、诊断 AI 平台表现，帮助品牌改善在 AI 回答中的可发现性。
 系统只改善公开信息的可发现性，**不控制第三方模型的训练、索引或推荐结果，也不承诺收录时间**。
@@ -32,14 +34,20 @@
 
 ## 生产部署
 
-见 `DEPLOYMENT.md`、`OPERATIONS.md`、`TROUBLESHOOTING.md`、`API_DOCUMENTATION.md`。
+见 `DEPLOYMENT.md`、`docs/ops/deployment.md`、`docs/ops/PRODUCTION_BLOCKERS_AND_EXIT_CRITERIA.md`。
 核心命令：
 
 ```powershell
+# 部署前 preflight（工程检查 + 生产授权门禁；缺必要配置 fail-closed，不输出 Secret）
+bash scripts/m35_preflight.sh --check all
+
 docker compose -f docker-compose.prod.yml up -d
 bash deployment/migrate.sh
 bash deployment/backup.sh
 ```
+
+> **生产准入仍为 BLOCKED**：工程配置可通过 preflight，但只要 OAR/RLS/外部证据未完成，
+> 最终状态仍是 BLOCKED。真实生产部署须取得 OAR 授权，不得由工程准备代替。
 | 向量 | 默认本地 Hashing 向量（离线可用），可切换 OpenAI 兼容 Embedding |
 | 部署 | Docker Compose（数据库与缓存容器化，应用进程当前主机运行） |
 
@@ -116,7 +124,7 @@ npm run dev        # 开发模式，http://localhost:3000
 ## 4. 运行测试
 
 ```powershell
-# 后端单元与接口测试（7 个）
+# 后端单元与接口测试（M01-M35 全量，1700+ 用例）
 cd backend
 $env:POSTGRES_PORT = "5434"; $env:REDIS_URL = "redis://127.0.0.1:6380"; $env:UPLOAD_DIR = "../storage/uploads"
 ..\.venv\Scripts\python.exe -m pytest
@@ -130,6 +138,7 @@ cd ..
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase6.py
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase7.py
 .\.venv\Scripts\python.exe scripts\dev\e2e_phase8.py
+.\.venv\Scripts\python.exe scripts\dev\e2e_phase9.py
 ```
 
 端到端链路：创建品牌 → 产品 → 事实 → 上传文档 → Worker 解析切块向量化 → 真实向量检索并返回来源。
@@ -209,7 +218,7 @@ Invoke-RestMethod "http://127.0.0.1:8000/api/v1/content/assets/<资产ID>/versio
 1. 外部上传/抓取内容一律视为不可信输入，清洗阶段隔离疑似提示词注入指令。
 2. 已验证事实（`review_status=verified`）必须提供来源链接，否则接口拒绝。
 3. 文档删除为受控操作，产品删除为软删除（状态置 `discontinued`）。
-4. 跨品牌数据隔离在表结构中预留 `brand_id`，RLS 行级安全策略在后续阶段启用。
+4. 跨品牌数据隔离在表结构中预留 `brand_id`；**RLS 行级安全策略当前仍为 BLOCKED**（需 OAR 授权，见 `docs/ops/PRODUCTION_BLOCKERS_AND_EXIT_CRITERIA.md`）。
 
 ## 7. 文档索引
 
