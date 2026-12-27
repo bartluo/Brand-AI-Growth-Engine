@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# P4-M35-PRODUCTION-CLOSURE-R1：n8n 工作流导入辅助脚本（可重复、幂等、dry-run 支持、fail-closed）。
+# P4-M35-PRODUCTION-CLOSURE-R2：n8n 工作流导入辅助脚本（修复 API 失败虚报成功）。
 #
 # 用途：
 #   - 从 workflows/n8n/（含 m34/）读取工作流 JSON，通过 n8n REST API 导入。
 #   - 幂等：按 name 匹配已有工作流，已存在则跳过（除非 --update）。
-#   - 重复执行不产生重复工作流、不覆盖已有生产配置（默认）。
-#   - --dry-run：仅输出将要执行的导入/跳过结果，不调用写接口。
+#   - --dry-run：仅输出将要执行的导入/跳过结果，不调用任何写接口（保留只读查询）。
 #   - 对缺失凭证/环境变量 fail-closed。
 #
-# 安全：
-#   - 工作流 JSON 不含真实 Secret（凭证在 n8n UI 单独配置，不写入 JSON）。
-#   - N8N_ENCRYPTION_KEY 缺失时拒绝写操作（避免 n8n 生成临时密钥导致凭证不可恢复）。
-#   - 输出 JSON 结果，不输出任何 Secret 值。
+# 修复（R2）：
+#   - 每次 API 请求检查 curl 退出码 + HTTP 状态码 + 响应 JSON 有效性。
+#   - 创建/更新/查询失败均明确记录失败并返回非零退出码；不虚报 created/updated。
+#   - 只有服务端明确返回成功且取得有效 workflow ID 才允许报告 created。
+#   - 工作流名称经环境变量传入 Python（避免字符串拼接注入/解析错误）。
+#   - 单工作流失败不掩盖其他工作流；最终汇总准确。
+#   - 不输出 API Key / 加密密钥 / 任何 Secret。
 #
 # 用法：
 #   scripts/m35_n8n_import.sh --dir workflows/n8n [--n8n-url http://n8n:5678] [--dry-run] [--update]
@@ -49,84 +51,219 @@ for cand in python3 python; do
 done
 [ -n "$PYBIN" ] || { echo "错误: 需要 python3 或 python 来解析工作流 JSON" >&2; exit 1; }
 
-json_field() { # json_field <json> <python_expr>
-  echo "$1" | "$PYBIN" -c "import json,sys;$2" 2>/dev/null || echo ""
-}
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
-api() { # api <method> <path> [json_body]
+# ---- API 调用：设置全局 API_BODY / API_HTTP_CODE / API_CURL_OK ----
+# 同时把最后一次调用的 (curl_ok, http_code) 写入 API_ERR_FILE，供命令替换子壳读取（避免全局变量丢失）。
+API_BODY=""
+API_HTTP_CODE="000"
+API_CURL_OK=0
+API_ERR_FILE="$TMP_DIR/api_err_$$"
+
+api_call() { # api_call <method> <path> [body]
   local method="$1" path="$2" body="${3:-}"
+  local tmp_body tmp_code curl_exit=0
+  tmp_body="$TMP_DIR/api_body_$$"; tmp_code="$TMP_DIR/api_code_$$"
+  : > "$tmp_body"; : > "$tmp_code"
   if [ -n "$body" ]; then
-    curl -sS -X "$method" -H "X-N8N-API-KEY: $N8N_API_KEY" -H "Content-Type: application/json" -d "$body" "$N8N_URL$path"
+    curl -sS -o "$tmp_body" -w '%{http_code}' -X "$method" \
+      -H "X-N8N-API-KEY: $N8N_API_KEY" -H "Content-Type: application/json" \
+      -d "$body" "$N8N_URL$path" > "$tmp_code" 2>/dev/null || curl_exit=$?
   else
-    curl -sS -X "$method" -H "X-N8N-API-KEY: $N8N_API_KEY" "$N8N_URL$path"
+    curl -sS -o "$tmp_body" -w '%{http_code}' -X "$method" \
+      -H "X-N8N-API-KEY: $N8N_API_KEY" \
+      "$N8N_URL$path" > "$tmp_code" 2>/dev/null || curl_exit=$?
   fi
+  [ $curl_exit -eq 0 ] && API_CURL_OK=1 || API_CURL_OK=0
+  API_BODY="$(cat "$tmp_body" 2>/dev/null || echo '')"
+  API_HTTP_CODE="$(cat "$tmp_code" 2>/dev/null || echo '000')"
+  printf '%s\t%s\n' "$API_CURL_OK" "$API_HTTP_CODE" > "$API_ERR_FILE"
+  rm -f "$tmp_body" "$tmp_code"
 }
 
-# 查询已有工作流 id（按 name）
-find_existing_id() {
-  local name="$1"
-  api GET "/api/v1/workflows?limit=250" | "$PYBIN" -c "
-import json,sys
+# ---- JSON 解析：经环境变量传参，不把工作流名称拼接进 Python 源码 ----
+# 输出到 stdout，退出码经 return 返回（0=成功；4=无效 JSON；5=非法 op）
+json_op() { # json_op <op> <json_text> [name]
+  local op="$1" json="$2" name="${3:-}"
+  BAGE_OP="$op" BAGE_NAME="$name" BAGE_JSON="$json" "$PYBIN" -c '
+import json,sys,os
+op=os.environ.get("BAGE_OP","")
+raw=os.environ.get("BAGE_JSON","")
+name=os.environ.get("BAGE_NAME","")
 try:
-    d=json.load(sys.stdin)
-    for w in d.get('data',[]):
-        if w.get('name')==\"$name\":
-            print(w.get('id','')); break
+    d=json.loads(raw)
 except Exception:
-    pass" 2>/dev/null || echo ""
+    print("__INVALID_JSON__"); sys.exit(4)
+if op=="name":
+    print(d.get("name","") or "")
+elif op=="template_id":
+    print((d.get("meta",{}) or {}).get("templateId","") or "")
+elif op=="id":
+    print(d.get("id","") or "")
+elif op=="find_by_name":
+    for w in d.get("data",[]) or []:
+        if w.get("name","")==name:
+            print(w.get("id","") or ""); break
+    else:
+        print("")
+else:
+    print("__BAD_OP__"); sys.exit(5)
+' 2>/dev/null
+  return $?
 }
 
+# 记录结果：RESULT_LINES（每行一个 JSON 对象，经 python 正确转义）
 RESULT_LINES=()
+FAIL_COUNT=0
+DONE_COUNT=0
+
+emit_record() { # emit_record <file> <templateId> <action> <id> <status>
+  BAGE_FILE="$1" BAGE_TID="$2" BAGE_ACTION="$3" BAGE_ID="$4" BAGE_STATUS="$5" \
+    "$PYBIN" -c '
+import json,sys,os
+print(json.dumps({
+    "file": os.environ.get("BAGE_FILE",""),
+    "templateId": os.environ.get("BAGE_TID",""),
+    "action": os.environ.get("BAGE_ACTION",""),
+    "id": os.environ.get("BAGE_ID",""),
+    "status": os.environ.get("BAGE_STATUS",""),
+}, ensure_ascii=False))
+' 2>/dev/null
+}
+
+record_fail() { # record_fail <file> <tid> <action> <reason>
+  FAIL_COUNT=$((FAIL_COUNT+1))
+  RESULT_LINES+=("$(emit_record "$1" "$2" "$3" "" "failed: $4")")
+}
+
+find_existing_id() { # find_existing_id <name> -> echo id（空=不存在；__API_ERROR__=查询失败）
+  local name="$1" out rc
+  api_call GET "/api/v1/workflows?limit=250"
+  if [ "$API_CURL_OK" -ne 1 ]; then
+    echo "__API_ERROR__"; return 1
+  fi
+  if [ "$API_HTTP_CODE" != "200" ]; then
+    echo "__API_ERROR__"; return 1
+  fi
+  out="$(json_op find_by_name "$API_BODY" "$name")"; rc=$?
+  if [ $rc -ne 0 ]; then
+    echo "__API_ERROR__"; return 1
+  fi
+  echo "$out"
+}
+
 WORKFLOW_FILES=()
 while IFS= read -r f; do WORKFLOW_FILES+=("$f"); done < <(find "$DIR" -name "*.json" -type f | sort)
 
 import_one() {
-  local file="$1" base data name tid key
+  local file="$1" base data name tid key rc
   base=$(basename "$file")
   data=$(cat "$file")
-  name=$(json_field "$data" "print(json.load(sys.stdin).get('name',''))")
-  tid=$(json_field "$data" "print(json.load(sys.stdin).get('meta',{}).get('templateId',''))")
+  name="$(json_op name "$data")"; rc=$?
+  if [ $rc -ne 0 ]; then
+    record_fail "$base" "${name:-$base}" "parse" "工作流 JSON 解析失败"
+    return 1
+  fi
+  tid="$(json_op template_id "$data")"; rc=$?
+  if [ $rc -ne 0 ]; then tid=""; fi
   key="${tid:-$name}"
 
-  local existing_id=""
-  existing_id=$(find_existing_id "$name")
+  if [ -z "$name" ]; then
+    record_fail "$base" "$key" "parse" "工作流缺少 name 字段"
+    return 1
+  fi
+
+  local existing_id
+  existing_id="$(find_existing_id "$name")"
+  if [ "$existing_id" = "__API_ERROR__" ]; then
+    local cok=0 chc="000"
+    if [ -f "$API_ERR_FILE" ]; then
+      IFS=$'\t' read -r cok chc < "$API_ERR_FILE" 2>/dev/null || { cok=0; chc="000"; }
+    fi
+    record_fail "$base" "$key" "query" "查询 API 失败（curl=${cok:-0} http=${chc:-000}）"
+    return 1
+  fi
 
   if [ -n "$existing_id" ]; then
     if [ "$UPDATE" -eq 1 ]; then
       if [ "$DRY_RUN" -eq 1 ]; then
-        RESULT_LINES+=("$(printf '{"file":"%s","templateId":"%s","action":"update","id":"%s","status":"dry-run"}' "$base" "$key" "$existing_id")")
+        RESULT_LINES+=("$(emit_record "$base" "$key" "update" "$existing_id" "dry-run")")
       else
-        local resp; resp=$(api PUT "/api/v1/workflows/$existing_id" "$data")
-        RESULT_LINES+=("$(printf '{"file":"%s","templateId":"%s","action":"update","id":"%s","status":"updated"}' "$base" "$key" "$existing_id")")
+        api_call PUT "/api/v1/workflows/$existing_id" "$data"
+        if [ "$API_CURL_OK" -ne 1 ]; then
+          record_fail "$base" "$key" "update" "PUT 连接失败（curl=${API_CURL_OK}）"
+          return 1
+        fi
+        if [ "$API_HTTP_CODE" != "200" ] && [ "$API_HTTP_CODE" != "201" ]; then
+          record_fail "$base" "$key" "update" "PUT 返回 HTTP ${API_HTTP_CODE}"
+          return 1
+        fi
+        # 校验响应为合法 JSON（成功更新应回 workflow 对象）
+        local upd_id; upd_id="$(json_op id "$API_BODY")"; rc=$?
+        if [ $rc -ne 0 ]; then
+          record_fail "$base" "$key" "update" "PUT 响应非合法 JSON"
+          return 1
+        fi
+        RESULT_LINES+=("$(emit_record "$base" "$key" "update" "$existing_id" "updated")")
       fi
     else
-      RESULT_LINES+=("$(printf '{"file":"%s","templateId":"%s","action":"skip","id":"%s","status":"exists"}' "$base" "$key" "$existing_id")")
+      RESULT_LINES+=("$(emit_record "$base" "$key" "skip" "$existing_id" "exists")")
     fi
   else
     if [ "$DRY_RUN" -eq 1 ]; then
-      RESULT_LINES+=("$(printf '{"file":"%s","templateId":"%s","action":"create","id":"","status":"dry-run"}' "$base" "$key")")
+      RESULT_LINES+=("$(emit_record "$base" "$key" "create" "" "dry-run")")
     else
-      local resp2; resp2=$(api POST "/api/v1/workflows" "$data")
-      local newid; newid=$(json_field "$resp2" "print(json.load(sys.stdin).get('id',''))")
-      RESULT_LINES+=("$(printf '{"file":"%s","templateId":"%s","action":"create","id":"%s","status":"created"}' "$base" "$key" "$newid")")
+      api_call POST "/api/v1/workflows" "$data"
+      if [ "$API_CURL_OK" -ne 1 ]; then
+        record_fail "$base" "$key" "create" "POST 连接失败（curl=${API_CURL_OK}）"
+        return 1
+      fi
+      if [ "$API_HTTP_CODE" != "200" ] && [ "$API_HTTP_CODE" != "201" ]; then
+        record_fail "$base" "$key" "create" "POST 返回 HTTP ${API_HTTP_CODE}"
+        return 1
+      fi
+      local newid
+      newid="$(json_op id "$API_BODY")"; rc=$?
+      if [ $rc -ne 0 ] || [ -z "$newid" ]; then
+        record_fail "$base" "$key" "create" "POST 成功但缺少有效 workflow ID"
+        return 1
+      fi
+      RESULT_LINES+=("$(emit_record "$base" "$key" "create" "$newid" "created")")
     fi
   fi
+  DONE_COUNT=$((DONE_COUNT+1))
+  return 0
 }
 
 for f in "${WORKFLOW_FILES[@]}"; do
-  import_one "$f"
+  import_one "$f" || true
 done
 
-echo "{"
-echo "  \"n8n_url\": \"$N8N_URL\","
-echo "  \"dry_run\": $([ $DRY_RUN -eq 1 ] && echo true || echo false),"
-echo "  \"workflows\": ["
-i=0
-n=${#RESULT_LINES[@]}
-for r in "${RESULT_LINES[@]}"; do
-  comma=""; [ $i -lt $((n-1)) ] && comma=","
-  printf '    %s%s\n' "$r" "$comma"
-  i=$((i+1))
-done
-echo "  ]"
-echo "}"
+# ---- 汇总输出（经 python 保证合法 JSON）----
+BAGE_URL="$N8N_URL" BAGE_DRY="$DRY_RUN" BAGE_TOTAL="${#WORKFLOW_FILES[@]}" \
+BAGE_DONE="$DONE_COUNT" BAGE_FAIL="$FAIL_COUNT" \
+BAGE_LINES="$(printf '%s\n' "${RESULT_LINES[@]}" 2>/dev/null || true)" \
+"$PYBIN" -c '
+import json,sys,os
+lines=[l for l in os.environ.get("BAGE_LINES","").split("\n") if l.strip()]
+wf=[]
+for l in lines:
+    try: wf.append(json.loads(l))
+    except Exception: pass
+out={
+    "n8n_url": os.environ.get("BAGE_URL",""),
+    "dry_run": os.environ.get("BAGE_DRY","0")=="1",
+    "total": int(os.environ.get("BAGE_TOTAL","0") or 0),
+    "completed": int(os.environ.get("BAGE_DONE","0") or 0),
+    "failed": int(os.environ.get("BAGE_FAIL","0") or 0),
+    "workflows": wf,
+}
+print(json.dumps(out, ensure_ascii=False, indent=2))
+'
+
+if [ "$FAIL_COUNT" -gt 0 ]; then
+  echo "[m35-n8n-import] 存在 $FAIL_COUNT 个失败工作流" >&2
+  exit 1
+fi
+exit 0

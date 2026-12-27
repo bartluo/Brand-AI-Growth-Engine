@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# m35_preflight.sh — 生产部署前自动检查（P4-M35-PRODUCTION-CLOSURE-R1 / WP-04）
+# m35_preflight.sh — 生产部署前自动检查（P4-M35-PRODUCTION-CLOSURE-R2 / WP-03 修复）
 #
 # 用途：
 #   - ENGINEERING_PREFLIGHT：工程配置检查（环境变量 / Compose / 备份 / n8n / 迁移）。
@@ -8,10 +8,20 @@
 #   - 最终状态：仅当"工程配置全部通过" 且 "生产授权门禁通过" 才为 READY；
 #     否则 BLOCKED。未授权 / 未验证项绝不判为 PASS。
 #
+# R2 状态机修复（fail-closed）：
+#   - OAR-4/5/6：仅显式 APPROVED 判 PASS；PENDING/缺失/未知一律 BLOCKED。
+#   - EV-EXT-01~07：仅显式 ACCEPTED 判 PASS；NOT_PROVIDED/PROVIDED/未知一律 BLOCKED（PROVIDED 只代表收到，不代表审核接受）。
+#   - RLS：ENABLED 仅表示技术状态（判该检查 PASS）；不代表 OAR 授权自动通过（OAR 为独立门禁）。
+#   - bage_ro_audit：CREATED 仅表示技术状态（判该检查 PASS）；不代表授权自动通过。
+#   - n8n / Compose：仅 VERIFIED 判 PASS；DEPLOYED/RUNNING 不等于端到端验收通过（记为 NOT_VERIFIED，仍阻断最终准入）。
+#   - 默认不提供任何 PASS；缺失/未知/状态冲突/输入伪造一律 fail-closed。
+#   - 状态来源：env 注入（生产部署时提供真实状态）→ 若无，则读取阻断清单文档 → 否则用安全默认值。
+#
 # 安全：
 #   - 只读取环境变量，绝不输出 Secret 值（只输出 存在/缺失/通过/失败）。
 #   - 检查失败返回非零退出码；缺少必要配置 fail-closed。
 #   - 不自动执行数据库变更、不创建角色、不启用 RLS、不启动服务、不部署工作流。
+#   - JSON 输出始终为合法 JSON（经 python 编码，特殊字符不破坏结构）。
 #
 # 用法：
 #   scripts/m35_preflight.sh                          # 全部检查（engineering + authorization）
@@ -19,10 +29,11 @@
 #   scripts/m35_preflight.sh --check authorization    # 仅授权门禁
 #   scripts/m35_preflight.sh --format json            # 输出 JSON
 #   scripts/m35_preflight.sh --output /tmp/preflight.json
+#   scripts/m35_preflight.sh --status-file docs/ops/PRODUCTION_BLOCKERS_AND_EXIT_CRITERIA.md
 #
 # 退出码：
 #   0 = 检查范围内全部通过（且授权门禁通过，若包含 authorization）
-#   1 = 存在失败项（FAIL / MISSING / BLOCKED）
+#   1 = 存在失败项（FAIL / MISSING / BLOCKED / NOT_VERIFIED）
 #   2 = 用法错误
 # =============================================================================
 set -uo pipefail
@@ -30,14 +41,16 @@ set -uo pipefail
 MODE="all"
 FORMAT="text"
 OUTFILE=""
+STATUS_FILE="${STATUS_FILE:-docs/ops/PRODUCTION_BLOCKERS_AND_EXIT_CRITERIA.md}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check) MODE="${2:?--check 需要 engineering|authorization|all}"; shift 2 ;;
     --format) FORMAT="${2:?--format 需要 text|json}"; shift 2 ;;
     --output) OUTFILE="${2:?--output 需要文件路径}"; shift 2 ;;
+    --status-file) STATUS_FILE="${2:?--status-file 需要文件路径}"; shift 2 ;;
     -h|--help) grep -E '^#( |$)' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "用法错误: 未知参数 $1"; exit 2 ;;
+    *) echo "用法错误: 未知参数 $1" >&2; exit 2 ;;
   esac
 done
 
@@ -48,11 +61,10 @@ BLOCKED="BLOCKED"
 NOT_VERIFIED="NOT_VERIFIED"
 MISSING="MISSING"
 
-# --- 结果收集 ---
+# --- 结果收集（每行: category\tcheck\tstatus\tdetail）---
 RESULTS=()
 
 add_result() {
-  # add_result <category> <check> <status> <detail>
   RESULTS+=("$(printf '%s\t%s\t%s\t%s' "$1" "$2" "$3" "$4")")
 }
 
@@ -81,6 +93,58 @@ check_env() {
   fi
   add_result "ENGINEERING" "$name" "$PASS" "$desc 已设置"
   return 0
+}
+
+# =============================================================================
+# 授权状态来源：env 注入 → 阻断清单文档解析 → 安全默认值
+# =============================================================================
+# 从阻断清单文档提取某个阻断项的状态值（如 OAR-4 / RLS / bage_ro_audit / n8n / Compose）。
+# 成功输出状态字符串（如 APPROVED / PENDING / ENABLED / BLOCKED），失败返回 1。
+doc_status() {
+  local key="$1" line
+  [[ -f "$STATUS_FILE" ]] || return 1
+  line=$(grep -E "^\|\s*$key\b" "$STATUS_FILE" | head -1)
+  [[ -n "$line" ]] || return 1
+  # 提取行内第一个 **STATUS**（形如 | 项 | **PENDING** |）
+  sed -n 's/.*|\s*\*\*\([A-Za-z_]*\)\*\*.*/\1/p' <<<"$line" | head -1
+}
+
+# 读取某项授权状态：env 覆盖 > 文档 > 默认值。
+# env 变量名映射（支持含连字符键）：OAR4_STATUS / OAR5_STATUS / OAR6_STATUS / RLS_STATUS /
+#   BAGE_RO_AUDIT_STATUS / N8N_DEPLOYED_STATUS / PROD_RUNNING_STATUS / EVEXT01..07_STATUS。
+read_gate_status() {
+  local key="$1" default="${2:-}"
+  local env_val=""
+  case "$key" in
+    OAR-4) env_val="${OAR4_STATUS:-}" ;;
+    OAR-5) env_val="${OAR5_STATUS:-}" ;;
+    OAR-6) env_val="${OAR6_STATUS:-}" ;;
+    RLS) env_val="${RLS_STATUS:-}" ;;
+    BAGE_RO_AUDIT) env_val="${BAGE_RO_AUDIT_STATUS:-}" ;;
+    N8N_DEPLOY) env_val="${N8N_DEPLOYED_STATUS:-}" ;;
+    COMPOSE_RUN) env_val="${PROD_RUNNING_STATUS:-}" ;;
+    EV-EXT-01) env_val="${EVEXT01_STATUS:-}" ;;
+    EV-EXT-02) env_val="${EVEXT02_STATUS:-}" ;;
+    EV-EXT-03) env_val="${EVEXT03_STATUS:-}" ;;
+    EV-EXT-04) env_val="${EVEXT04_STATUS:-}" ;;
+    EV-EXT-05) env_val="${EVEXT05_STATUS:-}" ;;
+    EV-EXT-06) env_val="${EVEXT06_STATUS:-}" ;;
+    EV-EXT-07) env_val="${EVEXT07_STATUS:-}" ;;
+    *) env_val="" ;;
+  esac
+  [[ -n "$env_val" ]] && { echo "$env_val"; return 0; }
+
+  # 文档解析（EV 为合并行，特殊处理）
+  local doc
+  if [[ "$key" == EV-EXT-* ]]; then
+    doc=$(doc_status "EV-EXT-01~07") || doc=""
+    # 若文档未单独列出，回退到合并行；合并行状态对全部 7 项一致
+    [[ -n "$doc" ]] && { echo "$doc"; return 0; }
+  else
+    doc=$(doc_status "$key") || doc=""
+    [[ -n "$doc" ]] && { echo "$doc"; return 0; }
+  fi
+  echo "$default"
 }
 
 # =============================================================================
@@ -130,7 +194,7 @@ run_engineering() {
   [[ -n "${SYSTEM_IDENTITY_SUBJECT:-}" ]] && add_result "ENGINEERING" "SYSTEM_IDENTITY_SUBJECT" "$PASS" "已设置" \
     || add_result "ENGINEERING" "SYSTEM_IDENTITY_SUBJECT" "$MISSING" "未设置"
 
-  # 6. Worker 不得持有签发私钥（检查 compose：worker 环境无 SYSTEM_IDENTITY_PRIVATE_KEY）
+  # 6. Worker 不得持有签发私钥
   local compose_file="${COMPOSE_FILE:-docker-compose.prod.yml}"
   if [[ -f "$compose_file" ]]; then
     local worker_env
@@ -172,19 +236,23 @@ run_engineering() {
     add_result "ENGINEERING" "persistent_volumes" "$FAIL" "缺少持久化数据卷声明"
   fi
 
-  # 11. 备份脚本启用加密（检查 m35_backup_restore.sh 含 openssl enc / AES）
-  local bk_script="${BACKUP_SCRIPT:-scripts/m35_backup_restore.sh}"
-  if [[ -f "$bk_script" ]]; then
-    if grep -qE "openssl enc|AES-256-CBC|BACKUP_ENCRYPTION_KEY" "$bk_script"; then
-      add_result "ENGINEERING" "backup_script_encryption" "$PASS" "m35_backup_restore.sh 启用 AES-256-CBC 加密"
-    else
-      add_result "ENGINEERING" "backup_script_encryption" "$FAIL" "备份脚本未启用加密（明文风险）"
+  # 11. 备份脚本启用加密（PG + storage 备份脚本均须启用 AES-256-CBC）
+  local ok_bk=0
+  for bk_script in "${BACKUP_SCRIPT:-scripts/m35_backup_restore.sh}" scripts/m35_backup_storage.sh; do
+    if [[ -f "$bk_script" ]] && grep -qE "openssl enc|AES-256-CBC|BACKUP_ENCRYPTION_KEY" "$bk_script"; then
+      ok_bk=1
+    elif [[ -f "$bk_script" ]]; then
+      add_result "ENGINEERING" "backup_script_encryption" "$FAIL" "$bk_script 未启用 AES-256-CBC（明文风险）"
+      return
     fi
+  done
+  if [[ $ok_bk -eq 1 ]]; then
+    add_result "ENGINEERING" "backup_script_encryption" "$PASS" "PG/storage 备份脚本启用 AES-256-CBC 加密"
   else
-    add_result "ENGINEERING" "backup_script_encryption" "$MISSING" "备份脚本缺失: $bk_script"
+    add_result "ENGINEERING" "backup_script_encryption" "$MISSING" "备份脚本缺失"
   fi
 
-  # 12. n8n 不暴露公网端口（compose 中 n8n 无 ports 映射）
+  # 12. n8n 不暴露公网端口
   local n8n_env
   n8n_env=$(sed -n '/^  n8n:/,/^  [a-z]/p' "$compose_file" 2>/dev/null)
   if echo "$n8n_env" | grep -qE "ports:|5678:5678"; then
@@ -234,85 +302,67 @@ run_engineering() {
 }
 
 # =============================================================================
-# PRODUCTION_AUTHORIZATION_GATE
+# PRODUCTION_AUTHORIZATION_GATE（R2 状态机，fail-closed）
 # =============================================================================
-# 读取授权状态（支持含连字符的名称，如 OAR-4 / EV-EXT-01）。
-# 仅作为默认状态来源，实际以 docs/ops/PRODUCTION_BLOCKERS_AND_EXIT_CRITERIA.md 为准。
-read_gate_status() {
-  local key="$1" default="${2:-}"
-  # 允许调用方以 env 覆盖（生产部署时可注入真实状态，绝不硬编码 PASS）
-  case "$key" in
-    OAR-4) echo "${OAR4_STATUS:-$default}" ;;
-    OAR-5) echo "${OAR5_STATUS:-$default}" ;;
-    OAR-6) echo "${OAR6_STATUS:-$default}" ;;
-    RLS) echo "${RLS_STATUS:-$default}" ;;
-    BAGE_RO_AUDIT) echo "${BAGE_RO_AUDIT_STATUS:-$default}" ;;
-    N8N_DEPLOY) echo "${N8N_DEPLOYED_STATUS:-$default}" ;;
-    COMPOSE_RUN) echo "${PROD_RUNNING_STATUS:-$default}" ;;
-    EV-EXT-01) echo "${EVEXT01_STATUS:-$default}" ;;
-    EV-EXT-02) echo "${EVEXT02_STATUS:-$default}" ;;
-    EV-EXT-03) echo "${EVEXT03_STATUS:-$default}" ;;
-    EV-EXT-04) echo "${EVEXT04_STATUS:-$default}" ;;
-    EV-EXT-05) echo "${EVEXT05_STATUS:-$default}" ;;
-    EV-EXT-06) echo "${EVEXT06_STATUS:-$default}" ;;
-    EV-EXT-07) echo "${EVEXT07_STATUS:-$default}" ;;
-    *) echo "$default" ;;
-  esac
-}
-
 run_authorization() {
-  # 只整理真实状态；绝不把未收到/未部署/未创建判为 PASS。
-  # 状态来源：调用方 env 注入（生产部署时提供真实状态）或默认 BLOCKED/NOT_VERIFIED/NOT_PROVIDED。
   local st
 
-  # OAR-4/5/6
+  # --- OAR-4/5/6：仅显式 APPROVED 判 PASS；PENDING/缺失/未知一律 BLOCKED ---
   for gate in OAR-4 OAR-5 OAR-6; do
     st=$(read_gate_status "$gate" "PENDING")
-    case "$st" in
-      APPROVED|PASS) add_result "AUTHORIZATION" "$gate" "$BLOCKED" "OAR 待最终批准；不得在批准前执行生产变更（状态: $st）" ;;
-      *) add_result "AUTHORIZATION" "$gate" "$BLOCKED" "OAR 授权未完成（状态: $st）" ;;
-    esac
+    if [[ "$st" == "APPROVED" ]]; then
+      add_result "AUTHORIZATION" "$gate" "$PASS" "OAR 已获书面批准（DEC-${gate}=APPROVED）"
+    else
+      add_result "AUTHORIZATION" "$gate" "$BLOCKED" "OAR 授权未完成（状态: $st）；仅 APPROVED 可通过，不得在批准前执行生产变更"
+    fi
   done
 
-  # RLS
+  # --- RLS：ENABLED 仅技术状态（该检查 PASS）；不代表 OAR 授权自动通过 ---
   st=$(read_gate_status "RLS" "BLOCKED")
   if [[ "$st" == "ENABLED" ]]; then
-    add_result "AUTHORIZATION" "postgres_rls" "$PASS" "RLS 已启用"
+    add_result "AUTHORIZATION" "postgres_rls" "$PASS" "RLS 已启用（技术状态）；不代表 OAR 授权自动通过（OAR 为独立门禁）"
   else
-    add_result "AUTHORIZATION" "postgres_rls" "$BLOCKED" "RLS 未启用（BLOCKED，不得擅自启用）"
+    add_result "AUTHORIZATION" "postgres_rls" "$BLOCKED" "RLS 未启用（状态: $st）；不得擅自启用"
   fi
 
-  # bage_ro_audit
+  # --- bage_ro_audit：CREATED 仅技术状态（该检查 PASS）；不代表授权自动通过 ---
   st=$(read_gate_status "BAGE_RO_AUDIT" "NOT_CREATED")
   if [[ "$st" == "CREATED" ]]; then
-    add_result "AUTHORIZATION" "bage_ro_audit" "$PASS" "只读审计角色已创建"
+    add_result "AUTHORIZATION" "bage_ro_audit" "$PASS" "只读审计角色已创建（技术状态）；不代表授权自动通过"
   else
-    add_result "AUTHORIZATION" "bage_ro_audit" "$BLOCKED" "未创建（NOT_CREATED，不得擅自创建）"
+    add_result "AUTHORIZATION" "bage_ro_audit" "$BLOCKED" "未创建（状态: $st）；不得擅自创建"
   fi
 
-  # n8n 真实部署
+  # --- n8n 真实部署：仅 VERIFIED 判 PASS；DEPLOYED 不等于端到端验收通过（NOT_VERIFIED，仍阻断）---
   st=$(read_gate_status "N8N_DEPLOY" "NOT_VERIFIED")
-  if [[ "$st" == "DEPLOYED" || "$st" == "VERIFIED" ]]; then
-    add_result "AUTHORIZATION" "n8n_real_deployment" "$PASS" "真实 n8n 已部署并验证"
+  if [[ "$st" == "VERIFIED" ]]; then
+    add_result "AUTHORIZATION" "n8n_real_deployment" "$PASS" "真实 n8n 已部署并通过端到端验收"
+  elif [[ "$st" == "DEPLOYED" ]]; then
+    add_result "AUTHORIZATION" "n8n_real_deployment" "$NOT_VERIFIED" "n8n 已部署但未端到端验收（DEPLOYED≠VERIFIED，阻断最终准入）"
   else
-    add_result "AUTHORIZATION" "n8n_real_deployment" "$NOT_VERIFIED" "真实 n8n 实例未部署/未验证（工程准备≠部署）"
+    add_result "AUTHORIZATION" "n8n_real_deployment" "$NOT_VERIFIED" "真实 n8n 实例未部署/未验证（状态: $st）"
   fi
 
-  # Compose 真实生产运行
+  # --- Compose 真实生产运行：仅 VERIFIED 判 PASS；RUNNING 不等于验收通过 ---
   st=$(read_gate_status "COMPOSE_RUN" "NOT_VERIFIED")
-  if [[ "$st" == "RUNNING" || "$st" == "VERIFIED" ]]; then
-    add_result "AUTHORIZATION" "compose_real_prod_run" "$PASS" "真实生产 Compose 已运行"
+  if [[ "$st" == "VERIFIED" ]]; then
+    add_result "AUTHORIZATION" "compose_real_prod_run" "$PASS" "真实生产 Compose 已运行并通过验收"
+  elif [[ "$st" == "RUNNING" ]]; then
+    add_result "AUTHORIZATION" "compose_real_prod_run" "$NOT_VERIFIED" "生产 Compose 已运行但未端到端验收（RUNNING≠VERIFIED，阻断最终准入）"
   else
-    add_result "AUTHORIZATION" "compose_real_prod_run" "$NOT_VERIFIED" "真实生产 Compose 未运行验证"
+    add_result "AUTHORIZATION" "compose_real_prod_run" "$NOT_VERIFIED" "真实生产 Compose 未运行验证（状态: $st）"
   fi
 
-  # 外部证据
+  # --- EV-EXT-01~07：仅显式 ACCEPTED 判 PASS；NOT_PROVIDED/PROVIDED/未知一律 BLOCKED ---
   for ev in EV-EXT-01 EV-EXT-02 EV-EXT-03 EV-EXT-04 EV-EXT-05 EV-EXT-06 EV-EXT-07; do
     st=$(read_gate_status "$ev" "NOT_PROVIDED")
-    case "$st" in
-      PROVIDED|VERIFIED) add_result "AUTHORIZATION" "$ev" "$PASS" "外部证据已提供" ;;
-      *) add_result "AUTHORIZATION" "$ev" "$BLOCKED" "外部证据未提供（NOT_PROVIDED）" ;;
-    esac
+    if [[ "$st" == "ACCEPTED" ]]; then
+      add_result "AUTHORIZATION" "$ev" "$PASS" "外部证据已提交并经审核接受（ACCEPTED）"
+    elif [[ "$st" == "PROVIDED" ]]; then
+      add_result "AUTHORIZATION" "$ev" "$BLOCKED" "外部证据已收到但未审核通过（PROVIDED≠ACCEPTED）"
+    else
+      add_result "AUTHORIZATION" "$ev" "$BLOCKED" "外部证据未提交/未接受（状态: $st）"
+    fi
   done
 }
 
@@ -328,38 +378,44 @@ finalize() {
     IFS=$'\t' read -r cat _ st _ <<<"$r"
     if [[ "$cat" == "ENGINEERING" ]]; then
       has_eng=1
-      # 工程检查：FAIL/MISSING 才阻断；NOT_VERIFIED 仅记录（环境不可用，非配置错误）。
       [[ "$st" == "FAIL" || "$st" == "MISSING" ]] && eng_fail=1
     fi
     if [[ "$cat" == "AUTHORIZATION" ]]; then
       has_auth=1
-      # 授权门禁：任何非 PASS（含 NOT_VERIFIED/BLOCKED/MISSING）都阻断——未授权/未验证不得放行。
       [[ "$st" != "PASS" ]] && auth_fail=1
     fi
   done
 
   local overall="READY"
-  [[ $eng_fail -eq 1 ]] && overall="BLOCKED_ENGINEERING"
-  [[ $auth_fail -eq 1 ]] && overall="BLOCKED_AUTHORIZATION"
   [[ $eng_fail -eq 1 && $auth_fail -eq 1 ]] && overall="BLOCKED"
+  [[ $eng_fail -eq 1 && $auth_fail -eq 0 ]] && overall="BLOCKED_ENGINEERING"
+  [[ $eng_fail -eq 0 && $auth_fail -eq 1 ]] && overall="BLOCKED_AUTHORIZATION"
 
-  # 输出
+  # 组装输出（JSON 经 python 编码，保证合法且不泄露 Secret）
+  local json_file
+  json_file="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/bage_preflight_$$.json")"
+  BAGE_OVERALL="$overall" BAGE_ENG="$eng_fail" BAGE_AUTH="$auth_fail" \
+  BAGE_ROWS="$(printf '%s\n' "${RESULTS[@]}" 2>/dev/null || true)" \
+  "$PYBIN" -c '
+import json,sys,os
+rows=[]
+for line in os.environ.get("BAGE_ROWS","").split("\n"):
+    if not line.strip(): continue
+    parts=line.split("\t")
+    if len(parts)>=4:
+        rows.append({"category":parts[0],"check":parts[1],"status":parts[2],"detail":parts[3]})
+out={
+    "preflight":"P4-M35-PRODUCTION-CLOSURE-R2",
+    "overall_status":os.environ.get("BAGE_OVERALL","BLOCKED"),
+    "engineering_pass":os.environ.get("BAGE_ENG","1")!="1",
+    "authorization_pass":os.environ.get("BAGE_AUTH","1")!="1",
+    "checks":rows,
+}
+print(json.dumps(out, ensure_ascii=False, indent=2))
+' > "$json_file" 2>/dev/null || true
+
   if [[ "$FORMAT" == "json" ]]; then
-    echo "{"
-    echo "  \"preflight\": \"P4-M35-PRODUCTION-CLOSURE-R1\","
-    echo "  \"overall_status\": \"$overall\","
-    echo "  \"checks\": ["
-    local i=0 n=${#RESULTS[@]}
-    for r in "${RESULTS[@]}"; do
-      IFS=$'\t' read -r cat name st detail <<<"$r"
-      local comma=""
-      [[ $i -lt $((n-1)) ]] && comma=","
-      # 仅输出布尔/存在性，不输出 Secret 值本身
-      printf '    {"category":"%s","check":"%s","status":"%s","detail":"%s"}%s\n' "$cat" "$name" "$st" "$detail" "$comma"
-      i=$((i+1))
-    done
-    echo "  ]"
-    echo "}"
+    cat "$json_file"
   else
     echo "=== P4-M35 生产部署前检查 ==="
     echo "ENGINEERING_PREFLIGHT: $( [[ $eng_fail -eq 1 ]] && echo FAIL || echo PASS )"
@@ -371,8 +427,8 @@ finalize() {
       printf '  [%s] %-32s %-14s %s\n' "$cat" "$name" "$st" "$detail"
     done
   fi
+  rm -f "$json_file"
 
-  # 退出码：仅当全部检查（含授权）通过为 0
   if [[ "$MODE" == "all" ]]; then
     [[ $eng_fail -eq 0 && $auth_fail -eq 0 ]] && return 0 || return 1
   elif [[ "$MODE" == "engineering" ]]; then
@@ -383,6 +439,12 @@ finalize() {
 }
 
 # 主流程
+PYBIN=""
+for cand in python3 python; do
+  if command -v "$cand" >/dev/null 2>&1; then PYBIN="$cand"; break; fi
+done
+[[ -n "$PYBIN" ]] || { echo "错误: 需要 python3 或 python 来生成合法 JSON" >&2; exit 1; }
+
 [[ "$MODE" == "engineering" || "$MODE" == "all" ]] && run_engineering
 [[ "$MODE" == "authorization" || "$MODE" == "all" ]] && run_authorization
 
