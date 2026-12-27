@@ -591,6 +591,77 @@ ALL=$(pf2_overall "RLS_STATUS=ENABLED" "BAGE_RO_AUDIT_STATUS=CREATED" "N8N_DEPLO
 [ "$ALL" = "READY" ] && ok "全部有效 + 技术满足 -> READY" || bad "全部有效应 READY: $ALL"
 rm -rf "$EVD4"
 
+# ============================================================
+echo "=== 4d) m35_preflight.sh 严格 ISO 8601 时间格式（R5 WP-01/02，临时测试密钥）==="
+EVD5="$WORK/evd5"; rm -rf "$EVD5"; mkdir -p "$EVD5"
+# 生成"过去/未来瞬间"以指定时区偏移表示的严格 ISO 8601 字符串（微秒清零，h=0 输出 Z，否则 ±HH:MM）
+# <tz_hours> -> e.g. 0->...Z, 8->...+08:00, -5->...-05:00
+gen_past_tz() {
+  python3 -c 'import sys
+from datetime import datetime, timezone, timedelta
+h=int(sys.argv[1])
+dt=(datetime.now(timezone.utc)-timedelta(hours=1)).astimezone(timezone(timedelta(hours=h))).replace(microsecond=0)
+print(dt.strftime("%Y-%m-%dT%H:%M:%SZ") if h==0 else dt.isoformat())' "$1" 2>/dev/null
+}
+gen_fut_tz() {
+  python3 -c 'import sys
+from datetime import datetime, timezone, timedelta
+h=int(sys.argv[1])
+dt=(datetime.now(timezone.utc)+timedelta(hours=1)).astimezone(timezone(timedelta(hours=h))).replace(microsecond=0)
+print(dt.strftime("%Y-%m-%dT%H:%M:%SZ") if h==0 else dt.isoformat())' "$1" 2>/dev/null
+}
+
+# ---- 非法时间反例（OAR）----
+for bad in "Dec 27 2026 12:00:00 +00:00" "December 27, 2026 12:00:00 UTC" "tomorrow +00:00" "2026-12-27" "2026-12-27 12:00:00Z" "2026-13-27T12:00:00Z" "2026-02-30T12:00:00Z" "2026-12-27T25:00:00Z" "2026-12-27T12:60:00Z" "2026-12-27T12:00:00+25:00"; do
+  D="$EVD5/oar_bad"; rm -rf "$D"; mkdir -p "$D"
+  mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$bad" "production-deployment"
+  sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+  ST=$(pf2_check "" "$D" "$PUBK" "OAR-4")
+  [ "$ST" = "BLOCKED" ] && ok "OAR 反例 [$bad] -> BLOCKED" || bad "OAR 反例 [$bad] 应 BLOCKED: $ST"
+done
+
+# ---- 非法时间反例（EV，代表性）----
+for bad in "Dec 27 2026 12:00:00 +00:00" "2026-12-27" "2026-13-27T12:00:00Z"; do
+  D="$EVD5/ev_bad"; rm -rf "$D"; mkdir -p "$D"
+  mk_ev "$D" EV-EXT-01 "SO" "ref" "$NOW_FUT" "$bad" "production-deployment"
+  sign_rec "$D/EV-EXT-01.json" "$KEYDIR/priv.pem"
+  ST=$(pf2_check "" "$D" "$PUBK" "EV-EXT-01")
+  [ "$ST" = "BLOCKED" ] && ok "EV 反例 [$bad] -> BLOCKED" || bad "EV 反例 [$bad] 应 BLOCKED: $ST"
+done
+
+# ---- 合法时间（OAR）----
+PAST_Z=$(gen_past_tz 0); PAST_P8=$(gen_past_tz 8); PAST_M5=$(gen_past_tz -5)
+FUT_Z=$(gen_fut_tz 0); FUT_P8=$(gen_fut_tz 8)
+# 合法 UTC（过去瞬间，Z）-> PASS
+D="$EVD5/ok_z"; rm -rf "$D"; mkdir -p "$D"
+mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$PAST_Z" "production-deployment"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "PASS" ] && ok "合法 UTC(Z) 过去 -> PASS" || bad "合法 UTC(Z) 应 PASS: $ST"
+# 合法 +08:00（同一过去瞬间）-> PASS（证明偏移按 UTC 正确比较，而非当成另一瞬间）
+D="$EVD5/ok_p8"; rm -rf "$D"; mkdir -p "$D"
+mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$PAST_P8" "production-deployment"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "PASS" ] && ok "合法 +08:00 过去 -> PASS (UTC 正确比较)" || bad "合法 +08:00 应 PASS: $ST"
+# 合法 -05:00（同一过去瞬间）-> PASS
+D="$EVD5/ok_m5"; rm -rf "$D"; mkdir -p "$D"
+mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$PAST_M5" "production-deployment"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "PASS" ] && ok "合法 -05:00 过去 -> PASS (UTC 正确比较)" || bad "合法 -05:00 应 PASS: $ST"
+# 合法 UTC 未来瞬间 -> BLOCKED（未来拒绝）
+D="$EVD5/fut_z"; rm -rf "$D"; mkdir -p "$D"
+mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$FUT_Z" "production-deployment"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "合法 UTC 未来 -> BLOCKED" || bad "合法 UTC 未来应 BLOCKED: $ST"
+# 合法 +08:00 未来瞬间 -> BLOCKED（偏移正确解析为未来 UTC）
+D="$EVD5/fut_p8"; rm -rf "$D"; mkdir -p "$D"
+mk_oar "$D" OAR-4 "OPS" "ref" "$NOW_FUT" "$FUT_P8" "production-deployment"; sign_rec "$D/OAR-4.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "OAR-4"); [ "$ST" = "BLOCKED" ] && ok "合法 +08:00 未来 -> BLOCKED" || bad "合法 +08:00 未来应 BLOCKED: $ST"
+
+# ---- 合法时间（EV 代表性）----
+D="$EVD5/ev_ok"; rm -rf "$D"; mkdir -p "$D"
+mk_ev "$D" EV-EXT-01 "SO" "ref" "$NOW_FUT" "$PAST_P8" "production-deployment"; sign_rec "$D/EV-EXT-01.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "EV-EXT-01"); [ "$ST" = "PASS" ] && ok "EV 合法 +08:00 过去 -> PASS" || bad "EV 合法 +08:00 应 PASS: $ST"
+D="$EVD5/ev_fut"; rm -rf "$D"; mkdir -p "$D"
+mk_ev "$D" EV-EXT-01 "SO" "ref" "$NOW_FUT" "$FUT_Z" "production-deployment"; sign_rec "$D/EV-EXT-01.json" "$KEYDIR/priv.pem"
+ST=$(pf2_check "" "$D" "$PUBK" "EV-EXT-01"); [ "$ST" = "BLOCKED" ] && ok "EV 合法 UTC 未来 -> BLOCKED" || bad "EV 合法 UTC 未来应 BLOCKED: $ST"
+rm -rf "$EVD5"
+
 # 测试结束清理临时密钥/记录
 rm -rf "$EVD" "$KEYDIR"
 
