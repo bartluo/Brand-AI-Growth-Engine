@@ -5,7 +5,7 @@
 | 报告编号 | P4-M35-PRODUCTION-READINESS-EVIDENCE-001 |
 | 阶段 | P4 / M35 生产准入证据准备（R1-R5 工程准备已认可） |
 | 执行前 HEAD | `ab34e0b`（R5 最终，R5 CI `52124537179` 四 Job success） |
-| 最终 HEAD | `811ad8e`（本轮新增 3 份证据计划文档；CI 在最终 HEAD 验证） |
+| 最终 HEAD | `3007832`（本轮新增 3 份证据计划文档并更新报告引用最终 HEAD/CI；CI 在最终 HEAD 验证） |
 | 任务性质 | 生产准入证据收敛计划（可执行 / 可追踪 / 不可伪造），**非生产部署授权** |
 | 状态 | **PASS**（证据收敛计划与决策矩阵已建立，与 preflight 契约一致，CI 全绿；生产准入仍 BLOCKED） |
 
@@ -78,8 +78,8 @@
 
 | 项 | 值 |
 |---|---|
-| 最终 HEAD | `811ad8e` |
-| 最终 CI Run ID | `52127746418`（在最终 HEAD `811ad8e` 上） |
+| 最终 HEAD | `3007832` |
+| 最终 CI Run ID | `52129148153`（在最终 HEAD `3007832` 上） |
 | Backend Tests (pytest) | `success` |
 | Database Migrations (Alembic + pgvector) | `success` |
 | Frontend Checks (tsc + Vitest + Next build) | `success` |
@@ -87,4 +87,4 @@
 
 > 本轮仅新增 3 份文档（PLAN/MATRIX/REPORT），未改代码/脚本/迁移/前端，CI 应在最新 HEAD 上四 Job success。
 
-*报告状态：PASS。生产准入证据收敛计划与决策矩阵已建立（与 preflight 契约一致），最终 CI Run `52127746418`（最终 HEAD `811ad8e`）全部 4 个 Job success，生产准入仍 BLOCKED_AUTHORIZATION（真实依据见 §二/§三）。*
+*报告状态：PASS。生产准入证据收敛计划与决策矩阵已建立（与 preflight 契约一致），最终 CI Run `52129148153`（最终 HEAD `3007832`）全部 4 个 Job success，生产准入仍 BLOCKED_AUTHORIZATION（真实依据见 §二/§三）。*
