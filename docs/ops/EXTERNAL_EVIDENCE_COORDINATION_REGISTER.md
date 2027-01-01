@@ -34,10 +34,15 @@
 | **REVIEWER_NOT_ASSIGNED** | 独立复核人尚未正式指定（不得进入 ACCEPTED / PASS） |
 | **INDEPENDENCE_NOT_VERIFIED** | 岗位或人员独立性尚未验证（不得进入 ACCEPTED / PASS） |
 | **INDEPENDENCE_CONFLICT** | 已确认存在提供方与复核方重叠（岗位层或人员层） |
+| **INDEPENDENT_ACCEPTOR_NOT_ASSIGNED** | 独立接受/批准角色尚未指定，或当前接受方与证据提供方重叠（R2；不得进入 ACCEPTED / PASS） |
 | **PASS** | 真实、可追溯、经验证的证据已就绪（仅证据充分时） |
 
 > **独立性状态规则（R1）**：出现 `REVIEWER_NOT_ASSIGNED` / `INDEPENDENCE_NOT_VERIFIED` / `INDEPENDENCE_CONFLICT` 时：
 > ①不允许进入 `ACCEPTED`；②不允许参与 `PASS` 判定；③不得以 CI 通过替代独立复核；④必须保留阻断原因和下一步动作。
+>
+> **独立接受角色规则（R2）**：出现 `INDEPENDENT_ACCEPTOR_NOT_ASSIGNED` 时：
+> ①**阻止 `ACCEPTED`**；②**阻止 `PASS`**；③必须保留阻断原因和下一步动作；④**不得因 CI 通过而解除**；
+> ⑤须由项目治理层正式指定独立接受角色后方可继续；不得以改文档方式扩大或转移现有审批权限。
 > 台账建立**不改变**生产准入状态；当前 `overall = BLOCKED_AUTHORIZATION`。
 
 ---
@@ -124,7 +129,7 @@
 |---|---|
 | Item ID | B-05（子项 EV-EXT-01 ~ EV-EXT-07） |
 | Deliverable | 每项：原始外部证据材料 + `EV-EXT-{01..07}.json` + `.sig`（Ed25519，经 B-01 公钥验证） |
-| Responsible Role | 提供方：OPS / SO / DBO（按证据域）；审核接受：SO（注：EV-EXT-06/07 提供方含 SO，SO 不得同时作独立复核） |
+| Responsible Role | 提供方：OPS / SO / DBO（按证据域）；审核接受：SO（仅限 EV-EXT-01~05）；**EV-EXT-06/07 提供方含 SO，SO 不得同时作独立接受人 → `INDEPENDENT_ACCEPTOR_NOT_ASSIGNED`**（R2） |
 | Reviewer Role | 逐项指定（见分项跟踪表）：EV-EXT-01/02/03 = DBO（岗位层不重叠，人员层待确认）；**EV-EXT-04/05/06/07 = INDEPENDENT_REVIEWER_NOT_ASSIGNED**（R1：原复核 DBO 与提供方 DBO 重叠，不得作独立复核方） |
 | Approver Role | 项目负责人（确认） |
 | Named Owner | UNASSIGNED |
@@ -132,8 +137,8 @@
 | Acceptance Criteria | 原始材料真实可核验；preflight 验签通过 + 字段完整；`evidence_ref` 指向真实证据；缺原始材料保持 NOT_PROVIDED；**独立复核人已指定且独立性已确认** |
 | Dependency | B-01（公钥） |
 | Current Status | NOT_PROVIDED（全部 7 项） |
-| Blocking Reason | 未提交任何外部证据、未审核接受；**EV-EXT-04/05/06/07 独立复核人尚未指定（INDEPENDENT_REVIEWER_NOT_ASSIGNED，R1）；EV-EXT-01/02/03 人员层独立性待确认（INDEPENDENCE_NOT_VERIFIED，R1）** |
-| Next Action | OPS/SO/DBO 收集真实外部证据 → **逐项指定独立复核人（不得与该项提供方岗位重叠、不得是同一人）并完成资格确认** → 独立复核 → SO 审核 ACCEPTED → 外部私钥签名 → 交付 `.json` + `.sig` |
+| Blocking Reason | 未提交任何外部证据、未审核接受；**EV-EXT-04/05/06/07 独立复核人尚未指定（INDEPENDENT_REVIEWER_NOT_ASSIGNED，R1）；EV-EXT-01/02/03 人员层独立性待确认（INDEPENDENCE_NOT_VERIFIED，R1）；EV-EXT-06/07 独立接受角色尚未指定（INDEPENDENT_ACCEPTOR_NOT_ASSIGNED，R2）** |
+| Next Action | OPS/SO/DBO 收集真实外部证据 → **逐项指定独立复核人（不得与该项提供方岗位重叠、不得是同一人）并完成资格确认** → 独立复核 → **EV-EXT-06/07 须先由项目治理层正式指定独立接受角色（不得为提供方 SO）** → 正式接受 → 外部私钥签名 → 交付 `.json` + `.sig` |
 | Evidence Location | `docs/ops/evidence/EV-EXT-{01..07}.json` + `.sig` + 原始材料引用 |
 
 **分项跟踪表（初始状态）**
@@ -145,12 +150,13 @@
 | EV-EXT-03 | 生产/副本/灾备实例与网络（三） | OPS | DBO（岗位不重叠；人员层待确认） | SO | NOT_PROVIDED |
 | EV-EXT-04 | Secret 管理 | OPS + DBO | **INDEPENDENT_REVIEWER_NOT_ASSIGNED**（R1：原 DBO 与提供方 DBO 重叠） | SO | NOT_PROVIDED |
 | EV-EXT-05 | 独立密码 | OPS + DBO | **INDEPENDENT_REVIEWER_NOT_ASSIGNED**（R1：原 DBO 与提供方 DBO 重叠） | SO | NOT_PROVIDED |
-| EV-EXT-06 | 身份分离 | SO + DBO | **INDEPENDENT_REVIEWER_NOT_ASSIGNED**（R1：原 DBO 与提供方 DBO 重叠） | SO | NOT_PROVIDED |
-| EV-EXT-07 | Owner / DEFAULT PRIVILEGES | SO + DBO | **INDEPENDENT_REVIEWER_NOT_ASSIGNED**（R1：原 DBO 与提供方 DBO 重叠） | SO | NOT_PROVIDED |
+| EV-EXT-06 | 身份分离 | SO + DBO | **INDEPENDENT_REVIEWER_NOT_ASSIGNED**（R1：原 DBO 与提供方 DBO 重叠） | **INDEPENDENT_ACCEPTOR_NOT_ASSIGNED**（R2：原接受方 SO 与提供方 SO 重叠） | NOT_PROVIDED |
+| EV-EXT-07 | Owner / DEFAULT PRIVILEGES | SO + DBO | **INDEPENDENT_REVIEWER_NOT_ASSIGNED**（R1：原 DBO 与提供方 DBO 重叠） | **INDEPENDENT_ACCEPTOR_NOT_ASSIGNED**（R2：原接受方 SO 与提供方 SO 重叠） | NOT_PROVIDED |
 
-> **R1 角色独立性说明**：
+> **R1/R2 角色独立性说明**：
 > - 岗位层重叠项（EV-EXT-04/05/06/07 的复核 DBO 与提供方 DBO 重叠）已改为 `INDEPENDENT_REVIEWER_NOT_ASSIGNED`，**不得**再以 DBO 作为这些项的独立复核方。
 > - EV-EXT-01/02/03 岗位层不重叠（OPS 提供 / DBO 复核），但**人员层独立性待确认**（实际复核人不得是提供人 OPS 同一人）；确认前记为 `INDEPENDENCE_NOT_VERIFIED`。
+> - **R2：EV-EXT-06/07 提供方含 SO，原接受方 SO 与提供方重叠 → 接受角色改为 `INDEPENDENT_ACCEPTOR_NOT_ASSIGNED`**；须由项目治理层正式指定独立接受角色后方可继续，不得以改文档扩大或转移权限。
 > - 上述任一状态出现时，不得进入 `ACCEPTED`、不得参与 `PASS` 判定、不得以 CI 通过替代独立复核。
 
 ### B-06 PostgreSQL RLS 启用授权及验证前置条件
@@ -248,26 +254,29 @@
 ## 三、交付验收流程（WP-04）
 
 ```
-证据提交 → 来源验证 → 独立复核人资格确认 → 独立复核 → 正式批准 → 归档
+请求交付 → 外部责任人提供材料 → 独立复核人资格确认 → 来源验证 → 独立复核 → 正式批准/接受 → 证据归档 → 门禁重新评估
 ```
 
-> **R1 修正**：**独立复核人资格确认必须先于正式复核**；未确认资格不得进入正式复核或 ACCEPTED。
+> **R1/R2 顺序修正**：**独立复核人资格确认必须先于来源验证与正式复核**；
+> 资格未确认，不得进入正式来源验证和独立复核；独立性未验证，不得进入 `ACCEPTED`；
+> 独立接受角色未指定，不得进入 `ACCEPTED`。**不得将资格确认与正式复核合并为同一步骤。**
 
 | 步骤 | 责任岗位 | 记录的状态 | 说明 |
 |---|---|---|---|
 | 1. 请求交付 | 项目负责人 / 协调人 | PENDING | 发出交付请求模板，记录请求时间 |
 | 2. 外部责任人提供材料 | 对应 Responsible Role（Evidence Provider） | RECEIVED | 提交真实材料（原始来源） |
-| 3. 来源验证 | 独立复核岗位 | UNDER_REVIEW | 核验材料真实性与可追溯性 |
-| 4. **独立复核人资格确认** | 协调人 + 项目负责人 | 若未确认 → `REVIEWER_NOT_ASSIGNED` / `INDEPENDENCE_NOT_VERIFIED`；若重叠 → `INDEPENDENCE_CONFLICT` | **两层检查**：①岗位层（复核岗不得与提供岗重叠）；②人员层（复核人不得是提供人/提交人同一人）。**必须先于正式复核** |
+| 3. **独立复核人资格确认** | 协调人 + 项目负责人 | 若未确认 → `REVIEWER_NOT_ASSIGNED` / `INDEPENDENCE_NOT_VERIFIED`；若重叠 → `INDEPENDENCE_CONFLICT` | **两层检查**：①岗位层（复核岗不得与提供岗重叠）；②人员层（复核人不得是提供人/提交人同一人）。**必须先于来源验证与正式复核** |
+| 4. 来源验证 | 独立复核岗位（资格已确认） | UNDER_REVIEW | 核验材料真实性与可追溯性 |
 | 5. 独立复核 | Reviewer Role（资格已确认） | UNDER_REVIEW | 独立复核；禁止同一角色/同一人伪装独立复核 |
-| 6. 正式批准 | Approver Role | ACCEPTED | 正式接受并记录接受人/时间 |
+| 6. 正式批准/接受 | Approver Role（若与提供方重叠 → `INDEPENDENT_ACCEPTOR_NOT_ASSIGNED`） | ACCEPTED | 正式接受并记录接受人/时间 |
 | 7. 证据归档 | 协调人 | ACCEPTED | 归档至 `Evidence Location` |
 | 8. 门禁重新评估 | 项目负责人 | 重新运行 preflight | 仅此步可改变门禁状态；须真实证据支撑 |
 
 **规则**：
 - 不得自动批准；不得由同一角色伪装独立复核；**不得凭岗位名称不同就认定独立（人员兼任同一人仍不独立）**。
-- 独立复核人资格确认**先于**正式复核；资格未确认不得进入 `UNDER_REVIEW`（正式复核）或 `ACCEPTED`。
-- 出现 `REVIEWER_NOT_ASSIGNED` / `INDEPENDENCE_NOT_VERIFIED` / `INDEPENDENCE_CONFLICT` 时：不得进入 `ACCEPTED`、不得参与 `PASS` 判定、不得以 CI 通过替代独立复核、必须保留阻断原因和下一步动作。
+- 独立复核人资格确认**先于**来源验证与正式复核；资格未确认不得进入正式来源验证和 `UNDER_REVIEW`（正式复核）。
+- 出现 `REVIEWER_NOT_ASSIGNED` / `INDEPENDENCE_NOT_VERIFIED` / `INDEPENDENCE_CONFLICT` / `INDEPENDENT_ACCEPTOR_NOT_ASSIGNED` 时：不得进入 `ACCEPTED`、不得参与 `PASS` 判定、不得以 CI 通过替代独立复核、必须保留阻断原因和下一步动作。
+- **不得将资格确认和正式复核合并为同一步骤**。
 - 每一步必须记录真实状态与责任岗位（`Named Owner` 未确认前为 `UNASSIGNED`）。
 - 任一项通过**不自动放行**其他独立门禁。
 
@@ -380,6 +389,9 @@ EV 编号：<EV-EXT-01 ~ EV-EXT-07>
 | **R1：岗位层独立性（复核岗不与提供岗重叠）** | 重叠项已改为 `INDEPENDENT_REVIEWER_NOT_ASSIGNED` |
 | **R1：人员层独立性（复核人 ≠ 提供人/提交人）** | 无法确认者标注 `INDEPENDENCE_NOT_VERIFIED` |
 | **R1：独立性状态不得进入 ACCEPTED / PASS** | 已写入 §一 状态规则与 §三 流程 |
+| **R2：独立接受角色（接受方不得与提供方重叠）** | EV-EXT-06/07 接受角色 → `INDEPENDENT_ACCEPTOR_NOT_ASSIGNED` |
+| **R2：B-01~B-10 Approver 与 Provider 重叠检查** | 已检查（见 §五之三） |
+| **R2：流程顺序（资格确认先于来源验证与正式复核）** | 已调整（见 §三） |
 
 ---
 
@@ -406,12 +418,43 @@ EV 编号：<EV-EXT-01 ~ EV-EXT-07>
 
 ---
 
+## 五之三、R2 独立接受角色与 Approver 重叠检查
+
+**EV-EXT-06/07 接受角色冲突（已阻断）**
+
+| 项 | 原接受方 | 冲突 | R2 处理 |
+|---|---|---|---|
+| EV-EXT-06 身份分离 | SO | 提供方含 SO（SO + DBO），SO 同时提供与接受 → 违反角色独立 | 接受角色 → `INDEPENDENT_ACCEPTOR_NOT_ASSIGNED` |
+| EV-EXT-07 Owner / DEFAULT PRIVILEGES | SO | 同上 | 接受角色 → `INDEPENDENT_ACCEPTOR_NOT_ASSIGNED` |
+
+> 须由**项目治理层正式指定独立接受角色**后方可继续（不得为提供方 SO）；不得以改文档扩大或转移现有审批权限；`Named Owner` 仍为 `UNASSIGNED`。
+
+**B-01 ~ B-10 Approver 与 Provider / Responsible Role 重叠检查**
+
+| 项 | Provider / Responsible | Approver | 岗位层重叠？ | 人员层 |
+|---|---|---|---|---|
+| B-01 | 外部可信密钥管理方 | 项目负责人 | 否 | 待确认（`INDEPENDENCE_NOT_VERIFIED`） |
+| B-02 | OPS（提交） | SO | 否 | 待确认 |
+| B-03 | OPS + DBO（提交） | SO | 否 | 待确认 |
+| B-04 | SO + DBO（提交） | 项目负责人 | 否 | 待确认 |
+| B-05 | OPS / SO / DBO（提供） | 项目负责人（确认） | 否 | 待确认；**EV-EXT-06/07 接受方 SO 与提供 SO 重叠 → 已阻断（`INDEPENDENT_ACCEPTOR_NOT_ASSIGNED`）** |
+| B-06 | DBO（实施） | 项目负责人 | 否 | 待确认 |
+| B-07 | DBO（实施） | 项目负责人 | 否 | 待确认 |
+| B-08 | OPS（部署） | 项目负责人 | 否 | 待确认 |
+| B-09 | OPS（部署） | 项目负责人 | 否 | 待确认 |
+| B-10 | OPS（部署） | 项目负责人 | 否 | 待确认 |
+
+> 岗位名称不同但**实际人员相同**，也必须标记独立性未验证（`INDEPENDENCE_NOT_VERIFIED`），不得仅凭岗位名称不同就认定独立。
+
+---
+
 ## 六、变更记录
 
 | 日期 | 变更 | 责任岗位 | 说明 |
 |---|---|---|---|
 | <YYYY-MM-DD> | 建立本台账 | 协调人 | 初始状态与 PLAN/MATRIX 一致；所有 Named Owner = UNASSIGNED |
 | <YYYY-MM-DD> | R1：角色独立性定点修正 | 协调人 | 见 §五之二；重叠项复核方 → INDEPENDENT_REVIEWER_NOT_ASSIGNED；人员层待确认 → INDEPENDENCE_NOT_VERIFIED；新增三状态与资格确认步骤；生产准入仍 BLOCKED_AUTHORIZATION |
+| <YYYY-MM-DD> | R2：接受角色冲突修正 + 流程顺序调整 | 协调人 | 见 §五之三；EV-EXT-06/07 接受方 → INDEPENDENT_ACCEPTOR_NOT_ASSIGNED；新增状态与门禁规则；流程改为资格确认先于来源验证/正式复核；生产准入仍 BLOCKED_AUTHORIZATION |
 
 ---
 
