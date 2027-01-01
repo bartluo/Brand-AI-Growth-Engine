@@ -8,8 +8,8 @@
 | 阶段 | P4 工程开发阶段结项与版本冻结 |
 | 冻结基线 HEAD | `24fe01b3b3538a39d8b84926396e5fb93be9cab4` |
 | 结项日期 | 2027-01-01 |
-| 最终 HEAD | `<FINAL_HEAD>` |
-| 最终 CI Run | `<CI_RUN>` |
+| 最终 HEAD | `4b6686b`（结项文档提交；`24fe01b` 为冻结基线，docs-only 等价） |
+| 最终 CI Run | `53156700082`（在 `4b6686b` 上，4 Job 全部 success） |
 | 新增文件 | `docs/releases/PROJECT_ENGINEERING_CLOSURE_MANIFEST.md`、`docs/releases/PROJECT_OPEN_BLOCKERS.md`、`docs/ops/PROJECT_MAINTENANCE_AND_REOPEN_POLICY.md`、`docs/releases/P4_PROJECT_CLOSURE_001_REPORT.md` |
 | 修改文件 | 无（仅新增上述四份文档） |
 
@@ -101,10 +101,10 @@
 
 | Job | 结果 |
 |---|---|
-| Backend Tests | `<BACKEND_RESULT>` |
-| Shell/Operations Tests | `<SHELL_RESULT>` |
-| Frontend Checks | `<FRONTEND_RESULT>` |
-| Database Migrations | `<DB_RESULT>` |
+| Backend Tests | success |
+| Shell/Operations Tests | success |
+| Frontend Checks | success |
+| Database Migrations | success |
 
 ---
 
