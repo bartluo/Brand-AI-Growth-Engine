@@ -6,9 +6,9 @@
 |---|---|
 | 阶段 | P4 / M35 外部真实证据交付与接收 |
 | 基线 HEAD | `e1bb42978f19b258db024479ceb7fdd413399766` |
-| 最终 HEAD | `<FINAL_HEAD>` |
-| Commit | `<FINAL_COMMIT>` |
-| CI Run | `<CI_RUN>` |
+| 最终 HEAD | `d0e4305`（最终代码提交；docs-only 等价见 §九） |
+| Commit | `d0e4305 docs(ops): external evidence delivery tracker and delivery report (DELIVERY-001)` |
+| CI Run | `53151598751`（在 `d0e4305` 上，4 Job 全部 success） |
 | 本轮新增文件 | `docs/ops/EXTERNAL_EVIDENCE_DELIVERY_TRACKER.md`、`docs/releases/P4_M35_EXTERNAL_EVIDENCE_DELIVERY_001_REPORT.md` |
 | 本轮修改文件 | 无（仅新增上述两份文档） |
 | 生产准入最终状态 | **`BLOCKED_AUTHORIZATION`** |
@@ -235,10 +235,10 @@
 
 | Job | 结果 |
 |---|---|
-| Backend Tests | `<BACKEND_RESULT>` |
-| Shell/Operations Tests | `<SHELL_RESULT>` |
-| Frontend Checks | `<FRONTEND_RESULT>` |
-| Database Migrations | `<DB_RESULT>` |
+| Backend Tests | success |
+| Shell/Operations Tests | success |
+| Frontend Checks | success |
+| Database Migrations | success |
 
 ---
 
